@@ -1,0 +1,31 @@
+title = "ylgr gitleaks"
+
+# Default ruleset plus what this project could actually leak: a local Windows path (account name), a board MAC
+# address (the pager's BLE address follows from it), and the WireGuard rule every repo of this owner carries.
+# Placeholders like AA:BB:CC:DD:EE:FF and 00:00:00:00:00:00 are allowed.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "wireguard-key"
+description = "WireGuard PrivateKey or PresharedKey: 32 bytes in base64"
+regex = '''(?i)\b(PrivateKey|PresharedKey)\s*=\s*[A-Za-z0-9+/]{43}='''
+keywords = ["privatekey", "presharedkey"]
+
+[[rules]]
+id = "local-user-path"
+description = "Absolute path inside a Windows user profile: gives away the account name and the machine layout"
+regex = '''(?i)\b[a-z]:[\\/]{1,2}Users[\\/]{1,2}[a-z0-9._ -]+[\\/]'''
+keywords = ["users"]
+
+[[rules]]
+id = "board-mac"
+description = "MAC address of a board: keep real ones in ylgr.local.json"
+regex = '''(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b'''
+[rules.allowlist]
+regexes = ['''(?i)^(?:AA:BB:CC:DD:EE:FF|00:00:00:00:00:00|FF:FF:FF:FF:FF:FF|11:22:33:44:55:66)$''']
+
+[allowlist]
+description = "The gitleaks config itself"
+paths = ['''\.gitleaks\.toml$''']

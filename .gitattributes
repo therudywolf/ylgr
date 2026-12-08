@@ -1,0 +1,9 @@
+* text=auto eol=lf
+
+# Patch series and overlay copies are kept byte for byte: line-ending conversion would break git am
+*.patch -text
+overlays/** -text
+
+*.png binary
+*.jpg binary
+*.bin binary

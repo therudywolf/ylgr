@@ -1,0 +1,70 @@
+# Upstream firmware clones: not ours, rebuilt from the patch series (python scripts/sources.py restore)
+/MeshCore/
+/MeshCoreTel-firmware/
+
+# Local settings of your own boards (hub key prefix, board MACs); the template is ylgr.example.json
+ylgr.local.json
+*.local.json
+
+# Flash dumps hold node private keys, contacts, channels, Wi-Fi, MQTT and admin passwords: never in git
+backups/
+boot_nvs_ota.bin
+spiffs*.bin
+snap_*/
+
+# Files pulled out of a node's SPIFFS: its private key, settings, contacts, channels and diagnostics
+_main.id
+identity/
+prefs.json
+contacts3
+channels2
+wolf_boot.txt
+wolf_rep_v4
+
+# Firmware images are GitHub release assets, never committed. A hub image embeds its web panel TLS key
+# (generated at build time in MeshCoreTel-firmware/src/helpers/mqtt/generated/), so hub images are never published.
+*.bin
+*.elf
+*.hex
+*.img
+*.zip
+releases/
+dist/
+
+# Pager screen previews (python tools/ui_preview/render.py); the README sheet lives in docs/img/
+tools/ui_preview/out/
+
+# Secrets and keys
+.env
+.env.*
+!.env.example
+secrets.*
+credentials*.json
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.kdbx
+
+# Python and PlatformIO
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pio/
+
+# Logs and leftovers
+*.log
+*.bak
+*.tmp
+*.swp
+*~
+
+# Editors and OS
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+.DS_Store
