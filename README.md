@@ -13,16 +13,16 @@ Custom [MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Hel
 ![Pager screens rendered on a PC from the real drawing code, with invented names](docs/img/pager-screens.png)
 
 ```mermaid
-flowchart LR
-    Phone["Phone<br/>MeshCore app"] <-->|BLE| Pager["Pager<br/>Heltec V4.2 OLED"]
+flowchart TB
+    Up["Upstream<br/>MeshCore, MeshCoreTel-firmware"] --> Patch["patches/ + overlays/"]
+    Patch -->|"build.py, flash_safe.py"| Pager["Pager<br/>Heltec V4.2 OLED"]
+    Patch -->|"build.py, flash_repeater_safe.py"| Hub["Repeater hub<br/>Heltec V4.3, headless"]
+    Phone["Phone<br/>MeshCore app"] <-->|BLE| Pager
     Pager <-->|"LoRa 868.731 MHz<br/>BW 62.5, SF7, CR7"| Net(("MOW mesh"))
-    Net <-->|LoRa| Hub["Repeater hub<br/>Heltec V4.3, headless"]
+    Net <-->|LoRa| Hub
+    Hub -.->|"admin alerts over LoRa"| Pager
     Hub -->|"Wi-Fi 2.4 GHz"| Web["Web panel"]
     Hub -->|"Wi-Fi 2.4 GHz"| MQTT["MQTT broker"]
-    Hub -.->|"admin alerts over LoRa"| Pager
-    Up["Upstream<br/>MeshCore, MeshCoreTel-firmware"] --> Patch["patches/ + overlays/"]
-    Patch -->|"build.py, flash_safe.py"| Pager
-    Patch -->|"build.py, flash_repeater_safe.py"| Hub
 ```
 
 ## What it does

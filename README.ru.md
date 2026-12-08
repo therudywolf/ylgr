@@ -13,16 +13,16 @@
 ![Экраны пейджера, отрисованные на ПК настоящим кодом прошивки, имена выдуманные](docs/img/pager-screens.png)
 
 ```mermaid
-flowchart LR
-    Phone["Телефон<br/>приложение MeshCore"] <-->|BLE| Pager["Пейджер<br/>Heltec V4.2 OLED"]
+flowchart TB
+    Up["upstream<br/>MeshCore, MeshCoreTel-firmware"] --> Patch["patches/ + overlays/"]
+    Patch -->|"build.py, flash_safe.py"| Pager["Пейджер<br/>Heltec V4.2 OLED"]
+    Patch -->|"build.py, flash_repeater_safe.py"| Hub["Репитер-хаб<br/>Heltec V4.3 без экрана"]
+    Phone["Телефон<br/>приложение MeshCore"] <-->|BLE| Pager
     Pager <-->|"LoRa 868.731 МГц<br/>BW 62.5, SF7, CR7"| Net(("сеть MOW"))
-    Net <-->|LoRa| Hub["Репитер-хаб<br/>Heltec V4.3 без экрана"]
+    Net <-->|LoRa| Hub
+    Hub -.->|"алерты админу по LoRa"| Pager
     Hub -->|"Wi-Fi 2.4 ГГц"| Web["веб-панель"]
     Hub -->|"Wi-Fi 2.4 ГГц"| MQTT["MQTT-брокер"]
-    Hub -.->|"алерты админу по LoRa"| Pager
-    Up["upstream<br/>MeshCore, MeshCoreTel-firmware"] --> Patch["patches/ + overlays/"]
-    Patch -->|"build.py, flash_safe.py"| Pager
-    Patch -->|"build.py, flash_repeater_safe.py"| Hub
 ```
 
 ## Что умеет
