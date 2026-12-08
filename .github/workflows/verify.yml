@@ -1,0 +1,69 @@
+name: verify
+
+# What the project stands on: the patch series over the upstream repositories must give exactly the trees recorded
+# in patches/sources.json, the pager's native tests must pass, and both firmwares must build. No ylgr.local.json here,
+# so the pager is built without a hub, as in a release. Hub images are built only as a check: each one embeds the
+# TLS key generated for its web panel, so they are never uploaded. Documentation-only changes skip this workflow;
+# scripts/check.py still runs on them in secret-scan.yml.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firmware:
+    name: patch series, native tests, builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PlatformIO
+        run: pip install "platformio==6.1.19"
+
+      - name: Scripts compile and pass the static checks
+        run: |
+          python -m py_compile scripts/*.py tools/ui_preview/*.py
+          python scripts/check.py
+
+      - name: Restore the upstream clones from the patch series and compare trees
+        run: python scripts/sources.py restore
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio-ylgr
+          key: pio-${{ runner.os }}-${{ hashFiles('MeshCore/platformio.ini', 'MeshCore/variants/heltec_v4/platformio.ini', 'MeshCoreTel-firmware/platformio.ini', 'MeshCoreTel-firmware/variants/**/platformio.ini') }}
+
+      - name: Pager native tests
+        env:
+          PLATFORMIO_CORE_DIR: /home/runner/.platformio-ylgr   # the same folder scripts/build.py uses
+        run: pio test -d MeshCore -e native
+
+      - name: Build the pager (no hub set, no local paths)
+        run: python scripts/build.py pager --public
+
+      - name: Build the repeater hub (check only, never uploaded)
+        run: python scripts/build.py repeater --public
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ylgr-pager-${{ github.sha }}
+          path: MeshCore/.pio/build/heltec_v4_companion_radio_ble/firmware.bin
+          retention-days: 14

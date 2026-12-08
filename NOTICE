@@ -1,0 +1,27 @@
+Required Notice: Copyright (c) 2026 Rudy Wolf (https://github.com/therudywolf)
+
+Ylgr is a set of changes to two upstream projects, kept as patches (patches/) and as complete copies of the
+changed files (overlays/):
+
+- MeshCore, https://github.com/meshcore-dev/MeshCore, MIT licence,
+  Copyright (c) 2025 Scott Powell / rippleradios.com (text: LICENSES/MIT-MeshCore.txt)
+- MeshCoreTel-firmware, https://github.com/VBart/MeshCoreTel-firmware, MIT licence,
+  Copyright (c) 2025 Scott Powell / rippleradios.com, Copyright (c) 2026 Jared Dohrman,
+  Copyright (c) 2026 Valentin V. Bartenev (text: LICENSES/MIT-MeshCoreTel-firmware.txt).
+  MeshCoreTel-firmware is a fork of MeshCore-EastMesh by Jared Dohrman.
+
+The PolyForm Noncommercial License 1.0.0 (LICENSE) covers only the changes made in this project and the files
+written for it. The upstream code inside the patches and overlays stays under the upstream MIT licences, and so
+do the changes taken from upstream: the MeshCore v1.18.0 radio fixes ported to the hub and the MeshCore 1.19.0
+pull requests #3782, #3643, #3945, #3903, #3739, #3807, #3639 (pager) and #3807, #3950, #3739 (hub), copyright
+Scott Powell / rippleradios.com and the MeshCore contributors.
+
+tools/ui_preview/glcdfont.c is the classic Adafruit GFX font, Copyright (c) 2012 Adafruit Industries, BSD licence.
+
+The pager release image combines this project's code with the upstream code and third-party libraries, LGPL-2.1
+components among them; each part keeps its own licence (see THIRD_PARTY_NOTICES.md and LICENSES/). Nothing in
+the PolyForm Noncommercial licence restricts the rights those licences grant: the LGPL libraries in the image can
+be modified and relinked by rebuilding it from this repository.
+
+MeshCore, MeshCoreTel and Heltec are names of their owners, used here only to say what Ylgr is built on and runs
+on. Ylgr is not affiliated with or endorsed by them.

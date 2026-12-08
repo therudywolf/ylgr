@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to Ylgr are documented in this file. The pager and the hub have separate version numbers, so every section names its firmware. Pager releases are tagged `pager-vX.Y.Z`; the hub is never released as a binary.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Pager v8.4.5 — 2026-12-09
+
+First public release.
+
+### Changed
+
+- The hub's public key prefix is a build setting, not part of the source: `hub_pubkey_prefix` in `ylgr.local.json`, passed by `scripts/build.py` as `-D YLGR_HUB_PREFIX`. Without it the hub page and the hub menu say that no hub is set.
+- The hub's name on the screens comes from the contact list. If the hub is not a contact, the pager says so instead of sending commands into the void.
+- Long empty-state texts are cut with an ellipsis instead of running off the screen.
+
+## Hub v7.3.3 — 2026-12-09
+
+### Changed
+
+- `/api/health` and the one-shot radio profile are off by default. Turn them on with the build flags `WEB_PUBLIC_HEALTH=1` and `YLGR_HUB_PROFILE=1` (for example through `extra_defines` in `ylgr.local.json`).
+- `set tx` accepts only -9..22 dBm; it used to store any number.
+- RadioLib 7.8.1 and Crypto 0.4.0 are pinned.
+
+### Fixed
+
+- Auto-LNA no longer restarts reception while a packet is being sent, `resetAGC()` leaves the radio alone during TX, and the AGC reset after an LNA switch waits for an empty queue.
+- The RX watchdog keeps the temporary `tempradio` settings when it restarts the radio.
+- `erase` no longer trips the task watchdog while SPIFFS is formatted.
+- The repeated admin alert (12 s after the first) is sent as a flood, so it arrives even when the direct path is dead.
+- Wi-Fi: the first reconnect attempt after a drop no longer counts as a failure; `wifi.scan` turns Wi-Fi off again if it turned it on; Wi-Fi power saving stays at `none`.
+- The stats reply uses the cached battery voltage instead of a fresh ADC read.
+
+## Pager v8.4.4 — 2026-12-08
+
+### Changed
+
+- SOS is a session: a channel message and direct messages to up to 3 favourites with ACK tracking, up to 3 attempts 30 s apart (first direct, then flood), TURBO power for the session without touching the saved settings. The screen shows the progress: "SOS: ACK 1/2", "SOS: нет ACK", "SOS: ушло в канал".
+- Auto power-off looks at the median battery voltage at rest and waits for 3 low readings in a row, so a voltage dip during TX no longer turns the pager off.
+- Hub page: compact counters (`RX/TX` as `69.3k/20.4k`), uptime with days; the coverage test shows `--` until the first answer and stops by itself after 30 minutes.
+- The font replaces typographic quotes, bullets and no-break spaces with ASCII and drops invisible characters.
+
+### Fixed
+
+- The contact list and counters skip the 8 reserved anonymous slots of `BaseChatMesh` (with a native test).
+- BLE auto-sleep counts 15 minutes from boot, not from the first phone connection.
+- A late ACK of an earlier attempt counts after a retry.
+- The display watchdog really reinitialises the panel after an I2C bus recovery.
+- A button stuck down for more than 3 s no longer keeps the pager out of light sleep.
+- After 4 or more crash resets in a row, each within 30 s of boot, the diagnostics stop writing to flash.
+
+## Hub v7.3.2 — 2026-12-05
+
+### Changed
+
+- Renamed to Ylgr: web panel header and titles, `FIRMWARE_VERSION` and `CLIENT_VERSION`.
+
+## Pager v8.4.3 — 2026-12-05
+
+### Changed
+
+- Renamed to Ylgr: splash plate `Y  L  G  R`, a howling she-wolf with a crescent (`scripts/gen_wolf_splash.py`), 1 px cut corners, menu and system page texts, the model name shown in the phone app.
+
+## Earlier versions
+
+Before the public release the pager and the hub were one private project. Its builds, in short:
+
+- **Pager v8.4.1-v8.4.2** (2026-12-05): the hub remote works: commands go out as `TXT_TYPE_CLI_DATA` like the phone app's, and the Wi-Fi status item asks `get wifi.status`.
+- **Pager v8.4** (2026-12-04): measured battery discharge on the system page, charger detection without USB data, a BLE advertising window every 10 minutes after BLE auto-sleep, 7 fixes cherry-picked from MeshCore 1.19.0 (#3782, #3643, #3945, #3903, #3739, #3807, #3639).
+- **Hub v7.3-v7.3.1** (2026-12-04/05): 3 fixes from MeshCore 1.19.0 (#3807, #3950, #3739), admin alerts sent twice, `get lna.state`, the `/api/health` page, sent in one write since v7.3.1.
+- **Pager v8.3-v8.3.1, hub v7.2** (2026-11-27): own boot splash and version strings; no flash writes after a brownout on a low battery.
+- **Pager v8.0-v8.2** (2026-11-26/27): light sleep inside a critical section (fixed a reboot loop caused by a level-triggered DIO1 interrupt), a boot log and reset history written only after crashes, fewer SPIFFS writes, a display watchdog with I2C bus recovery, USB resets decoded.
+- **Pager v7.0-v7.1** (2026-11-26): USB detection for the V4, reset diagnostics, the seven-screen interface, the MOW profile check, SOS.
+- **First pager and hub builds** (2026-11-24/27): the Cyrillic OLED font and pager UI, inbox archive, quick replies, pocket lock, RF spectrum, coverage walk, traceroute, light sleep, Smart Auto-PA; for the hub: headless mode, Wi-Fi power profiles and watchdogs, MeshCore v1.18.0 radio fixes, Auto-LNA, RX watchdog, heap guard, admin alerts.

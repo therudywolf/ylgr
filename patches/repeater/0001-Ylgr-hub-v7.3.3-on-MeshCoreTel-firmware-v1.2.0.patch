@@ -1,0 +1,2826 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] Ylgr hub v7.3.3 on MeshCoreTel-firmware v1.2.0
+
+Headless Wi-Fi/MQTT repeater firmware for the Heltec V4.3 (KCT8103L PA):
+
+- no OLED or Vext, LED heartbeat, PRG button wakes Wi-Fi and sends an advert
+- Auto-LNA with overload protection, AGC reset kept out of TX, RX watchdog,
+  task watchdog, heap guard
+- admin alerts over LoRa (sent twice, deduplicated), admin priority,
+  far-advert filter
+- Wi-Fi: WPA2 minimum with PMF, RF power profiles, reconnect backoff and
+  watchdog, wifi.scan, SNTP
+- web panel and version strings rebranded to Ylgr
+- opt-in build flags: WEB_PUBLIC_HEALTH (read-only /api/health on port 80)
+  and YLGR_HUB_PROFILE (one-shot radio tuning on the first boot)
+- RF-kill build guard for bench tests without an antenna
+- fixes from MeshCore 1.18 and 1.19.0 (#3807, #3950, #3739)
+---
+ .../extra_scripts/generate_web_panel_cert.py  |   6 +-
+ boards/heltec_v4.json                         |   2 +-
+ examples/simple_repeater/MyMesh.cpp           | 283 +++++++++-
+ examples/simple_repeater/MyMesh.h             |  48 ++
+ examples/simple_repeater/UITask.cpp           | 119 +++--
+ examples/simple_repeater/main.cpp             |  58 +-
+ platformio.ini                                |   4 +-
+ src/Mesh.cpp                                  |  16 +-
+ src/Mesh.h                                    |   2 +-
+ src/helpers/ClientACL.cpp                     |   4 +-
+ src/helpers/ClientACL.h                       |   2 +-
+ src/helpers/CommonCLI.cpp                     |  13 +-
+ src/helpers/NetworkService.cpp                | 494 +++++++++++++++---
+ src/helpers/NetworkService.h                  |  12 +
+ src/helpers/radiolib/CustomSX1262.h           |  63 ++-
+ src/helpers/radiolib/CustomSX1262Wrapper.h    |  10 +-
+ src/helpers/radiolib/RadioLibWrappers.cpp     |  41 ++
+ src/helpers/radiolib/RadioLibWrappers.h       |   7 +
+ src/helpers/radiolib/SX126xReset.h            |   4 +-
+ src/helpers/ui/CyrillicFont5x7.h              | 195 +++++++
+ src/helpers/ui/SSD1306Display.cpp             | 102 +++-
+ src/helpers/ui/SSD1306Display.h               |   8 +
+ src/helpers/web/WebPanelServer.cpp            | 171 +++++-
+ src/helpers/web/WebPanelServer.h              |   3 +
+ variants/eastmesh_mqtt/platformio.ini         |   7 +-
+ variants/heltec_v4/HeltecV4Board.cpp          |  22 +-
+ variants/heltec_v4/HeltecV4Board.h            |   1 +
+ variants/heltec_v4/LoRaFEMControl.cpp         |  32 ++
+ variants/heltec_v4/platformio.ini             |   3 +-
+ variants/heltec_v4/target.cpp                 |   2 +-
+ 30 files changed, 1541 insertions(+), 193 deletions(-)
+ create mode 100644 src/helpers/ui/CyrillicFont5x7.h
+
+diff --git a/arch/esp32/extra_scripts/generate_web_panel_cert.py b/arch/esp32/extra_scripts/generate_web_panel_cert.py
+index 80e605a..905be75 100644
+--- a/arch/esp32/extra_scripts/generate_web_panel_cert.py
++++ b/arch/esp32/extra_scripts/generate_web_panel_cert.py
+@@ -1,6 +1,7 @@
+ Import("env")
+ 
+ from pathlib import Path
++import shutil
+ import subprocess
+ import tempfile
+ 
+@@ -27,9 +28,10 @@ with tempfile.TemporaryDirectory() as tmp:
+     key_path = tmp_path / "web-panel-key.pem"
+     cert_path = tmp_path / "web-panel-cert.pem"
+ 
++    openssl_bin = shutil.which("openssl") or r"C:\Program Files\Git\usr\bin\openssl.exe"
+     try:
+         subprocess.run(
+-            ["openssl", "genrsa", "-out", str(key_path), "2048"],
++            [openssl_bin, "genrsa", "-out", str(key_path), "2048"],
+             check=True,
+             stdout=subprocess.PIPE,
+             stderr=subprocess.PIPE,
+@@ -37,7 +39,7 @@ with tempfile.TemporaryDirectory() as tmp:
+         )
+         subprocess.run(
+             [
+-                "openssl",
++                openssl_bin,
+                 "req",
+                 "-new",
+                 "-x509",
+diff --git a/boards/heltec_v4.json b/boards/heltec_v4.json
+index 36cdfc0..66eccc2 100644
+--- a/boards/heltec_v4.json
++++ b/boards/heltec_v4.json
+@@ -9,7 +9,7 @@
+     "extra_flags": [
+       "-DBOARD_HAS_PSRAM",
+       "-DARDUINO_USB_CDC_ON_BOOT=1",
+-      "-DARDUINO_USB_MODE=0",
++      "-DARDUINO_USB_MODE=1",
+       "-DARDUINO_RUNNING_CORE=1",
+       "-DARDUINO_EVENT_RUNNING_CORE=1"
+     ],
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index 452d3a1..5bbe926 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -1,5 +1,8 @@
+ #include "MyMesh.h"
+ #include <algorithm>
++#if defined(ESP32)
++  #include <esp_task_wdt.h>
++#endif
+ #include <cmath>
+ #include <cstdlib>
+ #include <helpers/sensors/LPPDataHelpers.h>
+@@ -8,6 +11,9 @@
+   #include <TBeam1WBoard.h>
+ #endif
+ 
++#if defined(ESP32)
++  #include <esp_heap_caps.h>
++#endif
+ #if defined(ESP32) && WITH_WEB_PANEL
+   #include <WiFi.h>
+ #endif
+@@ -439,6 +445,7 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
+     }
+ 
+     client = acl.putClient(sender, 0);  // add to contacts (if not already known)
++    if (client == NULL) return 0;
+     if (sender_timestamp <= client->last_timestamp) {
+       MESH_DEBUG_PRINTLN("Possible login replay attack!");
+       return 0;  // FATAL: client table is full -OR- replay attack
+@@ -760,6 +767,10 @@ bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
+     if (packet->getPathHashCount() >= _prefs.flood_max) return false;
+     if (packet->getRouteType() == ROUTE_TYPE_FLOOD && packet->getPathHashCount() >= _prefs.flood_max_unscoped) return false;
+     if (packet->getPayloadType() == PAYLOAD_TYPE_ADVERT && packet->getPathHashCount() >= _prefs.flood_max_advert) return false;
++    // Anti-storm filter: drop barely-decodable 5+ hop distant advert floods to protect airtime budget
++    if (packet->getPayloadType() == PAYLOAD_TYPE_ADVERT && packet->getPathHashCount() >= 5 && packet->getSNR() < -11.0f) {
++      return false;
++    }
+   }
+   if (packet->isRouteFlood() && recv_pkt_region == NULL) {
+     MESH_DEBUG_PRINTLN("allowPacketForward: unknown transport code, or wildcard not allowed for FLOOD packet");
+@@ -875,11 +886,73 @@ int MyMesh::calcRxDelay(float score, uint32_t air_time) const {
+   return (int)((pow(_prefs.rx_delay_base, 0.85f - score) - 1.0) * air_time);
+ }
+ 
++bool MyMesh::isVipAdminPacket(const mesh::Packet* packet) const {
++  if (!packet) return false;
++  uint8_t t = packet->getPayloadType();
++  if (!(t == PAYLOAD_TYPE_TXT_MSG || t == PAYLOAD_TYPE_REQ || t == PAYLOAD_TYPE_RESPONSE || t == PAYLOAD_TYPE_PATH)) {
++    return false;
++  }
++  if (packet->payload_len < 2) return false;
++  uint8_t dest_h = packet->payload[0];
++  uint8_t src_h = packet->payload[1];
++  for (int i = 0; i < acl.getNumClients(); i++) {
++    const ClientInfo* c = const_cast<ClientACL&>(acl).getClientByIdx(i);
++    if (c && c->isAdmin()) {
++      if (c->id.isHashMatch(&dest_h) || c->id.isHashMatch(&src_h)) return true;
++    }
++  }
++  return false;
++}
++
++void MyMesh::sendAdminAlert(const char* text) {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++  (void)text;
++  return;
++#endif
++  if (!text || !text[0]) return;
++  uint32_t ts = getRTCClock()->getCurrentTimeUnique();
++  // One blind repeat 12 s later. The same timestamp and text give a byte-identical packet (same packet hash), so a pager
++  // that already got the first copy drops the second as a duplicate, and one that missed it gets another chance.
++  strncpy(_alert_retry_text, text, sizeof(_alert_retry_text) - 1);
++  _alert_retry_text[sizeof(_alert_retry_text) - 1] = 0;
++  _alert_retry_ts = ts;
++  _alert_retry_at_ms = millis() + 12000UL;
++  if (_alert_retry_at_ms == 0) _alert_retry_at_ms = 1;
++  sendAdminAlertPackets(text, ts);
++}
++
++void MyMesh::sendAdminAlertPackets(const char* text, uint32_t ts, bool force_flood) {
++  if (!text || !text[0]) return;
++  uint8_t buf[120];
++  memcpy(buf, &ts, 4);
++  buf[4] = (TXT_TYPE_PLAIN << 2);
++  size_t tlen = strlen(text);
++  if (tlen > sizeof(buf) - 6) tlen = sizeof(buf) - 6;
++  memcpy(&buf[5], text, tlen);
++  buf[5 + tlen] = 0;
++  for (int i = 0; i < acl.getNumClients(); i++) {
++    ClientInfo* c = acl.getClientByIdx(i);
++    if (!c || !c->isAdmin()) continue;
++    mesh::Packet* pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, c->id, c->shared_secret, buf, 5 + tlen);
++    if (pkt) {
++      if (!force_flood && c->out_path_len != OUT_PATH_UNKNOWN) {
++        sendDirect(pkt, c->out_path, c->out_path_len, 400);
++      } else {
++        sendFloodScoped(default_scope, pkt, 400, _prefs.path_hash_mode + 1);
++      }
++    }
++  }
++}
++
+ uint32_t MyMesh::getRetransmitDelay(const mesh::Packet *packet) {
+   uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * _prefs.tx_delay_factor);
++  if (isVipAdminPacket(packet)) {
++    return getRNG()->nextInt(0, (t > 20 ? t : 20)); // VIP fast-track for admin pager traffic
++  }
+   return getRNG()->nextInt(0, 5*t + 1);
+ }
+ uint32_t MyMesh::getDirectRetransmitDelay(const mesh::Packet *packet) {
++  if (isVipAdminPacket(packet)) return 0; // Immediate direct hop for admin pager
+   uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * _prefs.direct_tx_delay_factor);
+   return getRNG()->nextInt(0, 5*t + 1);
+ }
+@@ -1052,7 +1125,8 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx,
+         }
+       }
+ 
+-      uint8_t temp[166];
++      // 5-byte datagram header + 3-byte reflected CLI prefix + 160-byte reply text + NUL
++      uint8_t temp[169];
+       char *command = (char *)&data[5];
+       char *reply = (char *)&temp[5];
+       if (is_retry) {
+@@ -1205,6 +1279,21 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
+   next_battery_sample_ms = 0;
+   next_history_sample_ms = 0;
+   next_local_advert = next_flood_advert = 0;
++  _last_rx_count = 0;
++  _last_rx_activity_ms = 0;
++  _next_health_check_ms = 0;
++  _lna_high_nf_ticks = 0;
++  _auto_lna_bypassed = false;
++  _agc_reset_pending = false;
++  _lna_bypass_until_ms = 0;
++  _alert_retry_text[0] = 0;
++  _alert_retry_ts = 0;
++  _alert_retry_at_ms = 0;
++  _low_heap_mins = 0;
++  _wifi_offline_since_ms = 0;
++  _boot_alert_sent = false;
++  _last_wifi_alert_ms = 0;
++  _last_lna_alert_ms = 0;
+   dirty_contacts_expiry = 0;
+   set_radio_at = revert_radio_at = 0;
+   _logging = false;
+@@ -1285,6 +1374,37 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   last_millis = millis();
+   // load persisted prefs
+   _cli.loadPrefs(_fs);
++#if defined(ESP32) && defined(YLGR_HUB_PROFILE)
++  // Ylgr one-shot tuning for a Heltec V4.3 hub (KCT8103L PA), opt-in with -D YLGR_HUB_PROFILE=1. It runs once, on the
++  // first boot after flashing (marker file /wolf_rep_v4), and raises the SX1262 drive to 21 dBm: about 28 dBm at the PA
++  // output, well above the upstream default. Check what your local rules allow before you enable it.
++  if (_fs != nullptr && !_fs->exists("/wolf_rep_v4")) {
++    _prefs.rx_delay_base = 0.0f;
++    _prefs.tx_delay_factor = 0.5f;
++    _prefs.direct_tx_delay_factor = 0.25f;
++    _prefs.airtime_factor = 0.5f;    // Higher TX airtime budget for a busy city mesh
++    _prefs.tx_power_dbm = 21;        // Max clean SX1262 drive into KCT8103L (~28.5 dBm at the PA output)
++    _prefs.rx_boosted_gain = 1;      // SX1262 +3 dB RX Boosted Gain strictly ON
++    _prefs.radio_fem_rxgain = 1;     // KCT8103L +20 dB LNA strictly ON
++    _prefs.agc_reset_interval = 15;  // 60s periodic SX1262 AGC + 869.618 MHz image calibration
++    _prefs.cad_enabled = 1;          // Hardware LoRa CAD before TX
++    if (_prefs.loop_detect == LOOP_DETECT_OFF) {
++      _prefs.loop_detect = LOOP_DETECT_MINIMAL;
++    }
++    if (_prefs.flood_max > 16) {
++      _prefs.flood_max = 16;
++    }
++    if (_prefs.flood_max_unscoped > 16) {
++      _prefs.flood_max_unscoped = 16;
++    }
++    _cli.savePrefs(_fs);
++    File mf = _fs->open("/wolf_rep_v4", "w", true);
++    if (mf) {
++      mf.print("4");
++      mf.close();
++    }
++  }
++#endif
+   acl.load(_fs, self_id);
+   // TODO: key_store.begin();
+   region_map.load(_fs);
+@@ -1378,6 +1498,8 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   applyGpsPrefs();
+ #endif
+ 
++  _last_rx_count = radio_driver.getPacketsRecv();
++  _last_rx_activity_ms = millis();
+   next_history_sample_ms = futureMillis(1000);
+ }
+ 
+@@ -1420,7 +1542,13 @@ bool MyMesh::formatFileSystem() {
+ #elif defined(RP2040_PLATFORM)
+   return LittleFS.format();
+ #elif defined(ESP32)
+-  return SPIFFS.format();
++  // SPIFFS.format() takes about a minute here, longer than the 30 s task watchdog the main task is subscribed to
++  // (main.cpp); a WDT reset mid-format leaves an unmountable partition. Unsubscribe while formatting.
++  // Re-subscribe only if this task was subscribed (the web panel may call this from the httpd task, which is not).
++  const bool was_subscribed = (esp_task_wdt_delete(NULL) == ESP_OK);
++  bool ok = SPIFFS.format();
++  if (was_subscribed) esp_task_wdt_add(NULL);
++  return ok;
+ #else
+ #error "need to implement file system erase"
+   return false;
+@@ -1542,7 +1670,7 @@ void MyMesh::formatStatsReply(char *reply, size_t reply_size) {
+   snprintf(reply,
+            reply_size,
+            "{\"battery_mv\":%u,\"uptime_secs\":%u,\"core0_util\":%.1f,\"errors\":%u,\"queue_len\":%u}",
+-           getBatteryMilliVolts(true),
++           getBatteryMilliVolts(false),   // cached: this runs on the httpd task, do not force an ADC sample
+            _ms->getMillis() / 1000,
+            _cpu_tracker.getCore0Util() * 100.0f,
+            _err_flags,
+@@ -2164,6 +2292,18 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+   } else if (strcmp(command, "get web.status") == 0 || strcmp(command, "get web") == 0) {
+     web.formatWebStatusReply(reply, 160);
++  } else if (strcmp(command, "get lna.state") == 0) {
++    // real state of the KCT8103L LNA: "get radio.fem.rxgain" shows the pref, which stays "on" while Auto-LNA holds a bypass
++    if (!board.canControlLoRaFemLna()) {
++      strcpy(reply, "> n/a");
++    } else if (!_prefs.radio_fem_rxgain) {
++      strcpy(reply, "> off");
++    } else if (_auto_lna_bypassed) {
++      sprintf(reply, "> bypass nf:%d reprobe:%lds", (int)_radio->getNoiseFloor(),
++              (long)((long)(_lna_bypass_until_ms - millis()) / 1000L));
++    } else {
++      sprintf(reply, "> on nf:%d high:%u/16", (int)_radio->getNoiseFloor(), (unsigned)_lna_high_nf_ticks);
++    }
+   } else if (strcmp(command, "get web.stats.status") == 0) {
+     snprintf(reply, 160,
+              "> enabled:%s history:%s mode:%s psram:%s psram_bytes:%lu boot_auto:%s samples:%u/%u events:%u/%u archive:%s",
+@@ -2231,6 +2371,13 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+ #if defined(ESP_PLATFORM)
+   } else if (memcmp(command, "get wifi.status", 15) == 0) {
+     network.formatWifiStatusReply(reply, 160);
++  } else if (strcmp(command, "wifi.scan") == 0 || strcmp(command, "get wifi.scan") == 0) {
++    network.formatWifiScanReply(reply, 160);
++  } else if (strcmp(command, "wifi.reconnect") == 0) {
++    network.reconnectWifi();
++    strcpy(reply, "OK - wifi reconnecting");
++  } else if (memcmp(command, "set wifi.txpower ", 17) == 0) {
++    network.setWifiTxPowerOverride(&command[17], reply, 160);
+   } else if (memcmp(command, "get wifi.ssid", 13) == 0) {
+     sprintf(reply, "> %s", network.getWifiSSID()[0] ? network.getWifiSSID() : "-");
+   } else if (memcmp(command, "get wifi.powersaving", 20) == 0) {
+@@ -2276,7 +2423,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+     if (network.setWifiPowerSave(&command[21])) {
+       strcpy(reply, "OK");
+     } else {
+-      strcpy(reply, "Err - use none|min|max");
++      strcpy(reply, "Err - powersave is fixed to none on this hub");
+     }
+ #endif
+ #ifdef WITH_MQTT_UPLINK
+@@ -2755,6 +2902,134 @@ void MyMesh::loop() {
+ 
+   mesh::Mesh::loop();
+ 
++  if (_alert_retry_at_ms != 0 && (long)(now - _alert_retry_at_ms) >= 0) {   // second copy of the last admin alert
++    _alert_retry_at_ms = 0;
++    // The repeat goes out as flood: the stored direct path may be stale, and the packet hash does not depend on the route.
++    sendAdminAlertPackets(_alert_retry_text, _alert_retry_ts, true);
++  }
++
++  // Deferred AGC reset after an Auto-LNA switch: never while a packet waits for TX or is being received
++  if (_agc_reset_pending && _mgr->getOutboundTotal() == 0 && !_radio->isReceiving()) {
++    _agc_reset_pending = false;
++    _radio->resetAGC();
++  }
++
++  // Non-destructive 20-minute Radio RX Watchdog (heals silent SX1262 / FEM glitches without MCU reboot)
++  {
++    const uint32_t curr_rx = radio_driver.getPacketsRecv();
++    if (curr_rx != _last_rx_count) {
++      _last_rx_count = curr_rx;
++      _last_rx_activity_ms = now;
++    } else if ((unsigned long)(now - _last_rx_activity_ms) >= 1200000UL &&
++               _mgr->getOutboundTotal() == 0 &&
++               !_radio->isReceiving() &&
++               (_radio->isInRecvMode() || (_err_flags & ERR_EVENT_STARTRX_TIMEOUT))) {
++      _radio->resetAGC();
++      if (revert_radio_at != 0 && set_radio_at == 0) {   // a temporary radio profile is active: stay on it
++        radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
++      } else {
++        radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++      }
++      radio_driver.setTxPower(_prefs.tx_power_dbm);
++      radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
++      board.setLoRaFemLnaEnabled(_prefs.radio_fem_rxgain && !_auto_lna_bypassed);   // do not undo an active Auto-LNA bypass
++      _err_flags &= ~(ERR_EVENT_STARTRX_TIMEOUT | ERR_EVENT_CAD_TIMEOUT);
++      _last_rx_activity_ms = now;
++    }
++  }
++
++  // Wolf3 Health Engine (runs every 15s): Auto-LNA Anti-Overload, Heap Guard, and LoRa Admin Alerts
++  if ((long)(now - _next_health_check_ms) >= 0) {
++    _next_health_check_ms = now + 15000UL;
++
++    // 1. One-shot boot notification to Admin pager (90s after boot, once radio/RTC settle)
++    if (!_boot_alert_sent && now >= 90000UL) {
++      _boot_alert_sent = true;
++      char msg[64];
++      snprintf(msg, sizeof(msg), "Хаб запущен: %s", board.getResetReasonString(board.getResetReason()));
++      sendAdminAlert(msg);
++    }
++
++    // 2. Dynamic Auto-LNA Anti-Overload for KCT8103L. Trips only on a real jump of the noise floor (above -82 dBm for 4 min):
++    //    the normal urban floor with the LNA on is about -92..-88 dBm, so the old -90 dBm / 2 min rule cut the LNA (-17..-20 dB RX) far too easily.
++    if (_prefs.radio_fem_rxgain && board.canControlLoRaFemLna()) {
++      int nf = _radio->getNoiseFloor();
++      if (!_auto_lna_bypassed) {
++        if (nf < 0 && nf > -82) {
++          _lna_high_nf_ticks++;
++          if (_lna_high_nf_ticks >= 16) { // 4 minutes continuously above -82 dBm (jammer / front-end overload)
++            board.setLoRaFemLnaEnabled(false);
++            _agc_reset_pending = true;   // done in loop() as soon as no TX is queued
++            _auto_lna_bypassed = true;
++            _lna_bypass_until_ms = now + 300000UL; // Re-probe LNA in 5 minutes
++            _lna_high_nf_ticks = 0;
++            if (_last_lna_alert_ms == 0 || (now - _last_lna_alert_ms) > 21600000UL) {
++              _last_lna_alert_ms = now;
++              char msg[64];
++              snprintf(msg, sizeof(msg), "Хаб: помеха NF=%dдБ, LNA->Bypass", nf);
++              sendAdminAlert(msg);
++            }
++          }
++        } else {
++          _lna_high_nf_ticks = 0;
++        }
++      } else if ((long)(now - _lna_bypass_until_ms) >= 0) {
++        board.setLoRaFemLnaEnabled(true);
++        _agc_reset_pending = true;
++        _auto_lna_bypassed = false;
++        _lna_high_nf_ticks = 0;
++      }
++    }
++
++#if defined(ESP32)
++    // 3. Wi-Fi Zombie-Link Watchdog + offline > 30 min alert to Admin pager
++    static uint8_t zombie_wifi_ticks = 0;
++    static uint8_t zombie_kicks = 0;       // consecutive kicks that did not bring MQTT back
++    static bool wifi_was_up = false;       // Wi-Fi connected at least once since boot
++    if (network.isWifiConnected()) {
++      wifi_was_up = true;
++      _wifi_offline_since_ms = 0;
++      if (isMqttActive() && !isMqttConnected()) {
++        // Wi-Fi claims connected but MQTT is dead: kick Wi-Fi after 3 min, then back off (6, 12, 24, 30 min).
++        // A broker or internet outage must not flap the Wi-Fi link (and drop the web panel) every 3 minutes.
++        uint16_t need = 12;
++        for (uint8_t k = 0; k < zombie_kicks && need < 120; k++) need *= 2;
++        if (need > 120) need = 120;
++        if (++zombie_wifi_ticks >= need) {
++          zombie_wifi_ticks = 0;
++          if (zombie_kicks < 6) zombie_kicks++;
++          network.reconnectWifi();
++        }
++      } else {
++        zombie_wifi_ticks = 0;
++        if (isMqttConnected()) zombie_kicks = 0;
++      }
++    } else {
++      zombie_wifi_ticks = 0;
++      if (_wifi_offline_since_ms == 0) _wifi_offline_since_ms = now ? now : 1;
++      // A hub whose Wi-Fi never came up since boot (weak 2.4 GHz link) gets ONE alert, not one every 6 hours.
++      if ((now - _wifi_offline_since_ms) > 1800000UL &&
++          (_last_wifi_alert_ms == 0 || (wifi_was_up && (now - _last_wifi_alert_ms) > 21600000UL))) {
++        _last_wifi_alert_ms = now;
++        sendAdminAlert("Хаб: Wi-Fi/MQTT нет >30м (LoRa OK)");
++      }
++    }
++
++    // 4. Internal SRAM fragmentation guard: check MALLOC_CAP_INTERNAL (not 2 MB PSRAM!) for Wi-Fi/TLS health
++    static uint8_t heap_tick = 0;
++    if (++heap_tick >= 4) { // every 60s
++      heap_tick = 0;
++      if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 20480U) {
++        if (++_low_heap_mins >= 5) {
++          board.reboot();
++        }
++      } else {
++        _low_heap_mins = 0;
++      }
++    }
++#endif
++  }
++
+   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
+     mesh::Packet *pkt = createSelfAdvert();
+     uint32_t delay_millis = 0;
+diff --git a/examples/simple_repeater/MyMesh.h b/examples/simple_repeater/MyMesh.h
+index 116864c..9266bb3 100644
+--- a/examples/simple_repeater/MyMesh.h
++++ b/examples/simple_repeater/MyMesh.h
+@@ -133,6 +133,21 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
+   unsigned long next_battery_sample_ms;
+   unsigned long next_history_sample_ms;
+   unsigned long next_local_advert, next_flood_advert;
++  uint32_t _last_rx_count;
++  unsigned long _last_rx_activity_ms;
++  unsigned long _next_health_check_ms;
++  uint8_t _lna_high_nf_ticks;
++  bool _auto_lna_bypassed;
++  bool _agc_reset_pending;   // Auto-LNA switched the front end: reset AGC once the TX queue is empty
++  unsigned long _lna_bypass_until_ms;
++  char _alert_retry_text[116];        // last admin alert: repeated once in case the first copy was lost on air
++  uint32_t _alert_retry_ts;
++  unsigned long _alert_retry_at_ms;   // 0 = nothing pending
++  uint8_t _low_heap_mins;
++  unsigned long _wifi_offline_since_ms;
++  bool _boot_alert_sent;
++  unsigned long _last_wifi_alert_ms;
++  unsigned long _last_lna_alert_ms;
+   bool _logging;
+   bool _archive_neighbours_dirty;
+   bool _battery_sample_valid;
+@@ -212,6 +227,9 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
+ 
+   File openAppend(const char* fname);
+   bool isLooped(const mesh::Packet* packet, const uint8_t max_counters[]);
++  bool isVipAdminPacket(const mesh::Packet* packet) const;
++  void sendAdminAlert(const char* text);
++  void sendAdminAlertPackets(const char* text, uint32_t ts, bool force_flood = false);
+ 
+ protected:
+   float getAirtimeBudgetFactor() const override {
+@@ -319,6 +337,36 @@ public:
+   bool formatWebStatsSeriesJson(const char* series, char* reply, size_t reply_size) override;
+   void loop();
+ 
++  uint32_t getUptimeSecs() const { return static_cast<uint32_t>(uptime_millis / 1000); }
++  int getNoiseFloorDbm() const { return _radio ? _radio->getNoiseFloor() : 0; }
++  uint16_t getDisplayBatteryMv() { return getBatteryMilliVolts(false); }
++  bool isMqttConnected() const {
++#ifdef WITH_MQTT_UPLINK
++    return mqtt.isAnyBrokerConnected();
++#else
++    return false;
++#endif
++  }
++  bool isMqttActive() const {
++#ifdef WITH_MQTT_UPLINK
++    return mqtt.isActive();
++#else
++    return false;
++#endif
++  }
++  bool isWifiUp() const {
++#if defined(ESP_PLATFORM)
++    return network.isWifiConnected();
++#else
++    return false;
++#endif
++  }
++  void forceWifiReconnect() {
++#if defined(ESP_PLATFORM)
++    network.reconnectWifi();
++#endif
++  }
++
+ #if defined(WITH_BRIDGE)
+   void setBridgeState(bool enable) override {
+     if (enable == bridge.isRunning()) return;
+diff --git a/examples/simple_repeater/UITask.cpp b/examples/simple_repeater/UITask.cpp
+index 6895207..de8f1aa 100644
+--- a/examples/simple_repeater/UITask.cpp
++++ b/examples/simple_repeater/UITask.cpp
+@@ -1,8 +1,14 @@
++#ifdef DISPLAY_CLASS
+ #include "UITask.h"
++#include "MyMesh.h"
+ #include <Arduino.h>
++#if defined(ESP_PLATFORM)
+ #include <WiFi.h>
++#endif
+ #include <helpers/CommonCLI.h>
+ 
++extern MyMesh the_mesh;
++
+ #ifndef USER_BTN_PRESSED
+ #define USER_BTN_PRESSED LOW
+ #endif
+@@ -33,73 +39,94 @@ void UITask::begin(NodePrefs* node_prefs, const char* build_date, const char* fi
+   _node_prefs = node_prefs;
+   _display->turnOn();
+ 
+-  // strip off dash and commit hash by changing dash to null terminator
+-  // e.g: v1.2.3-abcdef -> v1.2.3
+-  char *version = strdup(firmware_version);
+-  char *dash = strchr(version, '-');
+-  if(dash){
+-    *dash = 0;
+-  }
+-
+-  // v1.2.3 (1 Jan 2025)
+-  sprintf(_version_info, "%s (%s)", version, build_date);
++  (void)build_date;
++  snprintf(_version_info, sizeof(_version_info), "%s", firmware_version ? firmware_version : "wolf1");
+ }
+ 
+ void UITask::renderCurrScreen() {
+   char tmp[80];
+-  if (millis() < BOOT_SCREEN_MILLIS) { // boot screen
+-    // meshcore logo
++  if (millis() < BOOT_SCREEN_MILLIS) {
+     _display->setColor(DisplayDriver::BLUE);
+     int logoWidth = 128;
+     _display->drawXbm((_display->width() - logoWidth) / 2, 3, meshcore_logo, logoWidth, 13);
+ 
+-    // meshcore website
+-    const char* website = "https://meshcore.io";
++    const char* subtitle = "Ylgr by RudyWolf";
+     _display->setColor(DisplayDriver::LIGHT);
+     _display->setTextSize(1);
+-    uint16_t websiteWidth = _display->getTextWidth(website);
+-    _display->setCursor((_display->width() - websiteWidth) / 2, 22);
+-    _display->print(website);
++    uint16_t subWidth = _display->getTextWidth(subtitle);
++    _display->setCursor((_display->width() - subWidth) / 2, 23);
++    _display->print(subtitle);
+ 
+-    // version info
+-    _display->setColor(DisplayDriver::LIGHT);
+-    _display->setTextSize(1);
+-    uint16_t versionWidth = _display->getTextWidth(_version_info);
+-    _display->setCursor((_display->width() - versionWidth) / 2, 35);
+-    _display->print(_version_info);
++    const char* ver = _version_info;
++    uint16_t verWidth = _display->getTextWidth(ver);
++    _display->setCursor((_display->width() - verWidth) / 2, 36);
++    _display->print(ver);
+ 
+-    // node type
+-    const char* node_type = "< Repeater >";
++    const char* node_type = "< MOW 869.618 >";
+     uint16_t typeWidth = _display->getTextWidth(node_type);
+-    _display->setCursor((_display->width() - typeWidth) / 2, 48);
++    _display->setCursor((_display->width() - typeWidth) / 2, 50);
+     _display->print(node_type);
+-  } else {  // home screen
+-    // node name
++  } else {
++    // Line 1: Node Name + divider
+     _display->setCursor(0, 0);
+     _display->setTextSize(1);
+     _display->setColor(DisplayDriver::GREEN);
+     _display->print(_node_prefs->node_name);
++    _display->fillRect(0, 9, 128, 1);
+ 
+-    // freq / sf
+-    _display->setCursor(0, 20);
++    // Line 2: Radio params + TX + CAD
++    _display->setCursor(0, 12);
+     _display->setColor(DisplayDriver::YELLOW);
+-    sprintf(tmp, "FREQ: %06.3f SF%d", _node_prefs->freq, _node_prefs->sf);
++    snprintf(tmp, sizeof(tmp), "%.3f SF%u TX%d%s",
++             _node_prefs->freq,
++             (unsigned)_node_prefs->sf,
++             (int)_node_prefs->tx_power_dbm,
++             _node_prefs->cad_enabled ? " CAD" : "");
+     _display->print(tmp);
+ 
+-    // bw / cr
+-    _display->setCursor(0, 30);
+-    sprintf(tmp, "BW: %03.2f CR: %d", _node_prefs->bw, _node_prefs->cr);
++    // Line 3: Live packet stats + Noise Floor
++    _display->setCursor(0, 22);
++    snprintf(tmp, sizeof(tmp), "RX:%lu TX:%lu NF:%d",
++             (unsigned long)radio_driver.getPacketsRecv(),
++             (unsigned long)radio_driver.getPacketsSent(),
++             the_mesh.getNoiseFloorDbm());
+     _display->print(tmp);
+ 
+-    // WiFi IP
+-    _display->setCursor(0, 40);
+-    if (WiFi.status() == WL_CONNECTED) {
++    // Line 4 & 5: Wi-Fi IP + RSSI + MQTT status
++#if defined(ESP_PLATFORM)
++    bool wifi_on = (WiFi.getMode() != WIFI_OFF);
++    bool wifi_up = wifi_on && (WiFi.status() == WL_CONNECTED);
++    _display->setCursor(0, 33);
++    if (wifi_up) {
+       IPAddress ip = WiFi.localIP();
+-      snprintf(tmp, sizeof(tmp), "IP: %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
++      snprintf(tmp, sizeof(tmp), "IP:%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
++    } else if (!wifi_on) {
++      snprintf(tmp, sizeof(tmp), "WiFi: тихий сон (LNA)");
++    } else {
++      snprintf(tmp, sizeof(tmp), "WiFi: поиск сети...");
++    }
++    _display->print(tmp);
++
++    _display->setCursor(0, 43);
++    const char* mqtt_str = the_mesh.isMqttConnected() ? "OK" : (the_mesh.isMqttActive() ? ".." : "off");
++    if (wifi_up) {
++      snprintf(tmp, sizeof(tmp), "WiFi:%ddBm MQTT:%s", (int)WiFi.RSSI(), mqtt_str);
+     } else {
+-      snprintf(tmp, sizeof(tmp), "IP: -");
++      snprintf(tmp, sizeof(tmp), "LNA:%s MQTT:%s",
++               _node_prefs->radio_fem_rxgain ? "ON" : "off",
++               mqtt_str);
+     }
+     _display->print(tmp);
++#endif
++
++    // Line 6: Uptime + Voltage
++    _display->setCursor(0, 54);
++    uint32_t up = the_mesh.getUptimeSecs();
++    uint32_t hrs = up / 3600;
++    uint32_t mins = (up % 3600) / 60;
++    float vbat = the_mesh.getDisplayBatteryMv() / 1000.0f;
++    snprintf(tmp, sizeof(tmp), "Up:%luh%02lum  %.2fV", (unsigned long)hrs, (unsigned long)mins, vbat);
++    _display->print(tmp);
+   }
+ }
+ 
+@@ -108,17 +135,16 @@ void UITask::loop() {
+   if (millis() >= _next_read) {
+     int btnState = digitalRead(PIN_USER_BTN);
+     if (btnState != _prevBtnState) {
+-      if (btnState == USER_BTN_PRESSED) {  // pressed?
+-        if (_display->isOn()) {
+-          // TODO: any action ?
+-        } else {
++      if (btnState == USER_BTN_PRESSED) {
++        if (!_display->isOn()) {
+           _display->turnOn();
+         }
+-        _auto_off = millis() + AUTO_OFF_MILLIS;   // extend auto-off timer
++        _auto_off = millis() + AUTO_OFF_MILLIS;
++        _next_refresh = 0;  // redraw immediately on button press
+       }
+       _prevBtnState = btnState;
+     }
+-    _next_read = millis() + 200;  // 5 reads per second
++    _next_read = millis() + 100;
+   }
+ #endif
+ 
+@@ -128,10 +154,11 @@ void UITask::loop() {
+       renderCurrScreen();
+       _display->endFrame();
+ 
+-      _next_refresh = millis() + 1000;   // refresh every second
++      _next_refresh = millis() + 1000;
+     }
+     if (millis() > _auto_off) {
+       _display->turnOff();
+     }
+   }
+ }
++#endif
+diff --git a/examples/simple_repeater/main.cpp b/examples/simple_repeater/main.cpp
+index d5bef9d..3b37bed 100644
+--- a/examples/simple_repeater/main.cpp
++++ b/examples/simple_repeater/main.cpp
+@@ -1,5 +1,9 @@
+ #include <Arduino.h>   // needed for PlatformIO
+ #include <Mesh.h>
++#ifdef ESP32
++  #include <esp_bt.h>
++  #include <esp_task_wdt.h>
++#endif
+ 
+ #include "MyMesh.h"
+ #include <helpers/ArchiveStorage.h>
+@@ -29,7 +33,44 @@ static unsigned long userBtnDownAt = 0;
+ #define USER_BTN_HOLD_OFF_MILLIS 1500
+ #endif
+ 
++#if !defined(DISPLAY_CLASS) && defined(PIN_USER_BTN) && !defined(_SEEED_SENSECAP_SOLAR_H_)
++namespace {
++struct HeadlessBtnState {
++  int prev_btn = HIGH;
++  unsigned long btn_down_ms = 0;
++  bool long_fired = false;
++} g_headless_btn;
++
++// Completely dark (zero LED blinks!) headless PRG button handler
++void updateHeadlessRepeaterButton() {
++  const unsigned long now = millis();
++  if (now <= 5000UL) return;
++  int btn = digitalRead(PIN_USER_BTN);
++  if (btn == LOW && g_headless_btn.prev_btn == HIGH) {
++    g_headless_btn.btn_down_ms = now;
++    g_headless_btn.long_fired = false;
++  } else if (btn == LOW && g_headless_btn.btn_down_ms != 0 && !g_headless_btn.long_fired) {
++    if (now - g_headless_btn.btn_down_ms >= 1500UL) {
++      g_headless_btn.long_fired = true;
++      the_mesh.sendSelfAdvertisement(200, true);
++    }
++  } else if (btn == HIGH && g_headless_btn.prev_btn == LOW && g_headless_btn.btn_down_ms != 0) {
++    unsigned long held = now - g_headless_btn.btn_down_ms;
++    g_headless_btn.btn_down_ms = 0;
++    if (!g_headless_btn.long_fired && held >= 40UL) {
++      the_mesh.forceWifiReconnect();
++    }
++  }
++  g_headless_btn.prev_btn = btn;
++}
++}  // namespace
++#endif
++
+ void setup() {
++#ifdef ESP32
++  // Repeater does not use Bluetooth: release ~60 KB of internal BT controller RAM for Web/TLS/MQTT
++  esp_bt_mem_release(ESP_BT_MODE_BTDM);
++#endif
+   Serial.begin(115200);
+   delay(1000);
+ 
+@@ -87,6 +128,9 @@ void setup() {
+ 
+   Serial.print("Repeater ID: ");
+   mesh::Utils::printHex(Serial, the_mesh.self_id.pub_key, PUB_KEY_SIZE); Serial.println();
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++  Serial.println("[RF-SAFE] LORA_RF_KILL=1 active: KCT8103L VFEM=0V & SX1262 TX locked OFF (antenna-less Wi-Fi test mode)");
++#endif
+ 
+   command[0] = 0;
+ 
+@@ -96,17 +140,27 @@ void setup() {
+ 
+ #ifdef DISPLAY_CLASS
+   ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
++#elif defined(PIN_USER_BTN)
++  pinMode(PIN_USER_BTN, INPUT_PULLUP);
+ #endif
+ 
+   // send out initial zero hop Advertisement to the mesh
+-#if ENABLE_ADVERT_ON_BOOT == 1
++#if ENABLE_ADVERT_ON_BOOT == 1 && !(defined(LORA_RF_KILL) && LORA_RF_KILL)
+   the_mesh.sendSelfAdvertisement(16000, false);
+ #endif
+ 
+   board.onBootComplete();
++#ifdef ESP32
++  // 30-second hardware Task Watchdog: auto-recovers from any Wi-Fi/TCP/TLS hard lockup
++  esp_task_wdt_init(30, true);
++  esp_task_wdt_add(NULL);
++#endif
+ }
+ 
+ void loop() {
++#ifdef ESP32
++  esp_task_wdt_reset();
++#endif
+ #if defined(TBEAM_1W)
+   board.updateFanControl();
+ #endif
+@@ -156,6 +210,8 @@ void loop() {
+   sensors.loop();
+ #ifdef DISPLAY_CLASS
+   ui_task.loop();
++#elif defined(PIN_USER_BTN) && !defined(_SEEED_SENSECAP_SOLAR_H_)
++  updateHeadlessRepeaterButton();
+ #endif
+   rtc_clock.tick();
+ 
+diff --git a/platformio.ini b/platformio.ini
+index 44390ff..481388d 100644
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -19,8 +19,8 @@ monitor_speed = 115200
+ lib_deps =
+   SPI
+   Wire
+-  jgromes/RadioLib @ ^7.6.0
+-  rweather/Crypto @ ^0.4.0
++  jgromes/RadioLib @ 7.8.1
++  rweather/Crypto @ 0.4.0
+   adafruit/RTClib @ ^2.1.3
+   melopero/Melopero RV3028 @ ^1.1.0
+   electroniccats/CayenneLPP @ 1.6.1
+diff --git a/src/Mesh.cpp b/src/Mesh.cpp
+index 87ad61a..f73da71 100644
+--- a/src/Mesh.cpp
++++ b/src/Mesh.cpp
+@@ -86,12 +86,13 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
+     }
+ 
+     if (self_id.isHashMatch(pkt->path, pkt->getPathHashSize()) && allowPacketForward(pkt)) {
++      uint32_t d = getDirectRetransmitDelay(pkt);
+       if (pkt->getPayloadType() == PAYLOAD_TYPE_MULTIPART) {
+-        return forwardMultipartDirect(pkt);
++        return forwardMultipartDirect(pkt, d);
+       } else if (pkt->getPayloadType() == PAYLOAD_TYPE_ACK) {
+         if (!_tables->hasSeen(pkt)) {  // don't retransmit!
+           removeSelfFromPath(pkt);
+-          routeDirectRecvAcks(pkt, 0);
++          routeDirectRecvAcks(pkt, d);
+         }
+         return ACTION_RELEASE;
+       }
+@@ -99,7 +100,6 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
+       if (!_tables->hasSeen(pkt)) {
+         removeSelfFromPath(pkt);
+ 
+-        uint32_t d = getDirectRetransmitDelay(pkt);
+         return ACTION_RETRANSMIT_DELAYED(0, d);  // Routed traffic is HIGHEST priority 
+       }
+     }
+@@ -155,6 +155,10 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
+               if (pkt->getPayloadType() == PAYLOAD_TYPE_PATH) {
+                 int k = 0;
+                 uint8_t path_len = data[k++];
++                if (!Packet::isValidPathLen(path_len)) {
++                  MESH_DEBUG_PRINTLN("%s PAYLOAD_TYPE_PATH, bad path_len: %u", getLogDateTime(), (uint32_t)path_len);
++                  break;
++                }
+                 uint8_t hash_size = (path_len >> 6) + 1;
+                 uint8_t hash_count = path_len & 63;
+                 uint8_t* path = &data[k]; k += hash_size*hash_count;
+@@ -342,7 +346,7 @@ DispatcherAction Mesh::routeRecvPacket(Packet* packet) {
+   return ACTION_RELEASE;
+ }
+ 
+-DispatcherAction Mesh::forwardMultipartDirect(Packet* pkt) {
++DispatcherAction Mesh::forwardMultipartDirect(Packet* pkt, uint32_t delay_millis) {
+   uint8_t remaining = pkt->payload[0] >> 4;  // num of packets in this multipart sequence still to be sent
+   uint8_t type = pkt->payload[0] & 0x0F;
+ 
+@@ -355,7 +359,7 @@ DispatcherAction Mesh::forwardMultipartDirect(Packet* pkt) {
+ 
+     if (!_tables->hasSeen(&tmp)) {   // don't retransmit!
+       removeSelfFromPath(&tmp);
+-      routeDirectRecvAcks(&tmp, ((uint32_t)remaining + 1) * 300);  // expect multipart ACKs 300ms apart (x2)
++      routeDirectRecvAcks(&tmp, delay_millis + ((uint32_t)remaining + 1) * 300);  // expect multipart ACKs 300ms apart (x2)
+     }
+   }
+   return ACTION_RELEASE;
+@@ -365,13 +369,13 @@ void Mesh::routeDirectRecvAcks(Packet* packet, uint32_t delay_millis) {
+   if (!packet->isMarkedDoNotRetransmit()) {
+     uint8_t extra = getExtraAckTransmitCount();
+     while (extra > 0) {
+-      delay_millis += getDirectRetransmitDelay(packet) + 300;
+       auto a1 = createMultiAck(packet->payload, packet->payload_len, extra);
+       if (a1) {
+         a1->path_len = Packet::copyPath(a1->path, packet->path, packet->path_len);
+         a1->header &= ~PH_ROUTE_MASK;
+         a1->header |= ROUTE_TYPE_DIRECT;
+         sendPacket(a1, 0, delay_millis);
++        delay_millis += 300;
+       }
+       extra--;
+     }
+diff --git a/src/Mesh.h b/src/Mesh.h
+index 2302d6b..30d13a8 100644
+--- a/src/Mesh.h
++++ b/src/Mesh.h
+@@ -31,7 +31,7 @@ class Mesh : public Dispatcher {
+   void removeSelfFromPath(Packet* packet);
+   void routeDirectRecvAcks(Packet* packet, uint32_t delay_millis);
+   //void routeRecvAcks(Packet* packet, uint32_t delay_millis);
+-  DispatcherAction forwardMultipartDirect(Packet* pkt);
++  DispatcherAction forwardMultipartDirect(Packet* pkt, uint32_t delay_millis);
+ 
+ protected:
+   DispatcherAction onRecvPacket(Packet* pkt) override;
+diff --git a/src/helpers/ClientACL.cpp b/src/helpers/ClientACL.cpp
+index 1282382..9e92552 100644
+--- a/src/helpers/ClientACL.cpp
++++ b/src/helpers/ClientACL.cpp
+@@ -96,7 +96,7 @@ ClientInfo* ClientACL::getClient(const uint8_t* pubkey, int key_len) {
+ 
+ ClientInfo* ClientACL::putClient(const mesh::Identity& id, uint8_t init_perms) {
+   uint32_t min_time = 0xFFFFFFFF;
+-  ClientInfo* oldest = &clients[MAX_CLIENTS - 1];
++  ClientInfo* oldest = NULL;
+   for (int i = 0; i < num_clients; i++) {
+     if (id.matches(clients[i].id)) return &clients[i];  // already known
+     if (!clients[i].isAdmin() && clients[i].last_activity < min_time) {
+@@ -109,6 +109,7 @@ ClientInfo* ClientACL::putClient(const mesh::Identity& id, uint8_t init_perms) {
+   if (num_clients < MAX_CLIENTS) {
+     c = &clients[num_clients++];
+   } else {
++    if (oldest == NULL) return NULL; // every entry is an admin, so don't evict
+     c = oldest;  // evict least active contact
+   }
+   memset(c, 0, sizeof(*c));
+@@ -135,6 +136,7 @@ bool ClientACL::applyPermissions(const mesh::LocalIdentity& self_id, const uint8
+ 
+     mesh::Identity id(pubkey);
+     c = putClient(id, 0);
++    if (c == NULL) return false; // couldn't put client
+ 
+     c->permissions = perms;  // update their permissions
+     self_id.calcSharedSecret(c->shared_secret, pubkey);
+diff --git a/src/helpers/ClientACL.h b/src/helpers/ClientACL.h
+index b758f70..f95cd2b 100644
+--- a/src/helpers/ClientACL.h
++++ b/src/helpers/ClientACL.h
+@@ -52,7 +52,7 @@ public:
+   bool clear();
+ 
+   ClientInfo* getClient(const uint8_t* pubkey, int key_len);
+-  ClientInfo* putClient(const mesh::Identity& id, uint8_t init_perms);
++  ClientInfo* putClient(const mesh::Identity& id, uint8_t init_perms);  // returns NULL if table is full and all entries are admins
+   bool applyPermissions(const mesh::LocalIdentity& self_id, const uint8_t* pubkey, int key_len, uint8_t perms);
+ 
+   int getNumClients() const { return num_clients; }
+diff --git a/src/helpers/CommonCLI.cpp b/src/helpers/CommonCLI.cpp
+index cfac346..856126e 100644
+--- a/src/helpers/CommonCLI.cpp
++++ b/src/helpers/CommonCLI.cpp
+@@ -755,10 +755,15 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "OK");
+     }
+   } else if (memcmp(config, "tx ", 3) == 0) {
+-    _prefs->tx_power_dbm = atoi(&config[3]);
+-    savePrefs();
+-    _callbacks->setTxPower(_prefs->tx_power_dbm);
+-    strcpy(reply, "OK");
++    int tx_dbm = atoi(&config[3]);
++    if (tx_dbm < -9 || tx_dbm > 22) {   // SX1262 range
++      strcpy(reply, "Error, tx must be -9..22 dBm");
++    } else {
++      _prefs->tx_power_dbm = tx_dbm;
++      savePrefs();
++      _callbacks->setTxPower(_prefs->tx_power_dbm);
++      strcpy(reply, "OK");
++    }
+   } else if (sender_timestamp == 0 && memcmp(config, "freq ", 5) == 0) {
+     _prefs->freq = atof(&config[5]);
+     savePrefs();
+diff --git a/src/helpers/NetworkService.cpp b/src/helpers/NetworkService.cpp
+index 118a679..7367e50 100644
+--- a/src/helpers/NetworkService.cpp
++++ b/src/helpers/NetworkService.cpp
+@@ -1,21 +1,128 @@
+ #include "NetworkService.h"
+ 
+ #include <helpers/TxtDataHelpers.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+ 
+ #if defined(ESP_PLATFORM)
+   #include <WiFi.h>
++  #include <esp_wifi.h>
+   #include <esp_sntp.h>
++  #include <lwip/inet.h>
+ #endif
+ 
+ namespace {
+ 
+ #if defined(ESP_PLATFORM)
+-constexpr unsigned long kWifiRetryMillis = 15000;
+-constexpr unsigned long kWifiConnectTimeoutMillis = 45000;
+-constexpr time_t kMinSaneEpoch = 1767225600;  // 2026-01-01T00:00:00Z
+-constexpr time_t kMaxOutOfSync = 86400;  // 24h
++constexpr unsigned long kWifiAttemptWindowMillis = 18000;   // 18s full window for all-channel scan + WPA + DHCP
++constexpr unsigned long kWifiFastRetrySettleMs   = 3000;    // Quick retry after explicit DISCONNECTED event
++// When the router stays unreachable (weak internal 2.4 GHz antenna: the bench test saw the AP at -83 dBm and AUTH_EXPIRE) the
++// cool-down grows 25s -> 60s -> 120s -> 300s (capped at the last step). Reset on connect or manual reconnect.
++constexpr unsigned long kWifiBackoffSteps[4] = { 25000UL, 60000UL, 120000UL, 300000UL };
++constexpr uint8_t       kWifiNumProfiles         = 4;
++constexpr uint8_t       kWifiMaxFastAttempts     = 4;       // Test all 4 RF profiles before silent cooldown
++constexpr time_t kMinSaneEpoch = 1767225600;                // 2026-01-01T00:00:00Z
++constexpr time_t kMaxOutOfSync = 86400;                     // 24h
++
++struct WifiRfProfile {
++  const char* label;
++  uint8_t protocol_mask;
++  int8_t max_tx_qdBm; // units of 0.25 dBm (e.g. 78 = 19.5 dBm)
++};
++
++// RF profiles verified live on a Heltec V4.3 with a WPA2/WPA3 home router:
++// All profiles keep 802.11b/g/n HT20 + PMF enabled because WPA2/WPA3 routers require HT capabilities.
++// 0: 19.5 dBm 11b/g/n HT20 - live-proven 1.2s 1st-try connect on Heltec V4.3 internal SMD 2.4 GHz antenna!
++// 1: 18.5 dBm 11b/g/n HT20 - high-power linear fallback (also live-proven 1st-try connect)
++// 2: 17.5 dBm 11b/g/n HT20 - balanced wall-penetration fallback
++// 3: 16.0 dBm 11b/g/n HT20 - close-range anti-saturation fallback
++const WifiRfProfile kRfProfiles[kWifiNumProfiles] = {
++  {"19.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 78},
++  {"18.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 74},
++  {"17.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 70},
++  {"16.0dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 64},
++};
++
++volatile uint8_t       g_last_disc_reason = 0;
++volatile unsigned long g_last_disc_ms = 0;
++volatile uint32_t      g_disc_count = 0;
++volatile uint32_t      g_conn_count = 0;
++volatile uint8_t       g_assoc_channel = 0;
++volatile bool          g_got_disconnect_since_attempt = false;
++
++const char* wifiReasonName(uint8_t r) {
++  switch (r) {
++    case 0:   return "NONE";
++    case 1:   return "UNSPECIFIED";
++    case 2:   return "AUTH_EXPIRE";
++    case 3:   return "AUTH_LEAVE";
++    case 4:   return "ASSOC_EXPIRE";
++    case 5:   return "ASSOC_TOOMANY";
++    case 6:   return "NOT_AUTHED";
++    case 7:   return "NOT_ASSOCED";
++    case 8:   return "ASSOC_LEAVE";
++    case 14:  return "MIC_FAILURE";
++    case 15:  return "4WAY_TIMEOUT";
++    case 23:  return "802_1X_FAIL";
++    case 200: return "BEACON_TIMEOUT";
++    case 201: return "NO_AP_FOUND";
++    case 202: return "AUTH_FAIL";
++    case 203: return "ASSOC_FAIL";
++    case 204: return "HANDSHAKE_TIMEOUT";
++    case 205: return "CONNECTION_FAIL";
++    case 206: return "AP_TSF_RESET";
++    default:  return "OTHER";
++  }
++}
++
++const char* wifiAuthName(wifi_auth_mode_t m) {
++  switch (m) {
++    case WIFI_AUTH_OPEN:            return "OPEN";
++    case WIFI_AUTH_WEP:             return "WEP";
++    case WIFI_AUTH_WPA_PSK:         return "WPA";
++    case WIFI_AUTH_WPA2_PSK:        return "WPA2";
++    case WIFI_AUTH_WPA_WPA2_PSK:    return "WPA/2";
++    case WIFI_AUTH_WPA3_PSK:        return "WPA3";
++    case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA2/3";
++    default:                        return "ENT/OTH";
++  }
++}
++
++void onWifiArduinoEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
++  switch (event) {
++    case ARDUINO_EVENT_WIFI_STA_CONNECTED: {
++      const auto& c = info.wifi_sta_connected;
++      g_assoc_channel = c.channel;
++      Serial.printf("[WIFI] ASSOCIATED ch=%u bssid=%02X:%02X:%02X:%02X:%02X:%02X auth=%u\n",
++                    c.channel, c.bssid[0], c.bssid[1], c.bssid[2], c.bssid[3], c.bssid[4], c.bssid[5],
++                    (unsigned)c.authmode);
++      break;
++    }
++    case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
++      g_conn_count++;
++      g_got_disconnect_since_attempt = false;
++      Serial.printf("[WIFI] GOT_IP ip=%s gw=%s rssi=%d ch=%u\n",
++                    WiFi.localIP().toString().c_str(),
++                    WiFi.gatewayIP().toString().c_str(),
++                    WiFi.RSSI(),
++                    (unsigned)WiFi.channel());
++      break;
++    }
++    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
++      const uint8_t reason = info.wifi_sta_disconnected.reason;
++      g_last_disc_reason = reason;
++      g_last_disc_ms = millis();
++      g_disc_count++;
++      g_got_disconnect_since_attempt = true;
++      Serial.printf("[WIFI] DISCONNECTED reason=%u(%s) total_disc=%lu\n",
++                    (unsigned)reason, wifiReasonName(reason), (unsigned long)g_disc_count);
++      break;
++    }
++    default:
++      break;
++  }
++}
+ 
+ int getWifiQualityPercent(int rssi_dbm) {
+   if (rssi_dbm <= -100) {
+@@ -44,7 +151,10 @@ const char* getWifiQualityLabel(int rssi_dbm) {
+ }  // namespace
+ 
+ NetworkService::NetworkService()
+-    : _fs(nullptr), _prefs{}, _wifi_started(false), _sntp_started(false), _have_time_sync(false), _last_wifi_attempt(0), _last_time_sync(0) {
++    : _fs(nullptr), _prefs{}, _wifi_started(false), _sntp_started(false), _have_time_sync(false),
++      _events_registered(false), _last_wifi_attempt(0), _wifi_backoff_until(0), _last_keepalive_ms(0),
++      _wifi_fail_count(0), _preferred_profile(0), _active_profile(0), _manual_tx_qdBm(0), _last_time_sync(0),
++      _backoff_level(0) {
+   NetworkPrefsStore::setDefaults(_prefs);
+ }
+ 
+@@ -54,19 +164,41 @@ void NetworkService::begin(FILESYSTEM* fs,
+                            const char* legacy_wifi_pwd) {
+   _fs = fs;
+   NetworkPrefsStore::load(_fs, _prefs, legacy_wifi_powersave, legacy_wifi_ssid, legacy_wifi_pwd);
++#if defined(ESP_PLATFORM)
++  // Stationary repeater runs on mains power: force power-save OFF if previously set to modem-sleep (causes DTIM drops!)
++  if (_prefs.wifi_powersave != 0) {
++    _prefs.wifi_powersave = 0;
++    savePrefs();
++  }
++  if (!_events_registered) {
++    WiFi.onEvent(onWifiArduinoEvent);
++    _events_registered = true;
++  }
++#endif
++}
++
++#if defined(ESP_PLATFORM)
++void NetworkService::stopSntpSafe() {
++  if (sntp_enabled()) {
++    sntp_stop();
++  }
++  _sntp_started = false;
++  _have_time_sync = false;
+ }
++#endif
+ 
+ void NetworkService::end() {
+ #if defined(ESP_PLATFORM)
++  stopSntpSafe();
+   if (_wifi_started) {
+-    WiFi.disconnect(true, true);
++    WiFi.disconnect(true, false);
+     WiFi.mode(WIFI_OFF);
+   }
+ #endif
+   _wifi_started = false;
+-  _sntp_started = false;
+-  _have_time_sync = false;
+   _last_wifi_attempt = 0;
++  _wifi_backoff_until = 0;
++  _wifi_fail_count = 0;
+ }
+ 
+ void NetworkService::loop(bool network_required) {
+@@ -107,22 +239,19 @@ bool NetworkService::setWifiPowerSave(const char* mode) {
+     return false;
+   }
+ 
+-  uint8_t next_mode;
+-  if (strcmp(mode, "none") == 0) {
+-    next_mode = 0;
+-  } else if (strcmp(mode, "min") == 0) {
+-    next_mode = 1;
+-  } else if (strcmp(mode, "max") == 0) {
+-    next_mode = 2;
+-  } else {
++  // Power save is fixed to none on this mains-powered hub (begin() forces it back to 0 on every boot),
++  // so only 'none' is accepted; anything else would silently revert after a reboot.
++  if (strcmp(mode, "none") != 0) {
+     return false;
+   }
+-
+-  _prefs.wifi_powersave = next_mode;
++  if (_prefs.wifi_powersave == 0) {
++    return true;
++  }
++  _prefs.wifi_powersave = 0;
+   bool ok = savePrefs();
+ #if defined(ESP_PLATFORM)
+   if (_wifi_started) {
+-    ok = WiFi.setSleep(toEspPowerSave(_prefs.wifi_powersave)) && ok;
++    esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
+   }
+ #endif
+   return ok;
+@@ -136,57 +265,168 @@ const char* NetworkService::getWifiPowerSave() const {
+ #endif
+ }
+ 
++bool NetworkService::setWifiTxPowerOverride(const char* arg, char* reply, size_t reply_size) {
++#if defined(ESP_PLATFORM)
++  if (!arg || !arg[0]) return false;
++  while (*arg == ' ') arg++;
++  if (strncmp(arg, "auto", 4) == 0) {
++    _manual_tx_qdBm = 0;
++    reconnectWifi();
++    snprintf(reply, reply_size, "OK - wifi.txpower auto");
++    return true;
++  }
++  float dbm = strtof(arg, nullptr);
++  if (dbm < 8.5f || dbm > 19.5f) {
++    snprintf(reply, reply_size, "Err - use auto or 8.5..19.5");
++    return false;
++  }
++  _manual_tx_qdBm = static_cast<int8_t>(dbm * 4.0f + 0.5f);
++  if (_wifi_started) {
++    esp_wifi_set_max_tx_power(_manual_tx_qdBm);
++  }
++  snprintf(reply, reply_size, "OK - wifi.txpower %.2fdBm", _manual_tx_qdBm * 0.25f);
++  return true;
++#else
++  (void)arg;
++  snprintf(reply, reply_size, "Err - unsupported");
++  return false;
++#endif
++}
++
+ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const {
+ #if defined(ESP_PLATFORM)
+   const char* status = "disconnected";
+   const char* state = "disconnected";
+-  wl_status_t wifi_status = WiFi.status();
++  wl_status_t wifi_status = _wifi_started ? WiFi.status() : WL_DISCONNECTED;
+   if (_prefs.wifi_ssid[0] == 0) {
+     status = "unconfigured";
+     state = "unconfigured";
+-  } else if (wifi_status == WL_CONNECTED) {
++  } else if (_wifi_started && wifi_status == WL_CONNECTED) {
+     status = "connected";
+     state = "connected";
+   } else if (_wifi_started) {
+     status = "connecting";
++  } else if (_wifi_backoff_until != 0) {
++    status = "backoff";
+   }
+ 
+   switch (wifi_status) {
+-    case WL_IDLE_STATUS:
+-      state = "idle";
+-      break;
+-    case WL_NO_SSID_AVAIL:
+-      state = "no_ssid";
+-      break;
+-    case WL_SCAN_COMPLETED:
+-      state = "scan_completed";
+-      break;
+-    case WL_CONNECTED:
+-      state = "connected";
+-      break;
+-    case WL_CONNECT_FAILED:
+-      state = "connect_failed";
+-      break;
+-    case WL_CONNECTION_LOST:
+-      state = "connection_lost";
+-      break;
+-    case WL_DISCONNECTED:
+-      state = "disconnected";
+-      break;
+-    default:
+-      state = "unknown";
+-      break;
++    case WL_IDLE_STATUS:     state = "idle"; break;
++    case WL_NO_SSID_AVAIL:   state = "no_ssid"; break;
++    case WL_SCAN_COMPLETED:  state = "scan_completed"; break;
++    case WL_CONNECTED:       state = "connected"; break;
++    case WL_CONNECT_FAILED:  state = "connect_failed"; break;
++    case WL_CONNECTION_LOST: state = "connection_lost"; break;
++    case WL_DISCONNECTED:    state = "disconnected"; break;
++    default:                 state = "unknown"; break;
++  }
++
++  int8_t tx_qdbm = 0;
++  if (_wifi_started) {
++    esp_wifi_get_max_tx_power(&tx_qdbm);
+   }
+ 
+   if (wifi_status == WL_CONNECTED) {
+     const int rssi_dbm = WiFi.RSSI();
+     snprintf(reply, reply_size,
+-             "> ssid:%s status:%s code:%d state:%s ip:%s rssi:%d quality:%d%% signal:%s",
+-             _prefs.wifi_ssid, status, static_cast<int>(wifi_status), state, WiFi.localIP().toString().c_str(),
+-             rssi_dbm, getWifiQualityPercent(rssi_dbm), getWifiQualityLabel(rssi_dbm));
++             "> ssid:%s status:%s ip:%s ch:%u rssi:%d(%s) tx:%.1fdBm prof:%s up:%lu disc:%lu(%u)",
++             _prefs.wifi_ssid, status, WiFi.localIP().toString().c_str(),
++             (unsigned)WiFi.channel(), rssi_dbm, getWifiQualityLabel(rssi_dbm),
++             tx_qdbm * 0.25f, kRfProfiles[_active_profile % kWifiNumProfiles].label,
++             (unsigned long)g_conn_count, (unsigned long)g_disc_count, (unsigned)g_last_disc_reason);
+   } else {
+-    snprintf(reply, reply_size, "> ssid:%s status:%s code:%d state:%s", _prefs.wifi_ssid[0] ? _prefs.wifi_ssid : "-",
+-             status, static_cast<int>(wifi_status), state);
++    snprintf(reply, reply_size,
++             "> ssid:%s status:%s state:%s prof:%s try:%u rsn:%u(%s) disc:%lu bo:%u",
++             _prefs.wifi_ssid[0] ? _prefs.wifi_ssid : "-",
++             status, state,
++             kRfProfiles[_active_profile % kWifiNumProfiles].label,
++             (unsigned)_wifi_fail_count,
++             (unsigned)g_last_disc_reason, wifiReasonName(g_last_disc_reason),
++             (unsigned long)g_disc_count, (unsigned)_backoff_level);
++  }
++#else
++  snprintf(reply, reply_size, "> wifi:unsupported");
++#endif
++}
++
++void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
++#if defined(ESP_PLATFORM)
++  const bool was_connected = isWifiConnected();
++  const bool started_here = !_wifi_started;
++  if (!_wifi_started) {
++    WiFi.persistent(false);
++    WiFi.mode(WIFI_STA);
++    wifi_country_t ru_country = {};
++    memcpy(ru_country.cc, "RU", 2);
++    ru_country.schan = 1;
++    ru_country.nchan = 13;
++    ru_country.policy = WIFI_COUNTRY_POLICY_MANUAL;
++    esp_wifi_set_country(&ru_country);
++  } else if (!was_connected) {
++    esp_wifi_disconnect();
++    delay(50);
++  }
++
++  Serial.println("[WIFI-SCAN] Scanning ch 1..13 (120ms/ch)...");
++  int n = WiFi.scanNetworks(false, true, false, 120);
++  if (n < 0) {
++    snprintf(reply, reply_size, "> scan failed (%d)", n);
++    if (started_here) {
++      WiFi.mode(WIFI_OFF);
++    } else if (!was_connected) {
++      _last_wifi_attempt = 0; // trigger immediate reconnect
++    }
++    return;
++  }
++
++  int target_matches = 0;
++  int best_target_rssi = -127;
++  int best_target_ch = 0;
++  wifi_auth_mode_t best_target_auth = WIFI_AUTH_OPEN;
++
++  for (int i = 0; i < n; ++i) {
++    String ssid = WiFi.SSID(i);
++    int32_t rssi = WiFi.RSSI(i);
++    int32_t ch = WiFi.channel(i);
++    wifi_auth_mode_t auth = WiFi.encryptionType(i);
++    const uint8_t* bssid = WiFi.BSSID(i);
++    bool is_target = (_prefs.wifi_ssid[0] != 0 && ssid == _prefs.wifi_ssid);
++    if (i < 15 || is_target) {
++      Serial.printf("[WIFI-SCAN] #%02d ch=%2d rssi=%4d auth=%-6s bssid=%02X:%02X:%02X:%02X:%02X:%02X ssid='%s'%s\n",
++                    i, (int)ch, (int)rssi, wifiAuthName(auth),
++                    bssid ? bssid[0] : 0, bssid ? bssid[1] : 0, bssid ? bssid[2] : 0,
++                    bssid ? bssid[3] : 0, bssid ? bssid[4] : 0, bssid ? bssid[5] : 0,
++                    ssid.c_str(), is_target ? " <-- TARGET" : "");
++    }
++    if (is_target) {
++      target_matches++;
++      if (rssi > best_target_rssi) {
++        best_target_rssi = rssi;
++        best_target_ch = ch;
++        best_target_auth = auth;
++      }
++    }
++  }
++
++  if (target_matches > 0) {
++    snprintf(reply, reply_size, "> ap_total:%d '%s':found(%d) best_ch:%d rssi:%d auth:%s",
++             n, _prefs.wifi_ssid, target_matches, best_target_ch, best_target_rssi, wifiAuthName(best_target_auth));
++  } else {
++    String top1 = (n > 0) ? WiFi.SSID(0) : String("-");
++    int top1_rssi = (n > 0) ? WiFi.RSSI(0) : 0;
++    int top1_ch = (n > 0) ? WiFi.channel(0) : 0;
++    snprintf(reply, reply_size, "> ap_total:%d '%s':NOT_FOUND! top:'%s'(ch%d,%ddBm)",
++             n, _prefs.wifi_ssid[0] ? _prefs.wifi_ssid : "-", top1.c_str(), top1_ch, top1_rssi);
++  }
++
++  WiFi.scanDelete();
++  if (started_here) {
++    // The scan brought STA up only for itself (_wifi_started is still false): switch it off again.
++    // ensureWifi() re-inits Wi-Fi when needed; _wifi_backoff_until / _last_wifi_attempt stay untouched
++    // so an active cool-down is not cancelled.
++    WiFi.mode(WIFI_OFF);
++  } else if (!was_connected) {
++    _last_wifi_attempt = 0; // STA was already on and not connected: retry right away
+   }
+ #else
+   snprintf(reply, reply_size, "> wifi:unsupported");
+@@ -194,16 +434,18 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
+ }
+ 
+ void NetworkService::reconnectWifi() {
++  _backoff_level = 0;   // manual / watchdog reconnect starts again from the shortest cool-down
+ #if defined(ESP_PLATFORM)
++  stopSntpSafe();
+   if (_wifi_started) {
+-    WiFi.disconnect(true, true);
++    WiFi.disconnect(true, false);
+     WiFi.mode(WIFI_OFF);
+   }
+ #endif
+   _wifi_started = false;
+-  _sntp_started = false;
+-  _have_time_sync = false;
+   _last_wifi_attempt = 0;
++  _wifi_backoff_until = 0;
++  _wifi_fail_count = 0;
+ }
+ 
+ bool NetworkService::isWifiConnected() const {
+@@ -247,15 +489,31 @@ const char* NetworkService::getPowerSaveLabel(uint8_t mode) {
+   }
+ }
+ 
++void NetworkService::applyRfProfile(uint8_t profile_idx) {
++  _active_profile = profile_idx % kWifiNumProfiles;
++  const WifiRfProfile& p = kRfProfiles[_active_profile];
++  esp_wifi_set_protocol(WIFI_IF_STA, p.protocol_mask);
++  if (p.protocol_mask & WIFI_PROTOCOL_11N) {
++    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
++  }
++  const int8_t target_qdbm = (_manual_tx_qdBm > 0) ? _manual_tx_qdBm : p.max_tx_qdBm;
++  esp_wifi_set_max_tx_power(target_qdbm);
++  esp_wifi_set_inactive_time(WIFI_IF_STA, 30); // Tolerate up to 30s of missed beacons in noisy 2.4 GHz
++  esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
++  // Arduino re-applies its own _sleepEnabled (default MIN_MODEM) on every STA_START; keep it at 'none' (powersave is fixed to none)
++  WiFi.setSleep(false);
++}
++
+ void NetworkService::ensureWifi(bool network_required) {
+   if (!network_required) {
+     if (_wifi_started) {
+-      WiFi.disconnect(true, true);
++      stopSntpSafe();
++      WiFi.disconnect(true, false);
+       WiFi.mode(WIFI_OFF);
+       _wifi_started = false;
+-      _sntp_started = false;
+-      _have_time_sync = false;
+     }
++    _wifi_backoff_until = 0;
++    _wifi_fail_count = 0;
+     return;
+   }
+ 
+@@ -264,30 +522,111 @@ void NetworkService::ensureWifi(bool network_required) {
+     return;
+   }
+ 
+-  if (WiFi.status() == WL_CONNECTED) {
++  const unsigned long now_ms = millis();
++
++  if (_wifi_started && WiFi.status() == WL_CONNECTED) {
++    if (_wifi_fail_count != 0 || _preferred_profile != _active_profile) {
++      _preferred_profile = _active_profile; // Lock onto the RF profile that succeeded!
++    }
++    _wifi_fail_count = 0;
++    _wifi_backoff_until = 0;
++    _backoff_level = 0;
++    _last_wifi_attempt = 0; // after a later drop the first reconnect must use the proven profile, not count a failure
++    // Enforce zero modem sleep & detect silent ghost-disassociations every 30s
++    if (_last_keepalive_ms == 0 || (now_ms - _last_keepalive_ms) >= 30000UL) {
++      _last_keepalive_ms = now_ms ? now_ms : 1;
++      esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
++      if (WiFi.RSSI() == 0) {
++        Serial.println("[WIFI] Ghost association detected (RSSI=0), reconnecting...");
++        reconnectWifi();
++      }
++    }
+     return;
+   }
+ 
+-  unsigned long now_ms = millis();
+-  wl_status_t status = WiFi.status();
++  if (_wifi_backoff_until != 0) {
++    if ((long)(now_ms - _wifi_backoff_until) < 0) {
++      return;  // Keep Wi-Fi radio completely OFF so 2.4 GHz scans don't desensitize LoRa LNA
++    }
++    _wifi_backoff_until = 0;
++    _wifi_fail_count = 0;
++  }
++
+   if (_wifi_started) {
+-    if (_last_wifi_attempt != 0 && status == WL_IDLE_STATUS && now_ms - _last_wifi_attempt < kWifiConnectTimeoutMillis) {
++    const unsigned long elapsed = now_ms - _last_wifi_attempt;
++    // Wait full window unless ESP-IDF explicitly emitted DISCONNECTED and settle time passed
++    const bool early_fail = g_got_disconnect_since_attempt && (elapsed >= kWifiFastRetrySettleMs);
++    if (_last_wifi_attempt != 0 && !early_fail && elapsed < kWifiAttemptWindowMillis) {
+       return;
+     }
+-    if (now_ms - _last_wifi_attempt < kWifiRetryMillis) {
++
++    if (_last_wifi_attempt != 0) {
++      _wifi_fail_count++;
++    }
++    if (_last_wifi_attempt != 0 && _wifi_fail_count >= kWifiMaxFastAttempts) {
++      const unsigned long cool = kWifiBackoffSteps[_backoff_level < 3 ? _backoff_level : 3];
++      Serial.printf("[WIFI] %u profile attempts exhausted, cooling down %lus (level %u)\n",
++                    (unsigned)_wifi_fail_count, cool / 1000UL, (unsigned)_backoff_level);
++      if (_backoff_level < 3) _backoff_level++;
++      stopSntpSafe();
++      WiFi.disconnect(true, false);
++      WiFi.mode(WIFI_OFF);
++      _wifi_started = false;
++      _wifi_backoff_until = (now_ms + cool) ? (now_ms + cool) : 1;
+       return;
+     }
++    esp_wifi_disconnect();
+   }
+ 
+   if (!_wifi_started) {
+-    WiFi.mode(WIFI_STA);
+-    WiFi.setSleep(toEspPowerSave(_prefs.wifi_powersave));
++    stopSntpSafe();
+     sntp_servermode_dhcp(1);
++    WiFi.persistent(false);
++    WiFi.setAutoReconnect(false); // Prevent Arduino ISR reconnect from racing our multi-profile state machine
++    WiFi.mode(WIFI_STA);
++
++    wifi_country_t ru_country = {};
++    memcpy(ru_country.cc, "RU", 2);
++    ru_country.schan = 1;
++    ru_country.nchan = 13;
++    ru_country.policy = WIFI_COUNTRY_POLICY_MANUAL;
++    esp_wifi_set_country(&ru_country);
++
++    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
++    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
++    WiFi.setMinSecurity(_prefs.wifi_pwd[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);   // refuse WPA1/TKIP, accept WPA2, WPA2/WPA3, WPA3
++
++    // Initialize Arduino STA netif/DHCP without connecting yet so we can apply PMF & RF profile cleanly
++    WiFi.begin(_prefs.wifi_ssid, _prefs.wifi_pwd, 0, nullptr, false);
++
+     _wifi_started = true;
+   }
+ 
+-  _last_wifi_attempt = now_ms;
+-  WiFi.begin(_prefs.wifi_ssid, _prefs.wifi_pwd);
++  // Ensure WPA/WPA2/WPA3-Mixed compatibility (PMF capable=true, required=false, full sensitivity threshold)
++  wifi_config_t conf = {};
++  if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
++    conf.sta.pmf_cfg.capable = true;
++    conf.sta.pmf_cfg.required = false;
++    conf.sta.listen_interval = 3;
++    conf.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
++    conf.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
++    conf.sta.threshold.rssi = -127;
++    conf.sta.threshold.authmode = _prefs.wifi_pwd[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
++    esp_wifi_set_config(WIFI_IF_STA, &conf);
++  }
++
++  const uint8_t next_profile = (_preferred_profile + _wifi_fail_count) % kWifiNumProfiles;
++  applyRfProfile(next_profile);
++
++  int8_t actual_qdbm = 0;
++  esp_wifi_get_max_tx_power(&actual_qdbm);
++  Serial.printf("[WIFI] Connect attempt #%u ssid='%s' profile=%s tx=%.2fdBm\n",
++                (unsigned)(_wifi_fail_count + 1), _prefs.wifi_ssid,
++                kRfProfiles[_active_profile].label, actual_qdbm * 0.25f);
++
++  g_got_disconnect_since_attempt = false;
++  _last_wifi_attempt = now_ms ? now_ms : 1;
++  esp_wifi_connect();
+ }
+ 
+ void NetworkService::updateTimeSync() {
+@@ -298,6 +637,9 @@ void NetworkService::updateTimeSync() {
+   }
+ 
+   if (!_sntp_started) {
++    if (sntp_enabled()) {
++      sntp_stop();
++    }
+     setenv("TZ", "UTC0", 1);
+     tzset();
+ 
+@@ -305,27 +647,15 @@ void NetworkService::updateTimeSync() {
+     bool have_dhcp_ntp = dhcp_srv && !ip_addr_isany(dhcp_srv);
+ 
+     if (have_dhcp_ntp) {
+-        sntp_setservername(1, "0.ru.pool.ntp.org");
+-        sntp_setservername(2, "ntp.ix.ru");
++      sntp_setservername(1, "0.ru.pool.ntp.org");
++      sntp_setservername(2, "ntp.ix.ru");
+     } else {
+-        sntp_setservername(0, "0.ru.pool.ntp.org");
+-        sntp_setservername(1, "ntp.ix.ru");
+-        sntp_setservername(2, "ntp21.vniiftri.ru");
++      sntp_setservername(0, "0.ru.pool.ntp.org");
++      sntp_setservername(1, "ntp.ix.ru");
++      sntp_setservername(2, "ntp21.vniiftri.ru");
+     }
+ 
+     sntp_init();
+-
+-#if WIFI_DEBUG_LOGGING && ARDUINO
+-    for (int i = 0; i < SNTP_MAX_SERVERS; i++) {
+-        const ip_addr_t* srv = sntp_getserver(i);
+-        const char* name = sntp_getservername(i);
+-        if (name)
+-            Serial.printf("[NTP] server[%d] = %s\n", i, name);
+-        else if (srv && !ip_addr_isany(srv))
+-            Serial.printf("[NTP] server[%d] = %s (DHCP)\n", i, ipaddr_ntoa(srv));
+-    }
+-#endif
+-
+     _sntp_started = true;
+   }
+ 
+diff --git a/src/helpers/NetworkService.h b/src/helpers/NetworkService.h
+index 925c8e6..f3e1faf 100644
+--- a/src/helpers/NetworkService.h
++++ b/src/helpers/NetworkService.h
+@@ -26,7 +26,9 @@ public:
+   const char* getWifiSSID() const { return _prefs.wifi_ssid; }
+   bool setWifiPowerSave(const char* mode);
+   const char* getWifiPowerSave() const;
++  bool setWifiTxPowerOverride(const char* arg, char* reply, size_t reply_size);
+   void formatWifiStatusReply(char* reply, size_t reply_size) const;
++  void formatWifiScanReply(char* reply, size_t reply_size);
+   void reconnectWifi();
+ 
+   bool isWifiConnected() const override;
+@@ -36,6 +38,8 @@ private:
+ #if defined(ESP_PLATFORM)
+   static wifi_ps_type_t toEspPowerSave(uint8_t mode);
+   static const char* getPowerSaveLabel(uint8_t mode);
++  void applyRfProfile(uint8_t profile_idx);
++  void stopSntpSafe();
+   void ensureWifi(bool network_required);
+   void updateTimeSync();
+ #endif
+@@ -46,6 +50,14 @@ private:
+   bool _wifi_started;
+   bool _sntp_started;
+   bool _have_time_sync;
++  bool _events_registered;
+   unsigned long _last_wifi_attempt;
++  unsigned long _wifi_backoff_until;
++  unsigned long _last_keepalive_ms;
++  uint8_t       _wifi_fail_count;
++  uint8_t       _preferred_profile;
++  uint8_t       _active_profile;
++  int8_t        _manual_tx_qdBm; // 0 = auto multi-profile, >0 = quarter-dBm override (34..80)
+   time_t        _last_time_sync;
++  uint8_t       _backoff_level;  // Wi-Fi cool-down grows 25s -> 60s -> 120s -> 300s while the router stays unreachable
+ };
+diff --git a/src/helpers/radiolib/CustomSX1262.h b/src/helpers/radiolib/CustomSX1262.h
+index ad20122..74615e6 100644
+--- a/src/helpers/radiolib/CustomSX1262.h
++++ b/src/helpers/radiolib/CustomSX1262.h
+@@ -6,6 +6,11 @@
+ #define SX126X_IRQ_PREAMBLE_DETECTED           0x04
+ 
+ class CustomSX1262 : public SX1262 {
++  uint32_t _preambleMillis = 66;
++  uint32_t _maxPayloadMillis = 3934;
++  uint32_t _activityAt = 0;
++  bool _headerSeen = false;
++
+   public:
+     CustomSX1262(Module *mod) : SX1262(mod) { }
+ 
+@@ -86,12 +91,64 @@ class CustomSX1262 : public SX1262 {
+       return true;  // success
+     }
+ 
++    int16_t startReceive() override {
++      // Include PREAMBLE_DETECTED IRQ bit so Listen-Before-Talk detects incoming packets immediately
++      return SX1262::startReceive(
++          RADIOLIB_SX126X_RX_TIMEOUT_INF,
++          RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED),
++          RADIOLIB_IRQ_RX_DEFAULT_MASK,
++          0);
++    }
++
+     bool isReceiving() {
+-      uint16_t irq = getIrqFlags();
+-      bool detected = (irq & SX126X_IRQ_HEADER_VALID) || (irq & SX126X_IRQ_PREAMBLE_DETECTED);
+-      return detected;
++      uint32_t irq = getIrqFlags();
++      bool preamble = irq & RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED; // bit 2
++      bool header   = irq & RADIOLIB_SX126X_IRQ_HEADER_VALID;      // bit 4
++      bool hdrErr   = irq & RADIOLIB_SX126X_IRQ_HEADER_ERR;        // bit 5
++      uint32_t now  = millis();
++      if (hdrErr) {
++        clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID |
++                      RADIOLIB_SX126X_IRQ_HEADER_ERR | RADIOLIB_SX126X_IRQ_SYNC_WORD_VALID);
++        _activityAt = 0;
++        _headerSeen = false;
++        return false;
++      }
++      if (!header && _headerSeen) {
++        _activityAt = 0;
++        _headerSeen = false;
++        return false;
++      }
++      if (header) {
++        if (!_headerSeen) {
++          _headerSeen = true;
++          _activityAt = now;
++        }
++        if (now - _activityAt > _maxPayloadMillis) {
++          clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID |
++                        RADIOLIB_SX126X_IRQ_HEADER_ERR | RADIOLIB_SX126X_IRQ_SYNC_WORD_VALID);
++          _activityAt = 0;
++          _headerSeen = false;
++          return false;
++        }
++        return true;
++      }
++      if (preamble) {
++        if (_activityAt == 0) _activityAt = now;
++        if (now - _activityAt > _preambleMillis) {
++          clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
++          _activityAt = 0;
++          return false;
++        }
++        return true;
++      }
++      _activityAt = 0;
++      _headerSeen = false;
++      return false;
+     }
+ 
++    void setPreambleMillis(uint32_t preambleMillis) { _preambleMillis = preambleMillis; }
++    void setMaxPayloadMillis(uint32_t payloadMillis) { _maxPayloadMillis = payloadMillis; }
++
+     bool getRxBoostedGainMode() {
+       uint8_t rxGain = 0;
+       readRegister(RADIOLIB_SX126X_REG_RX_GAIN, &rxGain, 1);
+diff --git a/src/helpers/radiolib/CustomSX1262Wrapper.h b/src/helpers/radiolib/CustomSX1262Wrapper.h
+index cc7bb22..a76fb9d 100644
+--- a/src/helpers/radiolib/CustomSX1262Wrapper.h
++++ b/src/helpers/radiolib/CustomSX1262Wrapper.h
+@@ -18,8 +18,16 @@ public:
+     ((CustomSX1262 *)_radio)->setBandwidth(bw);
+     ((CustomSX1262 *)_radio)->setCodingRate(cr);
+     updatePreamble(sf);
++    PacketMillis pm = calcMaxPacketMillis(sf, bw, cr, preambleLengthForSF(sf));
++    ((CustomSX1262 *)_radio)->setPreambleMillis(pm.preambleMillis);
++    ((CustomSX1262 *)_radio)->setMaxPayloadMillis(pm.payloadMillis);
+   }
+ 
++  bool lastRxHadCRC() override {
++    bool crc = true;
++    ((CustomSX1262 *)_radio)->getLoRaRxHeaderInfo(NULL, &crc);
++    return crc;
++  }
+   bool isReceivingPacket() override { 
+     return ((CustomSX1262 *)_radio)->isReceiving();
+   }
+@@ -38,7 +46,7 @@ public:
+     ((CustomSX1262 *)_radio)->sleep(false);
+   }
+ 
+-  void doResetAGC() override { sx126xResetAGC((SX126x *)_radio); }
++  void doResetAGC() override { sx126xResetAGC((SX126x *)_radio, getRxBoostedGainMode()); }
+ 
+   void setRxBoostedGainMode(bool en) override {
+     ((CustomSX1262 *)_radio)->setRxBoostedGainMode(en);
+diff --git a/src/helpers/radiolib/RadioLibWrappers.cpp b/src/helpers/radiolib/RadioLibWrappers.cpp
+index 5e72336..0ba4fe6 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.cpp
++++ b/src/helpers/radiolib/RadioLibWrappers.cpp
+@@ -48,6 +48,12 @@ uint32_t RadioLibWrapper::getRngSeed() {
+ }
+ 
+ void RadioLibWrapper::setTxPower(int8_t dbm) {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++  (void)dbm;
++  _radio->setOutputPower(-9);
++  _radio->standby();
++  return;
++#endif
+   _radio->setOutputPower(dbm);
+ }
+ 
+@@ -69,6 +75,8 @@ void RadioLibWrapper::doResetAGC() {
+ }
+ 
+ void RadioLibWrapper::resetAGC() {
++  // never sleep the radio mid-transmit
++  if ((state & ~STATE_INT_READY) == STATE_TX_WAIT) return;
+   // make sure we're not mid-receive of packet!
+   if ((state & STATE_INT_READY) != 0 || isReceivingPacket()) return;
+ 
+@@ -105,6 +113,11 @@ void RadioLibWrapper::loop() {
+ }
+ 
+ void RadioLibWrapper::startRecv() {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++  _radio->standby();
++  state = STATE_IDLE;
++  return;
++#endif
+   int err = _radio->startReceive();
+   if (err == RADIOLIB_ERR_NONE) {
+     state = STATE_RX;
+@@ -118,12 +131,20 @@ bool RadioLibWrapper::isInRecvMode() const {
+ }
+ 
+ int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++  (void)bytes;
++  (void)sz;
++  return 0;
++#endif
+   int len = 0;
+   if (state & STATE_INT_READY) {
+     len = _radio->getPacketLength();
+     if (len > 0) {
+       if (len > sz) { len = sz; }
+       int err = _radio->readData(bytes, len);
++      if (err == RADIOLIB_ERR_NONE && !lastRxHadCRC()) {
++        err = RADIOLIB_ERR_LORA_HEADER_DAMAGED;  // header says no CRC, so the payload was never checked
++      }
+       if (err != RADIOLIB_ERR_NONE) {
+         MESH_DEBUG_PRINTLN("RadioLibWrapper: error: readData(%d)", err);
+         len = 0;
+@@ -152,6 +173,13 @@ uint32_t RadioLibWrapper::getEstAirtimeFor(int len_bytes) {
+ }
+ 
+ bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++  (void)bytes;
++  (void)len;
++  _radio->standby();
++  state = STATE_IDLE;
++  return false;
++#endif
+   _board->onBeforeTransmit();
+   int err = _radio->startTransmit((uint8_t *) bytes, len);
+   if (err == RADIOLIB_ERR_NONE) {
+@@ -180,6 +208,9 @@ void RadioLibWrapper::onSendFinished() {
+ }
+ 
+ int16_t RadioLibWrapper::performChannelScan() {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++  return RADIOLIB_CHANNEL_FREE;
++#endif
+   return _radio->scanChannel();
+ }
+ 
+@@ -228,3 +259,13 @@ float RadioLibWrapper::packetScoreInt(float snr, int sf, int packet_len) {
+ 
+   return max(0.0, min(1.0, success_rate_based_on_snr * collision_penalty));
+ }
++
++PacketMillis RadioLibWrapper::calcMaxPacketMillis(uint8_t sf, float bw, uint8_t cr, uint8_t preambleSymbols) {
++  uint32_t tsym_us = ((uint32_t)10000 << sf) / (bw * 10);
++  uint32_t sfCoeff1_x4 = (sf == 5 || sf == 6) ? 25 : 17;
++  uint32_t preamble_us = (((preambleSymbols + 8) * 4 + sfCoeff1_x4) * tsym_us) / 4;
++  uint32_t total_us   = _radio->getTimeOnAir(MAX_TRANS_UNIT);
++  uint32_t payload_us = total_us > preamble_us ? total_us - preamble_us : 4000 - preamble_us;
++  if (cr >= 5 && cr < 8) { payload_us = (payload_us * 8) / cr; }
++  return PacketMillis {(preamble_us + 999) / 1000, (payload_us + 999) / 1000};
++}
+diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
+index 9943bca..d544fca 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.h
++++ b/src/helpers/radiolib/RadioLibWrappers.h
+@@ -3,6 +3,11 @@
+ #include <Mesh.h>
+ #include <RadioLib.h>
+ 
++struct PacketMillis {
++  uint32_t preambleMillis;  // preamble-detect -> header-valid deadline
++  uint32_t payloadMillis;   // header-valid   -> rx-done deadline
++};
++
+ class RadioLibWrapper : public mesh::Radio {
+ protected:
+   PhysicalLayer* _radio;
+@@ -18,6 +23,7 @@ protected:
+   void startRecv();
+   float packetScoreInt(float snr, int sf, int packet_len);
+   virtual bool isReceivingPacket() =0;
++  virtual bool lastRxHadCRC() { return true; }
+   virtual void doResetAGC();
+ 
+ public:
+@@ -47,6 +53,7 @@ public:
+   virtual uint8_t getSpreadingFactor() const { return LORA_SF; }
+   static uint16_t preambleLengthForSF(uint8_t sf) { return sf <= 8 ? 32 : 16; }
+   void updatePreamble(uint8_t sf) { _preamble_sf = sf; _radio->setPreambleLength(preambleLengthForSF(sf)); }
++  PacketMillis calcMaxPacketMillis(uint8_t sf, float bw, uint8_t cr, uint8_t preambleSymbols);
+   virtual int16_t performChannelScan();
+ 
+   int getNoiseFloor() const override { return _noise_floor; }
+diff --git a/src/helpers/radiolib/SX126xReset.h b/src/helpers/radiolib/SX126xReset.h
+index 39ddb73..dfba0b8 100644
+--- a/src/helpers/radiolib/SX126xReset.h
++++ b/src/helpers/radiolib/SX126xReset.h
+@@ -5,7 +5,7 @@
+ // Full receiver reset for all SX126x-family chips (SX1262, SX1268, LLCC68, STM32WLx).
+ // Warm sleep powers down analog, Calibrate(0x7F) refreshes ADC/PLL/image calibration,
+ // then re-applies RX settings that calibration may reset.
+-inline void sx126xResetAGC(SX126x* radio) {
++inline void sx126xResetAGC(SX126x* radio, bool rx_boost_gain = true) {
+   radio->sleep(true);
+   radio->standby(RADIOLIB_SX126X_STANDBY_RC, true);
+ 
+@@ -26,7 +26,7 @@ inline void sx126xResetAGC(SX126x* radio) {
+   radio->setDio2AsRfSwitch(SX126X_DIO2_AS_RF_SWITCH);
+ #endif
+ #ifdef SX126X_RX_BOOSTED_GAIN
+-  radio->setRxBoostedGainMode(SX126X_RX_BOOSTED_GAIN);
++  radio->setRxBoostedGainMode(rx_boost_gain);
+ #endif
+ #ifdef SX126X_REGISTER_PATCH
+   uint8_t r_data = 0;
+diff --git a/src/helpers/ui/CyrillicFont5x7.h b/src/helpers/ui/CyrillicFont5x7.h
+new file mode 100644
+index 0000000..92cc1a1
+--- /dev/null
++++ b/src/helpers/ui/CyrillicFont5x7.h
+@@ -0,0 +1,195 @@
++#pragma once
++// Auto-generated by scripts/gen_cyrillic_font.py — DO NOT EDIT MANUALLY
++#include <stdint.h>
++#include <pgmspace.h>
++
++// Windows-1251 0xA0..0xFF (96 glyphs, 5 columns x 8 vertical bits each)
++static const uint8_t kWin1251Font5x8[96][5] PROGMEM = {
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA0 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA1 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA2 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA3 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA4 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA5 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA6 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA7 '?'
++  { 0x7C, 0x55, 0x54, 0x55, 0x44 }, // 0xA8 'Ё'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xA9 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xAA '?'
++  { 0x08, 0x14, 0x2A, 0x14, 0x22 }, // 0xAB '«'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xAC '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xAD '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xAE '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xAF '?'
++  { 0x06, 0x09, 0x09, 0x06, 0x00 }, // 0xB0 '°'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xB1 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xB2 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xB3 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xB4 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xB5 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xB6 '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xB7 '?'
++  { 0x38, 0x55, 0x54, 0x55, 0x58 }, // 0xB8 'ё'
++  { 0x7F, 0x02, 0x05, 0x5E, 0x50 }, // 0xB9 '№'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xBA '?'
++  { 0x22, 0x14, 0x2A, 0x14, 0x08 }, // 0xBB '»'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xBC '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xBD '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xBE '?'
++  { 0x00, 0x00, 0x5F, 0x00, 0x00 }, // 0xBF '?'
++  { 0x7E, 0x09, 0x09, 0x09, 0x7E }, // 0xC0 'А'
++  { 0x7F, 0x49, 0x49, 0x49, 0x31 }, // 0xC1 'Б'
++  { 0x7F, 0x49, 0x49, 0x49, 0x36 }, // 0xC2 'В'
++  { 0x7F, 0x01, 0x01, 0x01, 0x01 }, // 0xC3 'Г'
++  { 0xE0, 0x3E, 0x21, 0x21, 0xFE }, // 0xC4 'Д'
++  { 0x7F, 0x49, 0x49, 0x49, 0x41 }, // 0xC5 'Е'
++  { 0x63, 0x14, 0x7F, 0x14, 0x63 }, // 0xC6 'Ж'
++  { 0x22, 0x41, 0x49, 0x49, 0x36 }, // 0xC7 'З'
++  { 0x7F, 0x10, 0x08, 0x04, 0x7F }, // 0xC8 'И'
++  { 0x7C, 0x21, 0x11, 0x09, 0x7C }, // 0xC9 'Й'
++  { 0x7F, 0x08, 0x14, 0x22, 0x41 }, // 0xCA 'К'
++  { 0x40, 0x3E, 0x01, 0x01, 0x7F }, // 0xCB 'Л'
++  { 0x7F, 0x02, 0x0C, 0x02, 0x7F }, // 0xCC 'М'
++  { 0x7F, 0x08, 0x08, 0x08, 0x7F }, // 0xCD 'Н'
++  { 0x3E, 0x41, 0x41, 0x41, 0x3E }, // 0xCE 'О'
++  { 0x7F, 0x01, 0x01, 0x01, 0x7F }, // 0xCF 'П'
++  { 0x7F, 0x09, 0x09, 0x09, 0x06 }, // 0xD0 'Р'
++  { 0x3E, 0x41, 0x41, 0x41, 0x22 }, // 0xD1 'С'
++  { 0x01, 0x01, 0x7F, 0x01, 0x01 }, // 0xD2 'Т'
++  { 0x27, 0x48, 0x48, 0x48, 0x3F }, // 0xD3 'У'
++  { 0x0C, 0x12, 0x7F, 0x12, 0x0C }, // 0xD4 'Ф'
++  { 0x63, 0x14, 0x08, 0x14, 0x63 }, // 0xD5 'Х'
++  { 0x3F, 0x20, 0x20, 0x7F, 0xC0 }, // 0xD6 'Ц'
++  { 0x07, 0x08, 0x08, 0x08, 0x7F }, // 0xD7 'Ч'
++  { 0x7F, 0x40, 0x7F, 0x40, 0x7F }, // 0xD8 'Ш'
++  { 0x3F, 0x20, 0x3F, 0x20, 0xFF }, // 0xD9 'Щ'
++  { 0x01, 0x7F, 0x48, 0x48, 0x30 }, // 0xDA 'Ъ'
++  { 0x7F, 0x48, 0x78, 0x00, 0x7F }, // 0xDB 'Ы'
++  { 0x7F, 0x48, 0x48, 0x48, 0x30 }, // 0xDC 'Ь'
++  { 0x22, 0x41, 0x49, 0x49, 0x3E }, // 0xDD 'Э'
++  { 0x7F, 0x08, 0x3E, 0x41, 0x3E }, // 0xDE 'Ю'
++  { 0x46, 0x29, 0x19, 0x09, 0x7F }, // 0xDF 'Я'
++  { 0x20, 0x54, 0x54, 0x54, 0x78 }, // 0xE0 'а'
++  { 0x3C, 0x4A, 0x4A, 0x4A, 0x32 }, // 0xE1 'б'
++  { 0x7C, 0x54, 0x54, 0x54, 0x28 }, // 0xE2 'в'
++  { 0x7C, 0x04, 0x04, 0x04, 0x00 }, // 0xE3 'г'
++  { 0xE0, 0x38, 0x24, 0x24, 0xF8 }, // 0xE4 'д'
++  { 0x38, 0x54, 0x54, 0x54, 0x58 }, // 0xE5 'е'
++  { 0x44, 0x28, 0x7C, 0x28, 0x44 }, // 0xE6 'ж'
++  { 0x00, 0x44, 0x54, 0x54, 0x28 }, // 0xE7 'з'
++  { 0x7C, 0x20, 0x10, 0x08, 0x7C }, // 0xE8 'и'
++  { 0x7C, 0x21, 0x11, 0x09, 0x7C }, // 0xE9 'й'
++  { 0x7C, 0x10, 0x28, 0x44, 0x00 }, // 0xEA 'к'
++  { 0x40, 0x38, 0x04, 0x04, 0x7C }, // 0xEB 'л'
++  { 0x7C, 0x08, 0x10, 0x08, 0x7C }, // 0xEC 'м'
++  { 0x7C, 0x10, 0x10, 0x10, 0x7C }, // 0xED 'н'
++  { 0x38, 0x44, 0x44, 0x44, 0x38 }, // 0xEE 'о'
++  { 0x7C, 0x04, 0x04, 0x04, 0x7C }, // 0xEF 'п'
++  { 0xFC, 0x24, 0x24, 0x24, 0x18 }, // 0xF0 'р'
++  { 0x38, 0x44, 0x44, 0x44, 0x00 }, // 0xF1 'с'
++  { 0x04, 0x04, 0x7C, 0x04, 0x04 }, // 0xF2 'т'
++  { 0x0C, 0x50, 0x50, 0x50, 0x3C }, // 0xF3 'у'
++  { 0x18, 0x24, 0xFE, 0x24, 0x18 }, // 0xF4 'ф'
++  { 0x44, 0x28, 0x10, 0x28, 0x44 }, // 0xF5 'х'
++  { 0x3C, 0x20, 0x20, 0x7C, 0xC0 }, // 0xF6 'ц'
++  { 0x0C, 0x10, 0x10, 0x10, 0x7C }, // 0xF7 'ч'
++  { 0x7C, 0x40, 0x7C, 0x40, 0x7C }, // 0xF8 'ш'
++  { 0x3C, 0x20, 0x3C, 0x20, 0xFC }, // 0xF9 'щ'
++  { 0x04, 0x7C, 0x50, 0x50, 0x20 }, // 0xFA 'ъ'
++  { 0x7C, 0x50, 0x70, 0x00, 0x7C }, // 0xFB 'ы'
++  { 0x7C, 0x50, 0x50, 0x50, 0x20 }, // 0xFC 'ь'
++  { 0x00, 0x44, 0x54, 0x54, 0x38 }, // 0xFD 'э'
++  { 0x7C, 0x10, 0x38, 0x44, 0x38 }, // 0xFE 'ю'
++  { 0x48, 0x34, 0x14, 0x14, 0x7C }, // 0xFF 'я'
++};
++
++// Strictly convert UTF-8 string into single-byte Windows-1251 + ASCII buffer (called once at render time).
++inline size_t utf8ToWin1251(char* dst, const char* src, size_t dst_size) {
++  if (!dst || dst_size == 0) return 0;
++  if (!src) { dst[0] = 0; return 0; }
++  size_t j = 0;
++  for (size_t i = 0; src[i] != 0 && j < dst_size - 1; ) {
++    uint8_t c = (uint8_t)src[i];
++    if (c < 0x80) {
++      if (c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7E)) {
++        dst[j++] = (char)c;
++      }
++      i++;
++    } else if ((c == 0xD0 || c == 0xD1) && ((uint8_t)src[i + 1] & 0xC0) == 0x80) {
++      uint8_t c2 = (uint8_t)src[i + 1];
++      uint16_t cp = ((uint16_t)(c & 0x1F) << 6) | (c2 & 0x3F);
++      uint8_t out = '?';
++      if (cp >= 0x0410 && cp <= 0x044F) {
++        out = (uint8_t)(0xC0 + (cp - 0x0410)); // А..я -> 0xC0..0xFF
++      } else if (cp == 0x0401) {
++        out = 0xA8; // Ё
++      } else if (cp == 0x0451) {
++        out = 0xB8; // ё
++      }
++      dst[j++] = (char)out;
++      i += 2;
++    } else if (c == 0xC2 && ((uint8_t)src[i + 1] & 0xC0) == 0x80) {
++      uint8_t c2 = (uint8_t)src[i + 1];
++      if (c2 == 0xAB) dst[j++] = (char)0xAB;      // «
++      else if (c2 == 0xBB) dst[j++] = (char)0xBB; // »
++      else if (c2 == 0xB0) dst[j++] = (char)0xB0; // °
++      else dst[j++] = ' ';
++      i += 2;
++    } else if (c == 0xE2 && ((uint8_t)src[i + 1] & 0xC0) == 0x80 && ((uint8_t)src[i + 2] & 0xC0) == 0x80) {
++      uint8_t c2 = (uint8_t)src[i + 1];
++      uint8_t c3 = (uint8_t)src[i + 2];
++      if (c2 == 0x84 && c3 == 0x96) dst[j++] = (char)0xB9;      // № (U+2116)
++      else if (c2 == 0x80 && (c3 == 0x93 || c3 == 0x94)) dst[j++] = '-'; // – / —
++      else if (c2 == 0x80 && (c3 == 0xA6)) {                    // … -> ...
++        for (int k = 0; k < 3 && j < dst_size - 1; k++) dst[j++] = '.';
++      } else {
++        dst[j++] = '?';
++      }
++      i += 3;
++    } else if ((c & 0xE0) == 0xC0 && ((uint8_t)src[i + 1] & 0xC0) == 0x80) {
++      dst[j++] = '?';
++      i += 2;
++    } else if ((c & 0xF0) == 0xE0 && ((uint8_t)src[i + 1] & 0xC0) == 0x80 && ((uint8_t)src[i + 2] & 0xC0) == 0x80) {
++      dst[j++] = '?';
++      i += 3;
++    } else if ((c & 0xF8) == 0xF0) {
++      dst[j++] = '*'; // 4-byte emoji -> compact marker
++      i += 1;
++      while (src[i] && ((uint8_t)src[i] & 0xC0) == 0x80) i++;
++    } else {
++      i++;
++    }
++  }
++  dst[j] = 0;
++  return j;
++}
++
++// Keep valid UTF-8 Cyrillic & punctuation intact while replacing unsupported emoji/foreign scripts cleanly.
++inline void sanitizeUtf8KeepCyrillic(char* dst, const char* src, size_t dst_size) {
++  if (!dst || dst_size == 0) return;
++  if (!src) { dst[0] = 0; return; }
++  size_t j = 0;
++  for (size_t i = 0; src[i] != 0 && j < dst_size - 1; ) {
++    uint8_t c = (uint8_t)src[i];
++    if (c < 0x80) {
++      if (c == '\n' || (c >= 0x20 && c <= 0x7E)) dst[j++] = (char)c;
++      i++;
++    } else if ((c == 0xD0 || c == 0xD1 || c == 0xC2) && ((uint8_t)src[i + 1] & 0xC0) == 0x80) {
++      if (j + 2 >= dst_size) break;
++      dst[j++] = (char)c;
++      dst[j++] = src[i + 1];
++      i += 2;
++    } else if (c == 0xE2 && ((uint8_t)src[i + 1] & 0xC0) == 0x80 && ((uint8_t)src[i + 2] & 0xC0) == 0x80) {
++      if (j + 3 >= dst_size) break;
++      dst[j++] = (char)c;
++      dst[j++] = src[i + 1];
++      dst[j++] = src[i + 2];
++      i += 3;
++    } else {
++      dst[j++] = '*';
++      i++;
++      while (src[i] && ((uint8_t)src[i] & 0xC0) == 0x80) i++;
++    }
++  }
++  dst[j] = 0;
++}
+diff --git a/src/helpers/ui/SSD1306Display.cpp b/src/helpers/ui/SSD1306Display.cpp
+index 464b264..38052a3 100644
+--- a/src/helpers/ui/SSD1306Display.cpp
++++ b/src/helpers/ui/SSD1306Display.cpp
+@@ -1,4 +1,5 @@
+ #include "SSD1306Display.h"
++#include "CyrillicFont5x7.h"
+ 
+ bool SSD1306Display::i2c_probe(TwoWire& wire, uint8_t addr) {
+   wire.beginTransmission(addr);
+@@ -8,35 +9,45 @@ bool SSD1306Display::i2c_probe(TwoWire& wire, uint8_t addr) {
+ 
+ bool SSD1306Display::begin() {
+   if (!_isOn) {
+-    if (_peripher_power) _peripher_power->claim();
++    if (_peripher_power) {
++      _peripher_power->claim();
++      delay(20);
++    }
+     _isOn = true;
+   }
+-  #ifdef DISPLAY_ROTATION
+-  display.setRotation(DISPLAY_ROTATION);
++#if defined(PIN_BOARD_SDA) && defined(PIN_BOARD_SCL)
++  #if PIN_BOARD_SDA >= 0 && PIN_BOARD_SCL >= 0
++  Wire.begin(PIN_BOARD_SDA, PIN_BOARD_SCL);
+   #endif
++#endif
++#ifdef DISPLAY_ROTATION
++  display.setRotation(DISPLAY_ROTATION);
++#endif
+   return display.begin(SSD1306_SWITCHCAPVCC, DISPLAY_ADDRESS, true, false) && i2c_probe(Wire, DISPLAY_ADDRESS);
+ }
+ 
+ void SSD1306Display::turnOn() {
+   if (!_isOn) {
+-    if (_peripher_power) _peripher_power->claim();
++    if (_peripher_power) {
++      _peripher_power->claim();
++      delay(20);
++    }
+     _isOn = true;  // set before begin() to prevent double claim
+-    if (_peripher_power) begin();  // re-init display after power was cut
++    if (_peripher_power) begin();  // re-init display after Vext power was cut
+   }
+   display.ssd1306_command(SSD1306_DISPLAYON);
+ }
+ 
+ void SSD1306Display::turnOff() {
++  if (!_isOn) return;
+   display.ssd1306_command(SSD1306_DISPLAYOFF);
+-  if (_isOn) {
+-    if (_peripher_power) {
++  if (_peripher_power) {
+ #if PIN_OLED_RESET >= 0
+-      digitalWrite(PIN_OLED_RESET, LOW);
++    digitalWrite(PIN_OLED_RESET, LOW);
+ #endif
+-      _peripher_power->release();
+-    }
+-    _isOn = false;
++    _peripher_power->release();
+   }
++  _isOn = false;
+ }
+ 
+ void SSD1306Display::clear() {
+@@ -45,15 +56,20 @@ void SSD1306Display::clear() {
+ }
+ 
+ void SSD1306Display::startFrame(Color bkg) {
+-  display.clearDisplay();  // TODO: apply 'bkg'
++  (void)bkg;
++  display.clearDisplay();
+   _color = SSD1306_WHITE;
++  _textSize = 1;
++  _cursorX = 0;
++  _cursorY = 0;
+   display.setTextColor(_color);
+   display.setTextSize(1);
+-  display.cp437(true);         // Use full 256 char 'Code Page 437' font
++  display.cp437(true);
+ }
+ 
+ void SSD1306Display::setTextSize(int sz) {
+-  display.setTextSize(sz);
++  _textSize = (sz < 1) ? 1 : sz;
++  display.setTextSize(_textSize);
+ }
+ 
+ void SSD1306Display::setColor(Color c) {
+@@ -62,11 +78,58 @@ void SSD1306Display::setColor(Color c) {
+ }
+ 
+ void SSD1306Display::setCursor(int x, int y) {
++  _cursorX = x;
++  _cursorY = y;
+   display.setCursor(x, y);
+ }
+ 
++void SSD1306Display::drawWin1251Glyph(int x, int y, uint8_t ch, uint8_t color, int sz) {
++  if (ch < 0xA0) {
++    display.drawChar(x, y, (unsigned char)ch, color, color, sz);
++    return;
++  }
++  const uint8_t* cols = kWin1251Font5x8[ch - 0xA0];
++  for (int col = 0; col < 5; col++) {
++    uint8_t line = pgm_read_byte(&cols[col]);
++    for (int row = 0; row < 8; row++, line >>= 1) {
++      if (line & 0x01) {
++        if (sz == 1) {
++          display.drawPixel(x + col, y + row, color);
++        } else {
++          display.fillRect(x + col * sz, y + row * sz, sz, sz, color);
++        }
++      }
++    }
++  }
++}
++
++void SSD1306Display::printWin1251(const char* win_str) {
++  const int advX = 6 * _textSize;
++  const int advY = 8 * _textSize + (_textSize == 1 ? 1 : 0);
++  for (size_t i = 0; win_str[i] != 0; i++) {
++    uint8_t ch = (uint8_t)win_str[i];
++    if (ch == '\r') continue;
++    if (ch == '\n') {
++      _cursorX = 0;
++      _cursorY += advY;
++      continue;
++    }
++    if (_cursorX + 5 * _textSize > width()) {
++      _cursorX = 0;
++      _cursorY += advY;
++    }
++    if (_cursorY >= height()) break;
++    drawWin1251Glyph(_cursorX, _cursorY, ch, _color, _textSize);
++    _cursorX += advX;
++  }
++  display.setCursor(_cursorX, _cursorY);
++}
++
+ void SSD1306Display::print(const char* str) {
+-  display.print(str);
++  if (!str) return;
++  char win_buf[256];
++  utf8ToWin1251(win_buf, str, sizeof(win_buf));
++  printWin1251(win_buf);
+ }
+ 
+ void SSD1306Display::fillRect(int x, int y, int w, int h) {
+@@ -82,10 +145,11 @@ void SSD1306Display::drawXbm(int x, int y, const uint8_t* bits, int w, int h) {
+ }
+ 
+ uint16_t SSD1306Display::getTextWidth(const char* str) {
+-  int16_t x1, y1;
+-  uint16_t w, h;
+-  display.getTextBounds(str, 0, 0, &x1, &y1, &w, &h);
+-  return w;
++  if (!str) return 0;
++  char win_buf[256];
++  utf8ToWin1251(win_buf, str, sizeof(win_buf));
++  size_t len = strlen(win_buf);
++  return (uint16_t)(len * 6 * _textSize);
+ }
+ 
+ void SSD1306Display::endFrame() {
+diff --git a/src/helpers/ui/SSD1306Display.h b/src/helpers/ui/SSD1306Display.h
+index d843da8..b39f7c4 100644
+--- a/src/helpers/ui/SSD1306Display.h
++++ b/src/helpers/ui/SSD1306Display.h
+@@ -19,12 +19,20 @@ class SSD1306Display : public DisplayDriver {
+   Adafruit_SSD1306 display;
+   bool _isOn;
+   uint8_t _color;
++  int _textSize;
++  int _cursorX;
++  int _cursorY;
+   RefCountedDigitalPin* _peripher_power;
+ 
+   bool i2c_probe(TwoWire& wire, uint8_t addr);
++  void drawWin1251Glyph(int x, int y, uint8_t ch, uint8_t color, int sz);
++  void printWin1251(const char* win_str);
+ public:
+   SSD1306Display(RefCountedDigitalPin* peripher_power=NULL) : DisplayDriver(128, 64), 
+       display(128, 64, &Wire, PIN_OLED_RESET),
++      _textSize(1),
++      _cursorX(0),
++      _cursorY(0),
+       _peripher_power(peripher_power)
+   {
+     _isOn = false; 
+diff --git a/src/helpers/web/WebPanelServer.cpp b/src/helpers/web/WebPanelServer.cpp
+index 3d4a662..61f301e 100644
+--- a/src/helpers/web/WebPanelServer.cpp
++++ b/src/helpers/web/WebPanelServer.cpp
+@@ -209,13 +209,127 @@ esp_err_t sendLegacyStatsBundle(httpd_req_t* req, WebPanelCommandRunner* runner,
+   return rc;
+ }
+ 
++#if defined(WEB_PUBLIC_HEALTH)
++// Ylgr: read-only health summary for external monitoring (any script in the LAN). Served without login over plain HTTP
++// (port 80), so a poll costs no TLS handshake. Carries only the firmware version, the core/radio/packet counters and the
++// Wi-Fi link state: no SSID, no IP, no settings, no commands. Compiled in only with -D WEB_PUBLIC_HEALTH=1.
++// The whole answer is assembled first and sent with one httpd_resp_send(): sent in chunks it took ~30 small TCP writes,
++// each waiting for an ACK on a slow Wi-Fi link (measured: 2 s median and 1 timeout in 20 polls, now ~0.1 s).
++constexpr size_t kHealthJsonSize = 1024;
++
++bool healthAppend(char* out, size_t& n, const char* text) {
++  const size_t len = strlen(text);
++  if (n + len >= kHealthJsonSize) return false;
++  memcpy(out + n, text, len);
++  n += len;
++  out[n] = 0;
++  return true;
++}
++
++esp_err_t sendHealthJson(httpd_req_t* req, WebPanelCommandRunner* runner, char* reply) {
++  static const struct {
++    const char* key;
++    const char* command;
++  } fields[] = {
++      {"core", "stats-core"},
++      {"radio", "stats-radio"},
++      {"packets", "stats-packets"},
++  };
++
++  char* out = allocScratchBuffer(kHealthJsonSize);
++  if (out == nullptr) {
++    return httpd_resp_send_500(req);
++  }
++  size_t n = 0;
++  out[0] = 0;
++
++  // FIRMWARE_VERSION is a build constant; escape quotes and backslashes anyway
++  char fw[64];
++  size_t fi = 0;
++  for (const char* p = FIRMWARE_VERSION; *p != 0 && fi < sizeof(fw) - 2; ++p) {
++    if (*p == '"' || *p == 0x5C) fw[fi++] = 0x5C;   // 0x5C = backslash
++    fw[fi++] = *p;
++  }
++  fw[fi] = 0;
++  bool ok = healthAppend(out, n, "{\"fw\":\"") && healthAppend(out, n, fw) && healthAppend(out, n, "\"");
++
++  for (size_t i = 0; ok && i < (sizeof(fields) / sizeof(fields[0])); ++i) {
++    memset(reply, 0, kWebReplyBufferSize);
++    runner->runWebCommand(fields[i].command, reply, kWebReplyBufferSize);
++    char* json = strchr(reply, '{');   // the stats replies are JSON objects; anything else is left out
++    char* end = (json != nullptr) ? strrchr(json, '}') : nullptr;
++    if (json == nullptr || end == nullptr) {
++      continue;
++    }
++    end[1] = 0;
++    char prefix[24];
++    snprintf(prefix, sizeof(prefix), ",\"%s\":", fields[i].key);
++    ok = healthAppend(out, n, prefix) && healthAppend(out, n, json);
++  }
++
++  if (ok) {
++    // "ssid:.. status:connected ip:.. rssi:-70(fair) ..": pass on the state word and the RSSI only
++    memset(reply, 0, kWebReplyBufferSize);
++    runner->runWebCommand("get wifi.status", reply, kWebReplyBufferSize);
++    char state[16] = "unknown";
++    const char* st = strstr(reply, "status:");
++    if (st != nullptr) {
++      st += 7;
++      size_t k = 0;
++      while (st[k] != 0 && st[k] != ' ' && k < sizeof(state) - 1) {
++        const char c = st[k];
++        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
++        state[k] = plain ? c : '_';
++        ++k;
++      }
++      state[k] = 0;
++    }
++    const char* rs = strstr(reply, "rssi:");
++    char tail[64];
++    snprintf(tail, sizeof(tail), ",\"wifi\":\"%s\",\"wifi_rssi\":%d", state, rs != nullptr ? atoi(rs + 5) : 0);
++    ok = healthAppend(out, n, tail);
++  }
++
++  if (ok) {
++    // real LNA state ("> on ..", "> bypass ..", "> off", "> n/a"): Auto-LNA can hold the amplifier in bypass while the pref says on
++    memset(reply, 0, kWebReplyBufferSize);
++    runner->runWebCommand("get lna.state", reply, kWebReplyBufferSize);
++    char lna[12] = "unknown";
++    if (reply[0] == '>' && reply[1] == ' ') {
++      const char* p = &reply[2];
++      size_t k = 0;
++      while (p[k] != 0 && p[k] != ' ' && k < sizeof(lna) - 1) {
++        const char c = p[k];
++        lna[k] = ((c >= 'a' && c <= 'z') || c == '/') ? c : '_';
++        ++k;
++      }
++      lna[k] = 0;
++    }
++    char tail[40];
++    snprintf(tail, sizeof(tail), ",\"lna\":\"%s\"}", lna);
++    ok = healthAppend(out, n, tail);
++  }
++
++  esp_err_t rc;
++  if (ok) {
++    httpd_resp_set_type(req, "application/json; charset=utf-8");
++    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
++    rc = httpd_resp_send(req, out, n);   // one write with Content-Length, no chunked encoding
++  } else {
++    rc = httpd_resp_send_500(req);
++  }
++  freeScratchBuffer(out);
++  return rc;
++}
++#endif
++
+ const char kWebPanelLoginHtml[] PROGMEM = R"HTML(
+ <!doctype html>
+ <html>
+ <head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width,initial-scale=1">
+-  <title>Repeater Login</title>
++  <title>Ylgr · Login</title>
+   <style>
+     :root {
+       color-scheme: light;
+@@ -257,11 +371,14 @@ const char kWebPanelLoginHtml[] PROGMEM = R"HTML(
+ <body>
+   <main>
+     <section class="card">
+-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+-        <h1 style="margin:0">Repeater Config</h1>
++      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px;">
++        <div>
++          <div style="display:inline-block;padding:3px 8px;margin-bottom:6px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;background:rgba(47,143,78,.15);color:var(--accent);">YLGR &middot; BY RUDYWOLF</div>
++          <h1 style="margin:0">Ylgr Hub</h1>
++        </div>
+         <button id="themeToggle" class="themebtn" style="width:auto;min-height:unset;padding:10px 14px;">☾</button>
+-      </div
+-      <p>Use the repeater admin password to unlock the panel.</p>
++      </div>
++      <p>Use the repeater admin password to unlock the Ylgr console.</p>
+       <input id="password" type="password" placeholder="Admin password" autocomplete="current-password">
+       <button id="loginBtn">Unlock</button>
+       <div id="status"></div>
+@@ -361,7 +478,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+ <head>
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width,initial-scale=1">
+-  <title>Repeater Config</title>
++  <title>Ylgr by RudyWolf</title>
+   <style>
+     :root {
+       color-scheme: light;
+@@ -583,6 +700,13 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+     </section>
+ 
+     <section class="card" id="actionsPanel" style="display:none">
++      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding-bottom:12px;margin-bottom:14px;border-bottom:1px solid var(--border);">
++        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
++          <span style="font-size:20px;font-weight:700;letter-spacing:.02em;">Ylgr</span>
++          <span style="padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;background:rgba(47,143,78,.16);color:var(--accent);">by RudyWolf</span>
++        </div>
++        <span id="brandMeta" style="font-size:12px;color:var(--text-muted);letter-spacing:.04em;">Hub v7.3.3 &middot; Heltec V4.3 PA</span>
++      </div>
+       <h2>Actions</h2>
+       <div class="actions-bar">
+         <div class="actions-group left">
+@@ -1016,10 +1140,12 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+     const themeToggleEl = document.getElementById("themeToggle");
+     const rootEl = document.documentElement;
+     function updatePanelTitle(nameValue) {
+-      const fallbackTitle = "Repeater Config";
++      const fallbackTitle = "Ylgr by RudyWolf";
+       const trimmedName = String(nameValue == null ? "" : nameValue).trim();
+-      const nextTitle = trimmedName ? trimmedName : fallbackTitle;
++      const nextTitle = trimmedName ? (trimmedName + " · Ylgr") : fallbackTitle;
+       document.title = nextTitle;
++      const metaEl = document.getElementById("brandMeta");
++      if (metaEl && trimmedName) metaEl.textContent = trimmedName + " · v7.3.3";
+       if (trimmedName) {
+         localStorage.setItem(PANEL_TITLE_KEY, trimmedName);
+       } else {
+@@ -1029,7 +1155,9 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+     function applyCachedPanelTitle() {
+       const cachedTitle = localStorage.getItem(PANEL_TITLE_KEY);
+       if (cachedTitle && cachedTitle.trim()) {
+-        document.title = cachedTitle.trim();
++        document.title = cachedTitle.trim() + " · Ylgr";
++        const metaEl = document.getElementById("brandMeta");
++        if (metaEl) metaEl.textContent = cachedTitle.trim() + " · v7.3.3";
+       }
+     }
+     function redirectToLogin() {
+@@ -2859,7 +2987,11 @@ bool WebPanelServer::start() {
+   // The redirect listener needs its own control port or startup will fail.
+   redirect_config.ctrl_port = 32769;
+   redirect_config.max_open_sockets = 2;
++#if defined(WEB_PUBLIC_HEALTH)
++  redirect_config.max_uri_handlers = 2;
++#else
+   redirect_config.max_uri_handlers = 1;
++#endif
+   redirect_config.max_resp_headers = 4;
+   redirect_config.backlog_conn = 0;
+   redirect_config.recv_wait_timeout = 10;
+@@ -2872,6 +3004,10 @@ bool WebPanelServer::start() {
+ 
+   rc = httpd_start(&_redirect_server, &redirect_config);
+   if (rc == ESP_OK) {
++#if defined(WEB_PUBLIC_HEALTH)
++    httpd_uri_t health_uri = {.uri = "/api/health", .method = HTTP_GET, .handler = &WebPanelServer::handleHealth, .user_ctx = &_route_context};
++    httpd_register_uri_handler(_redirect_server, &health_uri);   // must be registered before the catch-all redirect
++#endif
+     httpd_uri_t redirect_uri = {.uri = "/*", .method = HTTP_GET, .handler = &WebPanelServer::handleHttpRedirect, .user_ctx = &_route_context};
+     httpd_register_uri_handler(_redirect_server, &redirect_uri);
+   } else {
+@@ -2936,6 +3072,23 @@ esp_err_t WebPanelServer::handleIndex(httpd_req_t* req) {
+   return sendProgmem(req, kWebPanelLoginHtml);
+ }
+ 
++#if defined(WEB_PUBLIC_HEALTH)
++esp_err_t WebPanelServer::handleHealth(httpd_req_t* req) {
++  auto* ctx = static_cast<RouteContext*>(req->user_ctx);
++  if (ctx == nullptr || ctx->self == nullptr || ctx->self->_runner == nullptr) {
++    return httpd_resp_send_500(req);
++  }
++  char* reply = allocScratchBuffer(kWebReplyBufferSize);
++  if (reply == nullptr) {
++    return httpd_resp_send_500(req);
++  }
++  // no noteActivity(): a monitor poll must not keep an admin session alive
++  esp_err_t rc = sendHealthJson(req, ctx->self->_runner, reply);
++  freeScratchBuffer(reply);
++  return rc;
++}
++#endif
++
+ esp_err_t WebPanelServer::handleHttpRedirect(httpd_req_t* req) {
+   auto* ctx = static_cast<RouteContext*>(req->user_ctx);
+   if (ctx == nullptr || ctx->self == nullptr) {
+diff --git a/src/helpers/web/WebPanelServer.h b/src/helpers/web/WebPanelServer.h
+index 7c31e96..e1f5d17 100644
+--- a/src/helpers/web/WebPanelServer.h
++++ b/src/helpers/web/WebPanelServer.h
+@@ -69,6 +69,9 @@ private:
+   static esp_err_t handleLogin(httpd_req_t* req);
+   static esp_err_t handleCommand(httpd_req_t* req);
+   static esp_err_t handleStats(httpd_req_t* req);
++#if defined(WEB_PUBLIC_HEALTH)
++  static esp_err_t handleHealth(httpd_req_t* req);
++#endif
+   static esp_err_t handleOtaRedirect(httpd_req_t* req);
+   static esp_err_t handleOtaUpload(httpd_req_t* req);
+ 
+diff --git a/variants/eastmesh_mqtt/platformio.ini b/variants/eastmesh_mqtt/platformio.ini
+index 1a9caea..a0c9487 100644
+--- a/variants/eastmesh_mqtt/platformio.ini
++++ b/variants/eastmesh_mqtt/platformio.ini
+@@ -233,9 +233,11 @@ lib_deps =
+ 
+ [env:heltec_v4_repeater_mqtt]
+ extends = heltec_v4_oled
++build_unflags =
++  -D ESP32_CPU_FREQ=80
+ build_flags =
+   ${heltec_v4_oled.build_flags}
+-  -D DISPLAY_CLASS=SSD1306Display
++  -D ESP32_CPU_FREQ=160
+   -D ADVERT_NAME='"Heltec MQTT Repeater"'
+   -D ADVERT_LAT=0.0
+   -D ADVERT_LON=0.0
+@@ -248,10 +250,11 @@ build_flags =
+   -D MQTT_DEFAULT_IATA='"UNSET"'
+   -D CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=1
+   -D ARDUINO_USB_CDC_ON_BOOT=1
++  -D FIRMWARE_VERSION='"Ylgr v7.3.3 by RudyWolf"'
++  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.3"'
+ build_src_filter = ${heltec_v4_oled.build_src_filter}
+   +<helpers/mqtt/*.cpp>
+   +<helpers/web/*.cpp>
+-  +<helpers/ui/SSD1306Display.cpp>
+   +<../examples/simple_repeater>
+ lib_deps =
+   ${heltec_v4_oled.lib_deps}
+diff --git a/variants/heltec_v4/HeltecV4Board.cpp b/variants/heltec_v4/HeltecV4Board.cpp
+index 3978c51..63aa8d1 100644
+--- a/variants/heltec_v4/HeltecV4Board.cpp
++++ b/variants/heltec_v4/HeltecV4Board.cpp
+@@ -7,6 +7,11 @@ void HeltecV4Board::begin() {
+     pinMode(PIN_ADC_CTRL, OUTPUT);
+     digitalWrite(PIN_ADC_CTRL, LOW); // Initially inactive
+ 
++#if defined(PIN_GPS_EN) && defined(PIN_GPS_EN_ACTIVE)
++    pinMode(PIN_GPS_EN, OUTPUT);
++    digitalWrite(PIN_GPS_EN, !PIN_GPS_EN_ACTIVE); // Keep unpopulated/unused GPS rail off
++#endif
++
+     loRaFEMControl.init();
+ 
+     periph_power.begin();
+@@ -23,12 +28,16 @@ void HeltecV4Board::begin() {
+   }
+ 
+   void HeltecV4Board::onBeforeTransmit(void) {
+-    digitalWrite(P_LORA_TX_LED, HIGH);   // turn TX LED on
++#if defined(DISPLAY_CLASS)
++    digitalWrite(P_LORA_TX_LED, HIGH);   // turn TX LED on (disabled on headless repeater)
++#endif
++    _in_tx = true;
+     loRaFEMControl.setTxModeEnable();
+   }
+ 
+   void HeltecV4Board::onAfterTransmit(void) {
+-    digitalWrite(P_LORA_TX_LED, LOW);   // turn TX LED off
++    digitalWrite(P_LORA_TX_LED, LOW);   // keep TX LED strictly OFF
++    _in_tx = false;
+     loRaFEMControl.setRxModeEnable();
+   }
+ 
+@@ -79,8 +88,10 @@ void HeltecV4Board::begin() {
+   const char* HeltecV4Board::getManufacturerName() const {
+ #ifdef HELTEC_LORA_V4_TFT
+     return loRaFEMControl.getFEMType() == KCT8103L_PA ? "Heltec V4.3 TFT" : "Heltec V4 TFT";
+-#else
++#elif defined(DISPLAY_CLASS)
+     return loRaFEMControl.getFEMType() == KCT8103L_PA ? "Heltec V4.3 OLED" : "Heltec V4 OLED";
++#else
++    return loRaFEMControl.getFEMType() == KCT8103L_PA ? "Heltec V4.3 Headless" : "Heltec V4 Headless";
+ #endif
+   }
+ 
+@@ -90,7 +101,10 @@ void HeltecV4Board::begin() {
+     }
+ 
+     loRaFEMControl.setLNAEnable(enable);
+-    loRaFEMControl.setRxModeEnable();
++    // Never drive CTX low mid-transmission; onAfterTransmit re-applies RX mode with the new LNA state.
++    if (!_in_tx) {
++      loRaFEMControl.setRxModeEnable();
++    }
+     return true;
+   }
+ 
+diff --git a/variants/heltec_v4/HeltecV4Board.h b/variants/heltec_v4/HeltecV4Board.h
+index fc37b9f..2f75ff8 100644
+--- a/variants/heltec_v4/HeltecV4Board.h
++++ b/variants/heltec_v4/HeltecV4Board.h
+@@ -14,6 +14,7 @@ class HeltecV4Board : public ESP32Board {
+ 
+ protected:
+   float adc_mult = ADC_MULTIPLIER;
++  volatile bool _in_tx = false;   // true between onBeforeTransmit and onAfterTransmit
+ 
+ public:
+   RefCountedDigitalPin periph_power;
+diff --git a/variants/heltec_v4/LoRaFEMControl.cpp b/variants/heltec_v4/LoRaFEMControl.cpp
+index 168185c..f42563c 100644
+--- a/variants/heltec_v4/LoRaFEMControl.cpp
++++ b/variants/heltec_v4/LoRaFEMControl.cpp
+@@ -5,6 +5,23 @@
+ 
+ void LoRaFEMControl::init(void)
+ {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++    // Hardware RF-Kill for bench testing without 868 MHz antenna: keep VFEM LDO (GPIO7) & PA CSD strictly 0V!
++    rtc_gpio_hold_dis((gpio_num_t)P_LORA_PA_POWER);
++    pinMode(P_LORA_PA_POWER, OUTPUT);
++    digitalWrite(P_LORA_PA_POWER, LOW);
++    rtc_gpio_hold_dis((gpio_num_t)P_LORA_KCT8103L_PA_CSD);
++    pinMode(P_LORA_KCT8103L_PA_CSD, OUTPUT);
++    digitalWrite(P_LORA_KCT8103L_PA_CSD, LOW);
++    rtc_gpio_hold_dis((gpio_num_t)P_LORA_KCT8103L_PA_CTX);
++    pinMode(P_LORA_KCT8103L_PA_CTX, OUTPUT);
++    digitalWrite(P_LORA_KCT8103L_PA_CTX, LOW);
++    pinMode(P_LORA_GC1109_PA_TX_EN, OUTPUT);
++    digitalWrite(P_LORA_GC1109_PA_TX_EN, LOW);
++    fem_type = KCT8103L_PA;
++    setLnaCanControl(false);
++    return;
++#endif
+     // Power on FEM LDO — set registers before releasing RTC hold for
+     // atomic transition (no glitch on deep sleep wake).
+     pinMode(P_LORA_PA_POWER, OUTPUT);
+@@ -58,6 +75,11 @@ void LoRaFEMControl::setSleepModeEnable(void)
+ 
+ void LoRaFEMControl::setTxModeEnable(void)
+ {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++    digitalWrite(P_LORA_PA_POWER, LOW);
++    digitalWrite(P_LORA_KCT8103L_PA_CSD, LOW);
++    return;
++#endif
+     if(fem_type==GC1109_PA) {
+         digitalWrite(P_LORA_GC1109_PA_EN, HIGH);   // CSD=1: Chip enabled
+         digitalWrite(P_LORA_GC1109_PA_TX_EN, HIGH); // CPS: 1=full PA, 0=bypass (for RX, CPS is don't care)
+@@ -69,6 +91,11 @@ void LoRaFEMControl::setTxModeEnable(void)
+ 
+ void LoRaFEMControl::setRxModeEnable(void)
+ {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++    digitalWrite(P_LORA_PA_POWER, LOW);
++    digitalWrite(P_LORA_KCT8103L_PA_CSD, LOW);
++    return;
++#endif
+     if(fem_type==GC1109_PA) {
+         digitalWrite(P_LORA_GC1109_PA_EN, HIGH);  // CSD=1: Chip enabled
+         digitalWrite(P_LORA_GC1109_PA_TX_EN, LOW); 
+@@ -84,6 +111,11 @@ void LoRaFEMControl::setRxModeEnable(void)
+ 
+ void LoRaFEMControl::setRxModeEnableWhenMCUSleep(void)
+ {
++#if defined(LORA_RF_KILL) && LORA_RF_KILL
++    digitalWrite(P_LORA_PA_POWER, LOW);
++    digitalWrite(P_LORA_KCT8103L_PA_CSD, LOW);
++    return;
++#endif
+     digitalWrite(P_LORA_PA_POWER, HIGH);
+     rtc_gpio_hold_en((gpio_num_t)P_LORA_PA_POWER);
+     if(fem_type==GC1109_PA) {
+diff --git a/variants/heltec_v4/platformio.ini b/variants/heltec_v4/platformio.ini
+index fabf382..c4e2d80 100644
+--- a/variants/heltec_v4/platformio.ini
++++ b/variants/heltec_v4/platformio.ini
+@@ -25,7 +25,8 @@ build_flags =
+   -D P_LORA_KCT8103L_PA_CTX=5
+   -D PIN_USER_BTN=0
+   -D PIN_VEXT_EN=36
+-  -D PIN_VEXT_EN_ACTIVE=HIGH
++  -D PIN_VEXT_EN_ACTIVE=LOW
++  -D ADC_MULTIPLIER=5.27
+   -D LORA_TX_POWER=10 ;If it is configured as 10 here, the final output will be 22 dbm.
+   -D MAX_LORA_TX_POWER=22 ; Max SX1262 output
+   -D SX126X_REGISTER_PATCH=1       ; Patch register 0x8B5 for improved RX
+diff --git a/variants/heltec_v4/target.cpp b/variants/heltec_v4/target.cpp
+index 8483f27..88b5e69 100644
+--- a/variants/heltec_v4/target.cpp
++++ b/variants/heltec_v4/target.cpp
+@@ -24,7 +24,7 @@ AutoDiscoverRTCClock rtc_clock(fallback_clock);
+ #endif
+ 
+ #ifdef DISPLAY_CLASS
+-  DISPLAY_CLASS display(NULL);
++  DISPLAY_CLASS display(&board.periph_power);
+   MomentaryButton user_btn(PIN_USER_BTN, 1000, true);
+ #endif
+ 

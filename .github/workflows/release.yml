@@ -1,0 +1,139 @@
+name: release
+
+# A tag pager-vX.Y.Z builds the pager image from the patch series (no hub set, no local paths), checks that the
+# version inside matches the tag and attaches the image, its SHA-256 and the licence files to the GitHub release of
+# that tag. The notes come from the matching "## Pager vX.Y.Z" section of CHANGELOG.md. Hub images are never
+# released: each one embeds the TLS key of its web panel.
+#
+# Two jobs: "build" runs PlatformIO and third-party code with a read-only token and no cache; only "publish", which
+# runs nothing but gh, may write the release.
+
+on:
+  push:
+    tags: ["pager-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. pager-v8.4.5"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: pager image
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Resolve the tag
+        id: tag
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          # The value goes through env and a strict pattern, so the outputs below hold only pager-vN.N.N
+          if ! printf '%s' "$TAG" | grep -Eq '^pager-v[0-9]+[.][0-9]+[.][0-9]+$'; then
+            echo "::error::not a pager tag (pager-vX.Y.Z): $TAG"; exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#pager-v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PlatformIO
+        run: pip install "platformio==6.1.19"
+
+      - name: Restore the pager clone from the patch series
+        run: python scripts/sources.py restore pager
+
+      - name: Build
+        run: python scripts/build.py pager --public
+
+      - name: Check and name the image, add the licence files
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          bin=MeshCore/.pio/build/heltec_v4_companion_radio_ble/firmware.bin
+          # The whole NUL-terminated string, so v8.4.50 does not pass for v8.4.5. No grep -q: with pipefail, tr
+          # would die of SIGPIPE when grep stops early and fail the step.
+          tr '\0' '\n' < "$bin" | grep -a -x -F -- "Ylgr v$VERSION" > /dev/null || { echo "::error::the image does not say Ylgr v$VERSION: bump FIRMWARE_VERSION"; exit 1; }
+          if grep -q -a -i -E "[a-z]:/users/" "$bin"; then echo "::error::a local path got into the image"; exit 1; fi
+          mkdir dist
+          out="dist/ylgr-pager-heltec-v4-v$VERSION.bin"
+          cp "$bin" "$out"
+          (cd dist && sha256sum "$(basename "$out")" > SHA256SUMS)
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md dist/
+          zip -q -r dist/LICENSES.zip LICENSES
+          cat dist/SHA256SUMS
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          awk -v h="## Pager v$VERSION" '$0 == h || index($0, h " ") == 1 {on = 1; next} on && /^## / {exit} on {print}' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "::error::no '## Pager v$VERSION' section in CHANGELOG.md"; exit 1; fi
+          {
+            echo
+            echo "### Flashing"
+            echo
+            echo "Write the image at 0x10000 only, over MeshCore companion (BLE) firmware for Heltec V4:"
+            echo "\`python scripts/flash_safe.py --port COMx --bin ylgr-pager-heltec-v4-v$VERSION.bin --backup\`."
+            echo "Never use erase_flash or merged images: they wipe the node keys, contacts and settings."
+            echo "The released image has no hub set; build your own with ylgr.local.json for the HUB page."
+            echo
+            echo "### Licences"
+            echo
+            echo "LICENSE (PolyForm Noncommercial 1.0.0, for the Ylgr changes), NOTICE, THIRD_PARTY_NOTICES.md"
+            echo "(third-party components, with the written offer for the LGPL-2.1 parts) and LICENSES.zip (all"
+            echo "licence texts) are attached. The source of this release is the tag's source archive."
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> notes.md
+          mv notes.md dist/notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.tag.outputs.tag }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.build.outputs.tag }}
+          path: dist
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          mv dist/notes.md notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/* --title "Ylgr pager v$VERSION" --notes-file notes.md --verify-tag
+          fi

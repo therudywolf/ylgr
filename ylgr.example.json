@@ -1,0 +1,13 @@
+{
+  "_comment": "Copy to ylgr.local.json (git-ignored) and fill in your values; an empty value turns the feature off. See scripts/_localcfg.py.",
+  "hub_pubkey_prefix": "",
+  "pager_mac": "",
+  "hub_mac": "",
+  "never_touch_macs": [],
+  "extra_defines": {
+    "pager": [],
+    "repeater": []
+  },
+  "private_words": [],
+  "private_paths": []
+}
