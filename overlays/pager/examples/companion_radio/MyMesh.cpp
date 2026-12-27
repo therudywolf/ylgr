@@ -290,6 +290,9 @@ uint8_t MyMesh::getExtraAckTransmitCount() const {
 }
 
 void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
+  static_assert(YlgrAir::MaxPath == MAX_PATH_SIZE && YlgrAir::MaxPayload == MAX_PACKET_PAYLOAD,
+                "Check RX envelope limits");
+  air.push(raw, len, snr, rssi, millis());
   if (_serial->isConnected() && len + 3 <= MAX_FRAME_SIZE) {
     int i = 0;
     out_frame[i++] = PUSH_CODE_LOG_RX_DATA;
@@ -341,7 +344,8 @@ uint8_t MyMesh::getAutoAddMaxHops() const {
 }
 
 void MyMesh::onContactOverwrite(const uint8_t* pub_key) {
-    _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE); // delete from storage
+  hub_access.revoke(pub_key);
+  _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE); // delete from storage
   if (_serial && _serial->isConnected()) {
     out_frame[0] = PUSH_CODE_CONTACT_DELETED;
     memcpy(&out_frame[1], pub_key, PUB_KEY_SIZE);
@@ -421,31 +425,26 @@ void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
   dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
 }
 
-ContactInfo*  MyMesh::processAck(const uint8_t *data) {
-  if (_sos_active) {
-    uint32_t sos_ack;
-    memcpy(&sos_ack, data, 4);
-    sosOnAck(sos_ack);
-  }
-  if (_listener) {
-    uint32_t ack_crc;
-    memcpy(&ack_crc, data, 4);
-    _listener->onACKRecv(ack_crc);
-  }
-  // see if matches any in a table
-  for (int i = 0; i < EXPECTED_ACK_TABLE_SIZE; i++) {
-    if (memcmp(data, &expected_ack_table[i].ack, 4) == 0) { // got an ACK from recipient
-      out_frame[0] = PUSH_CODE_SEND_CONFIRMED;
-      memcpy(&out_frame[1], data, 4);
-      uint32_t trip_time = _ms->getMillis() - expected_ack_table[i].msg_sent;
-      memcpy(&out_frame[5], &trip_time, 4);
-      _serial->writeFrame(out_frame, 9);
+ContactInfo* MyMesh::processAck(const uint8_t* data) {
+  uint32_t token;
+  memcpy(&token, data, sizeof(token));
+  if (!token) return nullptr;
 
-      // NOTE: the same ACK can be received multiple times!
-      expected_ack_table[i].ack = 0; // clear expected hash, now that we have received ACK
-      return expected_ack_table[i].contact;
-    }
+  uint32_t rtt = 0;
+  const uint32_t now = _ms->getMillis();
+  const uint8_t* local = pager_acks.take(token, now, rtt);
+  const uint8_t* phone = phone_acks.take(token, now, rtt);
+  if (phone && local) return nullptr; // never attribute an ambiguous ACK
+  if (!phone && _sos.active()) sosOnAck(token);
+  if (local && _listener) _listener->onACKRecv(token);
+  if (phone) {
+    out_frame[0] = PUSH_CODE_SEND_CONFIRMED;
+    memcpy(out_frame + 1, data, 4);
+    memcpy(out_frame + 5, &rtt, 4);
+    _serial->writeFrame(out_frame, 9);
   }
+  // The slot may have been deleted, moved or reused since transmission.
+  if (phone || local) return lookupContactByPubKey(phone ? phone : local, PUB_KEY_SIZE);
   return checkConnectionsAck(data);
 }
 
@@ -545,6 +544,7 @@ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t 
 
 void MyMesh::onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
+  if (_listener && _listener->consumeHubCli(from, text)) return;
   queueMessage(from, TXT_TYPE_CLI_DATA, pkt, sender_timestamp, NULL, 0, text);
 }
 
@@ -602,10 +602,8 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   }
   if (_listener) {
     // Get the channel name from the channel index
-    ChannelDetails channel_details;
-    if (!getChannel(channel_idx, channel_details)) {
-      strcpy(channel_details.name, "Unknown");
-    }
+    ChannelDetails channel_details{};
+    if (!getChannel(channel_idx, channel_details)) return;
     _listener->onChannelMessageRecv(pkt, channel_details, text);
     _listener->onQueueSizeChanged(offline_queue_len);
   }
@@ -701,20 +699,20 @@ uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_tim
 }
 
 void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, uint8_t len) {
+  if (len < 4) return;
   uint32_t tag;
   memcpy(&tag, data, 4);
+  auto matched = pending_phone.take(contact.id.pub_key, tag, data, len, millis());
 
-  if (pending_login && memcmp(&pending_login, contact.id.pub_key, 4) == 0) { // check for login response
-    // yes, is response to pending sendLogin()
-    pending_login = 0;
-
+  if (matched == YlgrPendingRequest::Login) {
+    if (contact.type == ADV_TYPE_REPEATER) hub_access.matched(contact.id.pub_key, data, len);
     int i = 0;
     if (memcmp(&data[4], "OK", 2) == 0) { // legacy Repeater login OK response
       out_frame[i++] = PUSH_CODE_LOGIN_SUCCESS;
       out_frame[i++] = 0; // legacy: is_admin = false
       memcpy(&out_frame[i], contact.id.pub_key, 6);
       i += 6;                                     // pub_key_prefix
-    } else if (data[4] == RESP_SERVER_LOGIN_OK) { // new login response
+    } else { // validated 13-byte RESP_SERVER_LOGIN_OK
       uint16_t keep_alive_secs = ((uint16_t)data[5]) * 16;
       if (keep_alive_secs > 0) {
         startConnection(contact, keep_alive_secs);
@@ -727,20 +725,9 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
       i += 4; // NEW: include server timestamp
       out_frame[i++] = data[7]; // NEW (v7): ACL permissions
       out_frame[i++] = data[12]; // FIRMWARE_VER_LEVEL
-    } else {
-      out_frame[i++] = PUSH_CODE_LOGIN_FAIL;
-      out_frame[i++] = 0; // reserved
-      memcpy(&out_frame[i], contact.id.pub_key, 6);
-      i += 6; // pub_key_prefix
     }
     _serial->writeFrame(out_frame, i);
-  } else if (len > 4 && // check for status response
-             pending_status &&
-             memcmp(&pending_status, contact.id.pub_key, 4) == 0 // legacy matching scheme
-                                                                 // FUTURE: tag == pending_status
-  ) {
-    pending_status = 0;
-
+  } else if (matched == YlgrPendingRequest::Status) {
     int i = 0;
     out_frame[i++] = PUSH_CODE_STATUS_RESPONSE;
     out_frame[i++] = 0; // reserved
@@ -749,9 +736,7 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
     memcpy(&out_frame[i], &data[4], len - 4);
     i += (len - 4);
     _serial->writeFrame(out_frame, i);
-  } else if (len > 4 && tag == pending_telemetry) {  // check for matching response tag
-    pending_telemetry = 0;
-
+  } else if (matched == YlgrPendingRequest::Telemetry) {
     int i = 0;
     out_frame[i++] = PUSH_CODE_TELEMETRY_RESPONSE;
     out_frame[i++] = 0; // reserved
@@ -760,9 +745,7 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
     memcpy(&out_frame[i], &data[4], len - 4);
     i += (len - 4);
     _serial->writeFrame(out_frame, i);
-  } else if (len > 4 && tag == pending_req) {  // check for matching response tag
-    pending_req = 0;
-
+  } else if (matched == YlgrPendingRequest::Binary) {
     int i = 0;
     out_frame[i++] = PUSH_CODE_BINARY_RESPONSE;
     out_frame[i++] = 0; // reserved
@@ -794,9 +777,7 @@ bool MyMesh::onContactPathRecv(ContactInfo& contact, uint8_t* in_path, uint8_t i
     uint32_t tag;
     memcpy(&tag, extra, 4);
 
-    if (tag == pending_discovery) {  // check for matching response tag)
-      pending_discovery = 0;
-
+    if (pending_phone.take(contact.id.pub_key, tag, extra, extra_len, millis(), true) == YlgrPendingRequest::Discovery) {
       if (!mesh::Packet::isValidPathLen(in_path_len) || !mesh::Packet::isValidPathLen(out_path_len)) {
         MESH_DEBUG_PRINTLN("onContactPathRecv, invalid path sizes: %d, %d", in_path_len, out_path_len);
       } else {
@@ -816,8 +797,15 @@ bool MyMesh::onContactPathRecv(ContactInfo& contact, uint8_t* in_path, uint8_t i
       return false;  // DON'T send reciprocal path!
     }
   }
-  // let base class handle received path and data
-  return BaseChatMesh::onContactPathRecv(contact, in_path, in_path_len, out_path, out_path_len, extra_type, extra, extra_len);
+  // Record a probe only after the new route was installed. An embedded ACK
+  // from the same contact can also update the path but never answers a probe.
+  const bool accepted = BaseChatMesh::onContactPathRecv(contact, in_path, in_path_len, out_path, out_path_len, extra_type, extra, extra_len);
+  if (accepted && _listener && extra_type == PAYLOAD_TYPE_RESPONSE && extra_len > 4) {
+    uint32_t tag;
+    memcpy(&tag, extra, sizeof(tag));
+    _listener->onProbePath(contact, tag);
+  }
+  return accepted;
 }
 
 void MyMesh::onControlDataRecv(mesh::Packet *packet) {
@@ -918,15 +906,8 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   cli_command[0] = 0;
   offline_queue_len = 0;
   app_target_ver = 0;
-  clearPendingReqs();
-  next_ack_idx = 0;
   sign_data = NULL;
   dirty_contacts_expiry = 0;
-  memset(_sos_targets, 0, sizeof(_sos_targets));
-  _sos_dm_text[0] = 0;
-  _sos_n = _sos_round = _sos_pa_prev = 0;
-  _sos_active = _sos_pa_forced = false;
-  _sos_next_ms = _sos_pa_deadline = 0;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -1166,7 +1147,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     i += 4;
     uint8_t *pub_key_prefix = &cmd_frame[i];
     i += 6;
-    ContactInfo *recipient = lookupContactByPubKey(pub_key_prefix, 6);
+    ContactInfo *recipient = resolvePeer(pub_key_prefix, 6);
     if (recipient && (txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_CLI_DATA || txt_type == TXT_TYPE_CLI_COMMAND)) {
       char *text = (char *)&cmd_frame[i];
       int tlen = len - i;
@@ -1179,23 +1160,17 @@ void MyMesh::handleCmdFrame(size_t len) {
         result = sendCommandData(*recipient, msg_timestamp, attempt, txt_type, text, est_timeout);
         expected_ack = 0; // no Ack expected
       } else {
+        result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
         #ifdef HELTEC_LORA_V4
-        if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
-          board.setTempTxBoost(true); // Smart Adaptive Auto-PA: boost retries & weak-SNR contacts to 28dBm
+        if (result != MSG_SEND_FAILED && (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key))) {
+          board.setTempTxBoost(true);
         }
         #endif
-        result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
       }
-      // TODO: add expected ACK to table
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        if (expected_ack) {
-          expected_ack_table[next_ack_idx].msg_sent = _ms->getMillis(); // add to circular table
-          expected_ack_table[next_ack_idx].ack = expected_ack;
-          expected_ack_table[next_ack_idx].contact = recipient;
-          next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
-        }
+        phone_acks.record(expected_ack, _ms->getMillis(), recipient->id.pub_key);
 
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
@@ -1385,6 +1360,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     uint8_t *pub_key = &cmd_frame[1];
     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
     if (recipient && removeContact(*recipient)) {
+      hub_access.revoke(pub_key);
       _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE);
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
       writeOKFrame();
@@ -1577,6 +1553,7 @@ void MyMesh::handleCmdFrame(size_t len) {
         mesh::LocalIdentity identity;
         identity.readFrom(&cmd_frame[1], 64);
         if (_store->saveMainIdentity(identity)) {
+          hub_access = {};
           self_id = identity;
           writeOKFrame();
           // re-load contacts, to invalidate ecdh shared_secrets
@@ -1612,6 +1589,7 @@ void MyMesh::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_SEND_LOGIN && len >= 1 + PUB_KEY_SIZE) {
     uint8_t *pub_key = &cmd_frame[1];
     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    hub_access.revoke(pub_key);
     char *password = (char *)&cmd_frame[1 + PUB_KEY_SIZE];
     cmd_frame[len] = 0; // ensure null terminator in password
     if (recipient) {
@@ -1620,11 +1598,11 @@ void MyMesh::handleCmdFrame(size_t len) {
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        clearPendingReqs();
-        memcpy(&pending_login, recipient->id.pub_key, 4); // match this to onContactResponse()
+        pending_phone.begin(YlgrPendingRequest::Login, recipient->id.pub_key, 0, millis(), est_timeout);
+        if (recipient->type == ADV_TYPE_REPEATER) hub_access.begin(recipient->id.pub_key);
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
-        memcpy(&out_frame[2], &pending_login, 4);
+        memcpy(&out_frame[2], recipient->id.pub_key, 4);
         memcpy(&out_frame[6], &est_timeout, 4);
         _serial->writeFrame(out_frame, 10);
       }
@@ -1651,8 +1629,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        clearPendingReqs();
-        pending_req = tag; // match this to onContactResponse()
+        pending_phone.begin(YlgrPendingRequest::Binary, recipient->id.pub_key, tag, millis(), est_timeout);
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], &tag, 4);
@@ -1671,9 +1648,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        clearPendingReqs();
-        // FUTURE:  pending_status = tag;  // match this in onContactResponse()
-        memcpy(&pending_status, recipient->id.pub_key, 4); // legacy matching scheme
+        pending_phone.begin(YlgrPendingRequest::Status, recipient->id.pub_key, tag, millis(), est_timeout);
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], &tag, 4);
@@ -1701,8 +1676,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        clearPendingReqs();
-        pending_discovery = tag; // match this in onContactResponse()
+        pending_phone.begin(YlgrPendingRequest::Discovery, recipient->id.pub_key, tag, millis(), est_timeout);
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], &tag, 4);
@@ -1721,8 +1695,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        clearPendingReqs();
-        pending_telemetry = tag; // match this in onContactResponse()
+        pending_phone.begin(YlgrPendingRequest::Telemetry, recipient->id.pub_key, tag, millis(), est_timeout);
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], &tag, 4);
@@ -1762,8 +1735,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        clearPendingReqs();
-        pending_req = tag; // match this in onContactResponse()
+        pending_phone.begin(YlgrPendingRequest::Binary, recipient->id.pub_key, tag, millis(), est_timeout);
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], &tag, 4);
@@ -1782,6 +1754,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
   } else if (cmd_frame[0] == CMD_LOGOUT && len >= 1 + PUB_KEY_SIZE) {
     uint8_t *pub_key = &cmd_frame[1];
+    hub_access.revoke(pub_key);
     stopConnection(pub_key);
     writeOKFrame();
   } else if (cmd_frame[0] == CMD_GET_CHANNEL && len >= 2) {
@@ -2467,7 +2440,7 @@ void MyMesh::loop() {
     dirty_contacts_expiry = 0;
   }
 
-  if (_sos_active || _sos_pa_forced) sosLoop();
+  if (isSosActive()) sosLoop();
 }
 
 bool MyMesh::advert() {
@@ -2496,15 +2469,25 @@ bool MyMesh::advertFlood() {
   return true;
 }
 
-bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, uint8_t attempt,
-                                  uint32_t& out_ack, uint32_t& out_timeout_ms) {
-  ContactInfo* recipient = lookupContactByPubKey(pub_prefix, 6);
-  if (!recipient) return false;
-#ifdef HELTEC_LORA_V4
-  if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
-    board.setTempTxBoost(true);  // Smart Adaptive Auto-PA: boost retries & weak-SNR contacts to 28 dBm
+ContactInfo* MyMesh::resolvePeer(const uint8_t* key, size_t length) {
+  if (!key || (length != 6 && length != PUB_KEY_SIZE)) return nullptr;
+  if (length == PUB_KEY_SIZE) return lookupContactByPubKey(key, PUB_KEY_SIZE);
+  ContactsIterator it = startContactsIterator();
+  ContactInfo entry;
+  ContactInfo* match = nullptr;
+  while (it.hasNext(this, entry)) {
+    if (entry.isEmptySlot() || memcmp(entry.id.pub_key, key, length) != 0) continue;
+    if (match) return nullptr;
+    match = lookupContactByPubKey(entry.id.pub_key, PUB_KEY_SIZE);
   }
-#endif
+  return match;
+}
+
+bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, uint8_t attempt,
+                                  uint32_t& out_ack, uint32_t& out_timeout_ms, size_t key_len) {
+  out_ack = out_timeout_ms = 0;
+  ContactInfo* recipient = resolvePeer(pub_prefix, key_len);
+  if (!recipient) return false;
   uint8_t saved_path = recipient->out_path_len;
   if (attempt > 0 && saved_path != OUT_PATH_UNKNOWN) {
     recipient->out_path_len = OUT_PATH_UNKNOWN;  // Flood fallback on retry around dead hops
@@ -2513,28 +2496,28 @@ bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, u
   int res = sendMessage(*recipient, ts, attempt, text, out_ack, out_timeout_ms);
   recipient->out_path_len = saved_path;
   if (res == MSG_SEND_FAILED) return false;
-  if (out_ack) {
-    expected_ack_table[next_ack_idx].msg_sent = _ms->getMillis();
-    expected_ack_table[next_ack_idx].ack = out_ack;
-    expected_ack_table[next_ack_idx].contact = recipient;
-    next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
-  }
-  return true;
-}
-
-bool MyMesh::sendHubCliCommand(const uint8_t* pub_prefix, const char* cmd) {
-  ContactInfo* recipient = lookupContactByPubKey(pub_prefix, 6);
-  if (!recipient || !cmd || !cmd[0]) return false;
+  pager_acks.record(out_ack, _ms->getMillis(), recipient->id.pub_key);
 #ifdef HELTEC_LORA_V4
-  if (shouldAutoBoostFor(recipient->id.pub_key)) {
+  if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
     board.setTempTxBoost(true);
   }
 #endif
-  uint32_t est_timeout = 0;
+  return true;
+}
+
+bool MyMesh::sendHubCliCommand(const uint8_t* key, const char* cmd) {
+  ContactInfo* recipient = resolvePeer(key, PUB_KEY_SIZE);
+  if (!recipient || recipient->type != ADV_TYPE_REPEATER ||
+      hubRole(key) != ylgr::HubAccess::Admin || !cmd || !cmd[0]) return false;
   uint32_t ts = getRTCClock()->getCurrentTimeUnique();
+  uint32_t est_timeout = 0;
   // TXT_TYPE_CLI_DATA (1), as the MeshCore app sends remote CLI: the hub (VBart MeshCoreTel, older MeshCore base) accepts
   // only PLAIN/CLI_DATA from admins and silently drops TXT_TYPE_CLI_COMMAND (3), so the pager's hub menu never got a reply.
-  return sendCommandData(*recipient, ts, 0, TXT_TYPE_CLI_DATA, cmd, est_timeout) != MSG_SEND_FAILED;
+  if (sendCommandData(*recipient, ts, 0, TXT_TYPE_CLI_DATA, cmd, est_timeout) == MSG_SEND_FAILED) return false;
+#ifdef HELTEC_LORA_V4
+  if (shouldAutoBoostFor(recipient->id.pub_key)) board.setTempTxBoost(true);
+#endif
+  return true;
 }
 
 void MyMesh::recordContactSnr(const uint8_t* pub_prefix, float snr) {
@@ -2577,32 +2560,22 @@ bool MyMesh::shouldAutoBoostFor(const uint8_t* pub_prefix) const {
   return false;
 }
 
-bool MyMesh::sendNodeTraceOrProbe(const uint8_t* pub_prefix, size_t prefix_len,
+bool MyMesh::sendNodeTraceOrProbe(const ylgr::TraceTarget& target,
                                   uint32_t& out_tag, bool& out_is_direct_trace) {
-  ContactInfo* c = lookupContactByPubKey(pub_prefix, prefix_len);
+  if (!target.valid()) return false;
+  ContactInfo* c = lookupContactByPubKey(target.key, target.length);
+  if (!target.canSend(c ? c->id.pub_key : nullptr)) return false;
+  if (c && c->out_path_len != OUT_PATH_UNKNOWN && (c->out_path_len >> 6) >= 2) return false;
   uint32_t auth = 0;
   getRNG()->random((uint8_t*)&out_tag, 4);
   getRNG()->random((uint8_t*)&auth, 4);
 
   if (c && c->out_path_len != OUT_PATH_UNKNOWN && (c->out_path_len & 63) > 0) {
     uint8_t flags = (c->out_path_len >> 6) & 0x03;
-    uint8_t hsz = 1 << flags;
-    uint8_t hops = c->out_path_len & 63;
-    if (hops > 8) hops = 8;
     uint8_t trace_path[MAX_PATH_SIZE];
-    int pos = 0;
-    for (uint8_t h = 0; h < hops && pos + hsz <= (int)sizeof(trace_path); h++) {
-      memcpy(&trace_path[pos], &c->out_path[h * hsz], hsz);
-      pos += hsz;
-    }
-    if (c->type == ADV_TYPE_REPEATER && pos + hsz <= (int)sizeof(trace_path)) {
-      memcpy(&trace_path[pos], c->id.pub_key, hsz);
-      pos += hsz;
-    }
-    for (int h = (int)hops - 1; h >= 0 && pos + hsz <= (int)sizeof(trace_path); h--) {
-      memcpy(&trace_path[pos], &c->out_path[h * hsz], hsz);
-      pos += hsz;
-    }
+    const uint8_t pos = ylgr::traceRoundTrip(trace_path, c->out_path, c->out_path_len,
+                                            c->type == ADV_TYPE_REPEATER ? c->id.pub_key : nullptr);
+    if (!pos) return false;
     auto pkt = createTrace(out_tag, auth, flags);
     if (pkt) {
       sendDirect(pkt, trace_path, (uint8_t)pos);
@@ -2613,13 +2586,12 @@ bool MyMesh::sendNodeTraceOrProbe(const uint8_t* pub_prefix, size_t prefix_len,
   }
 
   if (!c || c->type == ADV_TYPE_REPEATER) {
-    uint8_t flags = (prefix_len >= 2) ? 1 : 0;  // 2-byte hash avoids repeater hash collisions
-    uint8_t hsz = 1 << flags;
-    uint8_t trace_path[4];
-    memcpy(trace_path, pub_prefix, hsz);
+    constexpr uint8_t flags = 1;  // two-byte hash for a direct repeater trace
+    uint8_t trace_path[2];
+    memcpy(trace_path, target.key, sizeof(trace_path));
     auto pkt = createTrace(out_tag, auth, flags);
     if (pkt) {
-      sendDirect(pkt, trace_path, hsz);
+      sendDirect(pkt, trace_path, sizeof(trace_path));
       out_is_direct_trace = true;
       return true;
     }
@@ -2660,120 +2632,62 @@ void MyMesh::applyMowProfile() {
 }
 
 // ---- SOS session ----
-#define SOS_ROUND_MS      30000UL   // pause between rounds; also the wait after the last round
-#define SOS_PA_MAX_MS    150000UL   // hard cap for the forced Turbo PA
-
-void MyMesh::sosSendRound(uint8_t round, int& queued) {
-  for (uint8_t i = 0; i < _sos_n; i++) {
-    SosTarget& t = _sos_targets[i];
-    if (t.acked) continue;
-    uint32_t ack = 0, timeout_ms = 0;
-    // attempt = round: retries go flood and boosted, like the UI retry in sendTrackedDirectMsg()
-    if (sendTrackedDirectMsg(t.prefix, _sos_dm_text, round, ack, timeout_ms)) {
-      t.acks[round] = ack;   // keep every attempt's ACK: a late ACK of an earlier attempt still counts
-      queued++;
-    }
-  }
+int MyMesh::sosSendRound(uint32_t now) {
+  return _sos.sendRound(now, [this](const uint8_t* key, uint8_t round, uint32_t& ack) {
+    uint32_t timeout_ms = 0;
+    return sendTrackedDirectMsg(key, _sos_dm_text, round, ack, timeout_ms, PUB_KEY_SIZE);
+  });
 }
 
 void MyMesh::sosOnAck(uint32_t ack) {
-  if (ack == 0) return;
-  for (uint8_t i = 0; i < _sos_n; i++) {
-    SosTarget& t = _sos_targets[i];
-    if (t.acked) continue;
-    for (uint8_t r = 0; r < SOS_MAX_ROUNDS; r++) {
-      if (t.acks[r] == ack) {
-        t.acked = true;
-        uint8_t acked = 0;
-        for (uint8_t k = 0; k < _sos_n; k++) if (_sos_targets[k].acked) acked++;
-        if (acked >= _sos_n) {
-          sosEnd();   // reports done=true
-        } else if (_listener) {
-          _listener->onSosStatus(acked, _sos_n, false);
-        }
-        return;
-      }
-    }
+  if (_sos.takeAck(ack, _ms->getMillis()) && _listener) {
+    _listener->onSosStatus(_sos.acked(), _sos.total(), !_sos.active());
   }
-}
-
-void MyMesh::sosEnd() {
-  if (!_sos_active) return;
-  _sos_active = false;
-  uint8_t acked = 0;
-  for (uint8_t k = 0; k < _sos_n; k++) if (_sos_targets[k].acked) acked++;
-  if (_listener) _listener->onSosStatus(acked, _sos_n, true);
-}
-
-void MyMesh::sosRestorePa() {
-  _sos_pa_forced = false;
-#ifdef HELTEC_LORA_V4
-  // If the user changed the PA setting meanwhile, their choice is already applied: do not override it
-  if (_prefs.radio_fem_txgain == _sos_pa_prev) {
-    board.setTxPaRuntime(_sos_pa_prev != 0);
-  }
-#endif
 }
 
 void MyMesh::sosLoop() {
-  if (_sos_active && millisHasNowPassed(_sos_next_ms)) {
-    if (_sos_round < SOS_MAX_ROUNDS) {
-      int queued = 0;
-      sosSendRound(_sos_round, queued);
-      _sos_round++;
-      _sos_next_ms = futureMillis(SOS_ROUND_MS);
-    } else {
-      sosEnd();   // waited SOS_ROUND_MS after the last round
-    }
+  const uint32_t now = _ms->getMillis();
+  if (_sos.finishIfExpired(now)) {
+    if (_listener) _listener->onSosStatus(_sos.acked(), _sos.total(), true);
+  } else if (_sos.active()) {
+    sosSendRound(now);
   }
-  if (_sos_pa_forced && ((!_sos_active && _mgr->getOutboundTotal() == 0) || millisHasNowPassed(_sos_pa_deadline))) {
-    sosRestorePa();
-  }
+  // The dispatcher removes a packet from the queue before TX completes.
+  const bool idle = _mgr->getOutboundTotal() == 0 && _radio->isInRecvMode();
+#ifdef HELTEC_LORA_V4
+  if (_sos.restoreEco(now, idle, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(false);
+#else
+  _sos.restoreEco(now, idle, true);
+#endif
 }
 
 int MyMesh::sendSos() {
-  // Channel text gets "name: " from sendGroupMessage(); the DM has no sender prefix, so it carries the name itself
+  if (!_sos.prepare()) return -1;
+
+  // Channel text gets "name: " from sendGroupMessage(); the DM carries the name itself.
   const char* chan_text = "SOS! нужна помощь";
   snprintf(_sos_dm_text, sizeof(_sos_dm_text), "SOS! %s: нужна помощь", _prefs.node_name);
 
-#ifdef HELTEC_LORA_V4
-  // Force Turbo PA for the whole session (runtime only, prefs untouched); remember the previous mode
-  if (!_sos_pa_forced && !_prefs.radio_fem_txgain) {
-    _sos_pa_prev = _prefs.radio_fem_txgain;
-    board.setTxPaRuntime(true);
-    _sos_pa_forced = true;
-  }
-  if (_sos_pa_forced) _sos_pa_deadline = futureMillis(SOS_PA_MAX_MS);
-#endif
-
-  // restart: drop the previous session without reporting
-  _sos_active = false;
-  memset(_sos_targets, 0, sizeof(_sos_targets));
-  _sos_n = 0;
-  _sos_round = 0;
-
-  int sent = 0;
-  if (sendQuickChannelMsg(0, chan_text)) sent++;
-
-  // BaseChatMesh keeps MAX_ANON_CONTACTS reserved slots at the start of contacts[]: use the iterator, skip empty ones
   ContactsIterator it = startContactsIterator();
   ContactInfo ci;
-  while (_sos_n < SOS_MAX_TARGETS && it.hasNext(this, ci)) {
+  while (_sos.total() < YlgrSos::MaxTargets && it.hasNext(this, ci)) {
     if (ci.isEmptySlot() || !ci.isFav() || ci.type != ADV_TYPE_CHAT) continue;
-    memcpy(_sos_targets[_sos_n].prefix, ci.id.pub_key, 6);
-    _sos_n++;
+    _sos.addTarget(ci.id.pub_key);
   }
 
-  if (_sos_n == 0) {
-    if (_listener) _listener->onSosStatus(0, 0, true);
-    return sent;
+  // The dispatcher starts TX later. Do not force Turbo if there is no work.
+  const bool channel = sendQuickChannelMsg(0, chan_text);
+  const uint32_t now = _ms->getMillis();
+#ifdef HELTEC_LORA_V4
+  if (_sos.begin(now, channel, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(true);
+#else
+  _sos.begin(now, channel, true);
+#endif
+  if (!_sos.active()) {
+    if (channel && _listener) _listener->onSosStatus(0, 0, true);
+    return channel ? 1 : 0;
   }
-
-  sosSendRound(0, sent);
-  _sos_round = 1;
-  _sos_active = true;
-  _sos_next_ms = futureMillis(SOS_ROUND_MS);
-  return sent;
+  return (channel ? 1 : 0) + sosSendRound(now);
 }
 
 void MyMesh::flushDirtyContacts() {

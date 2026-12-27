@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 #include <Mesh.h>
+#include "YlgrDelivery.h"
+#include "YlgrAir.h"
+#include "YlgrTrace.h"
 
 /*------------ Frame Protocol --------------*/
 #define FIRMWARE_VER_CODE 14
@@ -24,6 +27,9 @@
 
 #include "DataStore.h"
 #include "NodePrefs.h"
+#include "YlgrPendingRequest.h"
+#include "YlgrHub.h"
+#include "YlgrSos.h"
 
 #include <RTClib.h>
 #include <helpers/ArduinoHelpers.h>
@@ -96,9 +102,11 @@ public:
       virtual void onQueueSizeChanged(int msgcount) = 0;
       virtual void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) { }
       virtual void onContactPathUpdated(const ContactInfo &contact) { }
+      virtual void onProbePath(const ContactInfo &contact, uint32_t tag) { }
       virtual void onControlDataRecv(const mesh::Packet* pkt) { }
       virtual void onChannelDataRecv(mesh::Packet *pkt, const mesh::GroupChannel &channel, uint16_t data_type,
                                      const uint8_t *data, size_t data_len) { }
+      virtual bool consumeHubCli(const ContactInfo&, const char*) { return false; }
       virtual void onACKRecv(uint32_t ack_crc) { }
       virtual uint8_t onUnhandledRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data,
                                          uint8_t len, uint8_t *reply) { return 0; /* unknown request type */ }
@@ -148,6 +156,7 @@ protected:
   void sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, uint32_t delay_millis=0) override;
   void sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pkt, uint32_t delay_millis=0) override;
 
+  YlgrAir air;
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override;
   bool isAutoAddEnabled() const override;
   bool shouldAutoAddContactType(uint8_t type) const override;
@@ -159,6 +168,9 @@ protected:
   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
   void onContactPathUpdated(const ContactInfo &contact) override;
   ContactInfo* processAck(const uint8_t *data) override;
+  bool canTrackAck(uint32_t token) const override {
+    return token && !phone_acks.contains(token) && !pager_acks.contains(token);
+  }
   void queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packet *pkt, uint32_t sender_timestamp,
                     const uint8_t *extra, int extra_len, const char *text);
 
@@ -193,10 +205,6 @@ protected:
   bool onChannelLoaded(uint8_t channel_idx, const ChannelDetails& ch) override { return setChannel(channel_idx, ch); }
   bool getChannelForSave(uint8_t channel_idx, ChannelDetails& ch) override { return getChannel(channel_idx, ch); }
 
-  void clearPendingReqs() {
-    pending_login = pending_status = pending_telemetry = pending_discovery = pending_req = 0;
-  }
-
 public:
   void savePrefs() {
     _prefs.node_lat = sensors.node_lat;
@@ -218,40 +226,47 @@ public:
 
   // To check if there is pending work
   bool hasPendingWork() const;
+  const YlgrAir& heardPackets() const { return air; }
+  const YlgrAir::Record* lastRx() const { return air.get(); }
   void flushDirtyContacts();
+
+  // A short identifier is usable only when exactly one current contact matches.
+  ContactInfo* resolvePeer(const uint8_t* key, size_t length);
 
   // Trigger a direct LoRa Repeater status ping from UI (reply routed via Listener::onUnhandledResponse)
   bool requestRepeaterStatus(const uint8_t* pub_prefix, size_t prefix_len, uint32_t& tag) {
-    ContactInfo* recipient = lookupContactByPubKey(pub_prefix, prefix_len);
+    ContactInfo* recipient = resolvePeer(pub_prefix, prefix_len);
     if (!recipient) return false;
     uint32_t est_timeout = 0;
     return sendRequest(*recipient, REQ_TYPE_GET_STATUS, tag, est_timeout) != MSG_SEND_FAILED;
   }
 
-  // Send a Quick Reply directly to a contact (by 6-byte pubkey prefix) or fallback to channel 0
+  // Never fall back to a public channel for an unresolved direct recipient.
   bool sendQuickDirectMsg(const uint8_t* pub_prefix, const char* text) {
     uint32_t ack = 0, timeout_ms = 0;
     return sendTrackedDirectMsg(pub_prefix, text, 0, ack, timeout_ms);
   }
 
   bool sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, uint8_t attempt,
-                            uint32_t& out_ack, uint32_t& out_timeout_ms);
-  bool sendHubCliCommand(const uint8_t* pub_prefix, const char* cmd);
-  bool sendNodeTraceOrProbe(const uint8_t* pub_prefix, size_t prefix_len,
+                            uint32_t& out_ack, uint32_t& out_timeout_ms, size_t key_len = 6);
+  ylgr::HubAccess::Role hubRole(const uint8_t* key) const { return hub_access.forPeer(key); }
+  bool sendHubCliCommand(const uint8_t* key, const char* cmd);
+  bool sendNodeTraceOrProbe(const ylgr::TraceTarget& target,
                             uint32_t& out_tag, bool& out_is_direct_trace);
   bool resetContactPath(const uint8_t* pub_prefix, size_t prefix_len = 6);
   void applyMowProfile();   // MeshCoreTel RU/MOW preset: 868.731 / 62.5 / SF7 / CR7, 2-byte path hash, UTC+3
   // SOS session: channel 0 once + DMs to up to 3 favourite chat contacts, resent in up to 2 more rounds ~30 s apart
   // to targets without an ACK; Turbo PA forced for the session. Progress via Listener::onSosStatus().
-  // Returns messages queued in this call; calling it again restarts the session.
+  // Returns -1 if busy, otherwise messages queued now. Zero may still leave DM retries pending.
   int sendSos();
-  bool isSosActive() const { return _sos_active || _sos_pa_forced; }   // session or forced Turbo still running
+  bool isSosActive() const { return _sos.busy(); }
+  const YlgrSos& sosSession() const { return _sos; }
   void recordContactSnr(const uint8_t* pub_prefix, float snr);
   bool shouldAutoBoostFor(const uint8_t* pub_prefix) const;
 
   bool sendQuickChannelMsg(uint8_t channel_idx, const char* text) {
     ChannelDetails channel;
-    if (!getChannel(channel_idx, channel)) return false;
+    if (!getChannel(channel_idx, channel) || !channel.name[0]) return false;
     uint32_t ts = getRTCClock()->getCurrentTimeUnique();
     return sendGroupMessage(ts, channel.channel, _prefs.node_name, text, strlen(text));
   }
@@ -282,10 +297,8 @@ private:
 
   DataStore* _store;
   NodePrefs _prefs;
-  uint32_t pending_login;
-  uint32_t pending_status;
-  uint32_t pending_telemetry, pending_discovery;   // pending _TELEMETRY_REQ
-  uint32_t pending_req;   // pending _BINARY_REQ
+  YlgrPendingRequest pending_phone;
+  ylgr::HubAccess hub_access;
   BaseSerialInterface *_serial;
   Listener* _listener;
 
@@ -326,36 +339,13 @@ private:
   int offline_queue_len;
   Frame offline_queue[OFFLINE_QUEUE_SIZE];
 
-  struct AckTableEntry {
-    unsigned long msg_sent;
-    uint32_t ack;
-    ContactInfo* contact;
-  };
-  #define EXPECTED_ACK_TABLE_SIZE 8
-  AckTableEntry expected_ack_table[EXPECTED_ACK_TABLE_SIZE]; // circular table
-  int next_ack_idx;
+  ylgr::AckLedger<8> phone_acks;
+  ylgr::AckLedger<12> pager_acks;  // 3 x 3 SOS attempts plus a DM and its retry
 
-  // SOS session state (fixed size, idle cost is one bool check in loop())
-  #define SOS_MAX_TARGETS 3
-  #define SOS_MAX_ROUNDS  3        // initial send + 2 resends
-  struct SosTarget {
-    uint8_t prefix[6];
-    uint32_t acks[SOS_MAX_ROUNDS];   // expected ACK of each attempt (0 = none)
-    bool acked;
-  };
-  SosTarget _sos_targets[SOS_MAX_TARGETS];
-  char _sos_dm_text[80];
-  uint8_t _sos_n;                 // number of DM targets
-  uint8_t _sos_round;             // rounds sent so far
-  bool _sos_active;               // session running (resends / waiting for ACKs)
-  unsigned long _sos_next_ms;     // when to run the next round / end the session
-  bool _sos_pa_forced;            // we switched the PA to Turbo and must restore it
-  uint8_t _sos_pa_prev;           // radio_fem_txgain before forcing
-  unsigned long _sos_pa_deadline; // hard cap for the forced Turbo
-  void sosSendRound(uint8_t round, int& queued);
+  YlgrSos _sos;
+  char _sos_dm_text[80] = {};
+  int sosSendRound(uint32_t now);
   void sosLoop();
-  void sosEnd();
-  void sosRestorePa();
   void sosOnAck(uint32_t ack);
 
   #define ADVERT_PATH_TABLE_SIZE   16

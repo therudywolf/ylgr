@@ -1,6 +1,8 @@
 #include "UITask.h"
+#include "PagerModes.h"
 #include <helpers/TxtDataHelpers.h>
 #include "../MyMesh.h"
+#include "../YlgrMail.h"
 #include "target.h"
 #include <algorithm>
 #include <ctype.h>
@@ -17,7 +19,8 @@
 #endif
 #define BOOT_SCREEN_MILLIS   2800
 
-// ---- Ylgr: время работы экрана (меню), "экран всегда включён на USB", окно BLE; хранится в /wolf_scr.bin (3 байта) ----
+// The optional fourth byte preserves the first three settings from older firmware.
+static ylgr::Profile g_profile = ylgr::Phone;
 static const uint16_t kScrSecs[5] = { 15, 30, 60, 120, 300 };
 static uint8_t g_scr_idx = 0;       // индекс в kScrSecs
 static uint8_t g_scr_usb_on = 0;    // 1 = на USB экран не гаснет
@@ -27,17 +30,36 @@ static void wolfScrLoad() {
   if (g_scr_loaded) return;
   g_scr_loaded = true;
   File f = SPIFFS.open("/wolf_scr.bin", "r");
+  if (!f) f = SPIFFS.open("/wolf_scr.old", "r");
   if (f) {
-    uint8_t b[3] = {0, 0, 1};
-    const int n = (int)f.read(b, 3);   // 2 байта писали до v8.4, третий — окно BLE
+    uint8_t b[4] = {0, 0, 1, 0};
+    const int n = (int)f.read(b, sizeof(b));
     if (n >= 2 && b[0] < 5 && b[1] < 2) { g_scr_idx = b[0]; g_scr_usb_on = b[1]; }
     if (n >= 3 && b[2] < 2) g_ble_win_on = b[2];
+    if (n >= 4) g_profile = ylgr::profile(b[3]);
     f.close();
   }
 }
-static void wolfScrSave() {
-  File f = SPIFFS.open("/wolf_scr.bin", "w");
-  if (f) { uint8_t b[3] = { g_scr_idx, g_scr_usb_on, g_ble_win_on }; f.write(b, 3); f.close(); }
+static bool wolfScrSave() {
+  File f = SPIFFS.open("/wolf_scr.tmp", "w");
+  if (!f) return false;
+  const uint8_t b[] = {g_scr_idx, g_scr_usb_on, g_ble_win_on, (uint8_t)g_profile};
+  bool saved = f.write(b, sizeof(b)) == sizeof(b);
+  f.close();
+  if (!saved) return false;
+  f = SPIFFS.open("/wolf_scr.tmp", "r");
+  uint8_t check[sizeof(b)];
+  if (!f || f.size() != sizeof(b) || f.read(check, sizeof(check)) != sizeof(b) ||
+      memcmp(b, check, sizeof(b))) return false;
+  f.close();
+  if (SPIFFS.exists("/wolf_scr.bin")) {
+    if (SPIFFS.exists("/wolf_scr.old") && !SPIFFS.remove("/wolf_scr.old")) return false;
+    if (!SPIFFS.rename("/wolf_scr.bin", "/wolf_scr.old")) return false;
+  }
+  // Only rename commits a setting. On failure the previous record remains loadable.
+  if (!SPIFFS.rename("/wolf_scr.tmp", "/wolf_scr.bin")) return false;
+  if (SPIFFS.exists("/wolf_scr.old")) SPIFFS.remove("/wolf_scr.old");
+  return true;
 }
 static unsigned long wolfAutoOffMs() {
   wolfScrLoad();
@@ -111,17 +133,14 @@ static bool wolfBattRate(int p0, int p1, uint32_t secs, float& pct_per_h, int& h
 #define LED_CYCLE_MILLIS  4000
 #endif
 
-#ifndef UI_RECENT_LIST_SIZE
-  #define UI_RECENT_LIST_SIZE 4
-#endif
-
 #ifndef UI_MSG_PREVIEW_SIZE
   #define UI_MSG_PREVIEW_SIZE 200
 #endif
 
 #include "icons.h"
-#include "MeshWolfIcon.h"
+#include "EclipseState.h"
 #include "CyberUI.h"
+#include "AirView.h"
 #include "../WolfDiag.h"
 
 namespace {
@@ -210,22 +229,10 @@ bool isPersonalChannelMention(const char* text, const char* my_name) {
   return false;
 }
 
-static const char* kQuickTemplates[] = {
-  "На связи?",
-  "ОК, принял!",
-  "Буду через 15 мин",
-  "Я на месте / дома",
-  "Выхожу",
-  "Перезвони",
-  "Где ты?",
-  "Проверка связи",
-  "SOS! Нужна помощь"
-};
-constexpr int kQuickTemplateCount = sizeof(kQuickTemplates) / sizeof(kQuickTemplates[0]);
+using cyber::kQuickTemplateCount;
+using cyber::kQuickTemplates;
 
-// The hub: one repeater this pager watches and drives (HUB page, hub menu, its CLI replies). The build sets its public
-// key prefix: scripts/build.py turns "hub_pubkey_prefix" from ylgr.local.json into -D YLGR_HUB_PREFIX=0x..,0x.. (6 bytes).
-// Without it the HUB page says no hub is set. Screens show the hub's contact name, so only the key is configured.
+// The optional build prefix is a default only. A local selection always uses a full identity.
 #ifdef YLGR_HUB_PREFIX
 static const uint8_t kHubPubPrefix[6] = { YLGR_HUB_PREFIX };
 static constexpr bool kHubSet = true;
@@ -233,6 +240,41 @@ static constexpr bool kHubSet = true;
 static const uint8_t kHubPubPrefix[6] = { 0 };
 static constexpr bool kHubSet = false;
 #endif
+
+static const char kPinFile[] = "/ylgr_hub.bin";
+static const char kPinOld[] = "/ylgr_hub.old";
+static const char kPinTmp[] = "/ylgr_hub.tmp";
+
+static ylgr::HubPin loadHubPin() {
+  ylgr::HubPin pin;
+  const char* path = SPIFFS.exists(kPinFile) ? kPinFile : kPinOld;
+  if (!SPIFFS.exists(path)) return pin;
+  File f = SPIFFS.open(path, "r");
+  uint8_t bytes[ylgr::HubPin::Size];
+  if (!f || f.size() != sizeof(bytes) || !pin.decode(bytes, f.read(bytes, sizeof(bytes))))
+    pin.mode = ylgr::HubPin::None;
+  return pin;
+}
+
+static bool saveHubPin(const ylgr::HubPin& pin) {
+  uint8_t bytes[ylgr::HubPin::Size], check[sizeof(bytes)];
+  pin.encode(bytes);
+  File f = SPIFFS.open(kPinTmp, "w");
+  if (!f || f.write(bytes, sizeof(bytes)) != sizeof(bytes)) return false;
+  f.close();
+  f = SPIFFS.open(kPinTmp, "r");
+  if (!f || f.size() != sizeof(bytes) || f.read(check, sizeof(check)) != sizeof(check) ||
+      memcmp(bytes, check, sizeof(check))) return false;
+  f.close();
+  if (SPIFFS.exists(kPinFile)) {
+    if (SPIFFS.exists(kPinOld) && !SPIFFS.remove(kPinOld)) return false;
+    if (!SPIFFS.rename(kPinFile, kPinOld)) return false;
+  }
+  // On interrupted replacement the loader can still use the previous record.
+  if (!SPIFFS.rename(kPinTmp, kPinFile)) return false;
+  if (SPIFFS.exists(kPinOld)) SPIFFS.remove(kPinOld);
+  return true;
+}
 
 // First word of a name, at most max_glyphs letters, cut on a UTF-8 boundary (a Cyrillic letter is 2 bytes)
 static void firstWordOf(const char* src, char* dst, size_t dst_size, int max_glyphs) {
@@ -269,14 +311,11 @@ public:
     NodePrefs* p = _task->prefs();
     char l1[40], l2[40], l3[40];
     bool mow = p && p->freq > 868.729f && p->freq < 868.733f && p->bw > 62.44f && p->bw < 62.56f && p->sf == 7 && p->cr == 7;
-    if (mow) snprintf(l1, sizeof(l1), "> MOW %.3f SF%u OK", p->freq, (unsigned)p->sf);
-    else snprintf(l1, sizeof(l1), "> РАДИО!! %.3f SF%u", p ? p->freq : 0.0f, p ? (unsigned)p->sf : 0u);
-    snprintf(l2, sizeof(l2), "> СБРОС: %s x%lu", wolfdiag::reasonName(wolfdiag::g_rtc.reason_now),
+    snprintf(l1, sizeof(l1), "%s SF%u", mow ? "MOW " : "РАДИО!", p ? (unsigned)p->sf : 0u);
+    snprintf(l2, sizeof(l2), "%s x%lu", wolfdiag::reasonName(wolfdiag::g_rtc.reason_now),
              (unsigned long)wolfdiag::g_rtc.boot_count);
-    snprintf(l3, sizeof(l3), "> КОНТАКТОВ: %d", the_mesh.getNumContacts());
-    cyber::SplashView s{ kMeshWolfIcon, kMeshWolfIconW, kMeshWolfIconH, FIRMWARE_VERSION, l1, l2, l3,
-                         (uint32_t)(millis() - started_at) };
-    cyber::splash(display, s);
+    snprintf(l3, sizeof(l3), "КОНТ %d", the_mesh.getNumContacts());
+    cyber::splash(display, FIRMWARE_VERSION, l1, l2, l3, millis() - started_at);
     return (millis() < dismiss_after) ? 110 : 500;
   }
 
@@ -288,25 +327,18 @@ public:
 };
 
 class HomeScreen : public UIScreen {
-  // 6-screen tactical pager carousel:
+  // Seven-screen pager carousel:
   //   1 click  = Next screen / Next item
   //   Hold     = Enter / Execute
   //   2 clicks = Always Back / Home
-  enum HomePage {
-    FIRST = 0,     // Clock + Battery + BLE/PA + Personal Unread / ACK status / RF
-    INBOX,         // Personal DMs & @tags ONLY (16-slot archive + reply)
-    CONTACTS,      // Favourites & Chat contacts: Write first / Trace / Reset path
-    AIR,           // 60-bar live RSSI spectrum + recent nodes + Repeater scan
-    HUB,           // the hub's full 52-byte telemetry + Coverage Walk
-    SYS,           // Diagnostics (reset reason, uptime, power) + MeshCoreTel MOW profile check
-    MENU,          // Settings & tools: PA, Flood Advert, MOW profile, LED DND, BLE, SOS, Sleep
-    Count
-  };
+  using HomePage = ylgr::Page;
 
   enum SubMode {
     SUB_NONE = 0,
-    SUB_ARCHIVE,       // Reading 16-slot DM/@Tag archive (persisted in SPIFFS)
-    SUB_QUICK_REPLY,   // Picking 1 of 9 Russian templates
+    SUB_CHANNELS, SUB_THREAD, SUB_PIN, SUB_HEARD,
+    SUB_TOOLS, SUB_MODE, SUB_MOW_INFO,
+    SUB_ARCHIVE,       // Personal DMs and mentions, independent of the phone queue
+    SUB_QUICK_REPLY,
     SUB_CONTACTS,      // Scrolling Favourites & Chat contacts
     SUB_CONTACT_ACT,   // Actions for selected contact (Write, Trace, Reset Path, Back)
     SUB_TRACE,         // Live Traceroute / Path Discovery results
@@ -320,64 +352,51 @@ class HomeScreen : public UIScreen {
     SUB_SOS_CFG        // Confirm: send SOS
   };
 
-  enum OutMsgState {
-    OUT_IDLE = 0,
-    OUT_WAIT_ACK,
-    OUT_RETRY_TURBO,
-    OUT_DELIVERED,
-    OUT_NO_ACK
-  };
+  using Delivery = ylgr::AckWindow;
 
   UITask* _task;
   mesh::RTCClock* _rtc;
   SensorManager* _sensors;
   NodePrefs* _node_prefs;
   uint8_t _page = 0;
+  uint8_t tool_idx = 0, mode_idx = 0, mow_info_page = 0;
+  bool contacts_sampled = false;
+  uint32_t contacts_sample_ms = 0;
   SubMode _sub = SUB_NONE;
   SubMode _reply_return_sub = SUB_NONE;
   bool _shutdown_init = false;
-  AdvertPath recent[UI_RECENT_LIST_SIZE];
+  YlgrAir::Cursor heard_cursor;
 
-  // 16-slot Archive strictly for Personal DMs & @Mentions
-  struct ArchiveEntry {
-    uint32_t timestamp;
-    bool is_direct;
-    uint8_t pub_prefix[6];
-    uint8_t channel_idx;
-    char sender_label[28];
-    char origin[48];
-    char msg[UI_MSG_PREVIEW_SIZE];
-  };
-  static const int kArchiveMax = 16;
-  ArchiveEntry archive[kArchiveMax];
-  int archive_count = 0;
-  int archive_head = kArchiveMax - 1;
-  int archive_offset = 0;
-  int archive_page = 0;
-  int archive_total_pages = 1;
+  using Mail = ylgr::MailArchive<UI_MSG_PREVIEW_SIZE>;
+  using ArchiveEntry = Mail::Entry;
+  static const int kArchiveMax = Mail::Capacity;
+  Mail mailbox;
+  ArchiveEntry (&archive)[kArchiveMax] = mailbox.entries;
+  const int& archive_count = mailbox.count;
+  ylgr::ArchiveWrites archive_writes;
+  int archive_offset = 0, archive_page = 0, archive_total_pages = 1;
+
+  using History = ylgr::ChannelHistory<UI_MSG_PREVIEW_SIZE>;
+  History history;
+  uint8_t channel_slots[MAX_GROUP_CHANNELS] = {};
+  int channel_count = 0, channel_idx = 0;
+  ylgr::ReplyTarget thread;
+  ylgr::ReplyTarget shown_channel;
+  int thread_post = -1, thread_page = 0, thread_pages = 1;
 
   // Quick message target & Outgoing ACK / Retry tracker
   int quick_idx = 0;
-  bool target_is_direct = false;
-  uint8_t target_pub_prefix[6] = {0};
-  uint8_t target_channel_idx = 0;
+  ylgr::ReplyTarget target;
   char target_name[28] = "Контакт";
 
-  OutMsgState out_state = OUT_IDLE;
-  uint32_t out_expected_ack = 0;
-  uint32_t out_prev_ack = 0;   // ACK of the first attempt, still valid after the retry replaced out_expected_ack
-  unsigned long out_sent_ms = 0;
-  unsigned long out_first_sent_ms = 0;
-  uint32_t out_timeout_ms = 0;
-  uint32_t out_rtt_ms = 0;
-  unsigned long out_done_ms = 0;
-  uint8_t out_pub_prefix[6] = {0};
+  Delivery outgoing;
+  uint8_t out_key[PUB_KEY_SIZE] = {};
   char out_target_name[24] = {0};
   char out_text[48] = {0};
 
   // Contacts picker cache (up to 24 Favourites & recent contacts)
   struct ContactItem {
-    uint8_t pub_prefix[6];
+    uint8_t key[PUB_KEY_SIZE];
     char name[28];
     uint8_t type;
     bool is_fav;
@@ -397,15 +416,16 @@ class HomeScreen : public UIScreen {
   uint32_t trace_tag = 0;
   unsigned long trace_sent_ms = 0;
   uint32_t trace_rtt_ms = 0;
-  uint8_t trace_target_prefix[6] = {0};
+  ylgr::TraceTarget trace_target;
   char trace_target_name[24] = {0};
   uint8_t trace_hop_count = 0;
   int8_t trace_snrs_x4[10] = {0};
-  uint8_t trace_hashes[10] = {0};
+  uint8_t trace_hashes[MAX_PATH_SIZE] = {0};
+  uint8_t trace_hash_bytes = 1;
   int8_t trace_final_snr_x4 = 0;
 
   // Menu
-  static const int kMenuItems = 12;
+  static const int kMenuItems = cyber::kMenuItems;
   int menu_idx = 0;
   uint8_t _sys_view = 0;                 // SYS page: 0 diagnostics, 1 MOW profile
   SubMode _confirm_return = SUB_NONE;    // where MOW/SOS confirm dialogs go back to
@@ -419,18 +439,23 @@ class HomeScreen : public UIScreen {
   bool spec_inited = false;
   unsigned long spec_last_ms = 0;   // last spectrum sample (also tells when the AIR page was last on screen)
   int spec_cur_rssi = 0;
-  uint32_t spec_last_pkts = 0;
-  unsigned long spec_last_min_ms = 0;
-  uint16_t spec_pkts_per_min = 0;
+  eclipse::Activity activity;
+  eclipse::Reaction reaction;
+  char noticeName[36] = {};
+  bool noticeTag = false;
 
-  // Hub (kHubPubPrefix) full 52-byte telemetry + Coverage Walk + LoRa Remote CLI
-  uint32_t hub_req_tag = 0;
-  unsigned long hub_req_time = 0;
-  bool hub_waiting = false;
+  // Hub: full 52-byte telemetry, coverage walk and LoRa remote CLI
+  ylgr::HubPin hub_pin = loadHubPin();
+  ylgr::Binding build_peer{};
+  int pin_idx = 0, pin_count = 0;
+  ylgr::Binding pin_candidate{};
+  bool pin_drawn = false;
+  bool menu_admin = false;
+  ylgr::HubRequest hub_status;
+  bool hub_timed_out = false;
   bool hub_has_data = false;
-  bool hub_auto_walk = false;
-  unsigned long hub_last_auto_ms = 0;
-  unsigned long hub_walk_start_ms = 0;   // coverage walk auto-stops after 30 min
+  ylgr::CoverageWalk walk;
+  int16_t hub_local_rssi = 0;
   uint16_t hub_batt_mv = 0;
   uint16_t hub_queue_len = 0;
   int16_t hub_noise = 0;
@@ -443,15 +468,11 @@ class HomeScreen : public UIScreen {
   uint16_t hub_errors = 0;
   float hub_snr = 0.0f;
   unsigned long hub_rx_time = 0;
-  uint16_t walk_sent = 0;
-  uint16_t walk_ok = 0;
-  int16_t walk_min_rssi = 0;
-  int16_t walk_max_rssi = -150;
 
-  static const int kHubMenuItems = 9;
+  static const int kHubMenuItems = cyber::kHubMenuItems;
   int hub_menu_idx = 0;
-  bool hub_cli_waiting = false;
-  unsigned long hub_cli_sent_ms = 0;
+  ylgr::HubRequest hub_cli;
+  uint32_t cli_sequence = 0;
   char hub_cli_cmd[32] = {0};
   char hub_cli_reply[160] = {0};
   int hub_cli_page = 0;
@@ -500,7 +521,7 @@ class HomeScreen : public UIScreen {
       if (ci.type == ADV_TYPE_NONE || ci.name[0] == 0) continue;
 
       ContactItem cand;
-      memcpy(cand.pub_prefix, ci.id.pub_key, 6);
+      memcpy(cand.key, ci.id.pub_key, sizeof(cand.key));
       StrHelper::strncpy(cand.name, ci.name, sizeof(cand.name));
       cand.type = ci.type;
       cand.is_fav = ci.isFav();
@@ -536,51 +557,102 @@ class HomeScreen : public UIScreen {
   void startTraceFor(const uint8_t* prefix, size_t prefix_len, const char* label) {
     uint32_t tag = 0;
     bool is_dir = true;
-    memcpy(trace_target_prefix, prefix, (prefix_len >= 6) ? 6 : prefix_len);
-    StrHelper::strncpy(trace_target_name, label, sizeof(trace_target_name));
+    if (!trace_target.select(prefix, prefix_len)) {
+      _task->showAlert("Проверь адресата", 1500);
+      return;
+    }
+    if (label != trace_target_name) StrHelper::strncpy(trace_target_name, label, sizeof(trace_target_name));
+    trace_waiting = false;
     trace_has_result = false;
     trace_hop_count = 0;
-    if (the_mesh.sendNodeTraceOrProbe(prefix, prefix_len, tag, is_dir)) {
+    trace_hash_bytes = 1;
+    if (the_mesh.sendNodeTraceOrProbe(trace_target, tag, is_dir)) {
       trace_tag = tag;
       trace_is_direct = is_dir;
       trace_waiting = true;
       trace_sent_ms = millis();
       _sub = SUB_TRACE;
     } else {
-      _task->showAlert("Ошибка трассы", 1000);
+      const auto* peer = the_mesh.lookupContactByPubKey(trace_target.key, trace_target.length);
+      const uint8_t path = peer ? peer->out_path_len : OUT_PATH_UNKNOWN;
+      if (!peer && trace_target.length == PUB_KEY_SIZE)
+        _task->showAlert("Контакт не найден", 1700);
+      else if (path != OUT_PATH_UNKNOWN && (path >> 6) == 2)
+        _task->showAlert("Нет трассы для 3Б", 1700);
+      else if (path != OUT_PATH_UNKNOWN && (path & 63) > 8)
+        _task->showAlert("Путь длиннее 8 узлов", 1700);
+      else
+        _task->showAlert("Ошибка трассы", 1000);
     }
   }
 
-  void startTrackedSend(const uint8_t* prefix, const char* name, const char* text) {
-    uint32_t ack = 0, timeout_ms = 0;
-    if (the_mesh.sendTrackedDirectMsg(prefix, text, 0, ack, timeout_ms)) {
-      memcpy(out_pub_prefix, prefix, 6);
-      StrHelper::strncpy(out_target_name, name, sizeof(out_target_name));
-      StrHelper::strncpy(out_text, text, sizeof(out_text));
-      out_expected_ack = ack;
-      out_prev_ack = 0;
-      out_sent_ms = millis();
-      out_first_sent_ms = out_sent_ms;
-      out_timeout_ms = (timeout_ms > 2500) ? timeout_ms : 6000;
-      out_state = (ack != 0) ? OUT_WAIT_ACK : OUT_DELIVERED;
-      out_rtt_ms = 0;
-      _task->notify(UIEventType::ack);
-      _task->showAlert("Отправлено -> жду ACK", 1000);
+  static ylgr::Binding channelBinding(const ChannelDetails& ch) {
+    ylgr::Binding binding{};
+    if (!ch.name[0]) return binding;
+    // A name alone or a slot number alone can be reused by the phone.
+    mesh::Utils::sha256(binding.id, sizeof(binding.id), ch.channel.secret, sizeof(ch.channel.secret),
+                        reinterpret_cast<const uint8_t*>(ch.name), strnlen(ch.name, sizeof(ch.name)));
+    return binding;
+  }
+
+  bool selectArchivedReply(int idx) {
+    if (!mailbox.replyAllowed(archive_offset)) return false;
+    const ArchiveEntry& e = archive[idx];
+    ylgr::Binding id = mailbox.bindings[idx];
+    if (e.is_direct) {
+      // v1 and early v2 store only a prefix. Never pick the first of several matches.
+      ContactInfo* peer = id.present() ? the_mesh.resolvePeer(id.id, PUB_KEY_SIZE)
+                                       : the_mesh.resolvePeer(e.pub_prefix, sizeof(e.pub_prefix));
+      if (!peer || memcmp(peer->id.pub_key, e.pub_prefix, sizeof(e.pub_prefix))) return false;
+      memcpy(id.id, peer->id.pub_key, sizeof(id.id));
     } else {
-      _task->showAlert("Ошибка отправки", 1100);
+      ChannelDetails ch;
+      if (!id.present() || !the_mesh.getChannel(e.channel_idx, ch) ||
+          !id.matches(channelBinding(ch).id)) return false;
     }
+    target.select(e.is_direct, e.channel_idx, id);
+    StrHelper::strncpy(target_name, e.sender_label, sizeof(target_name));
+    return true;
   }
 
-  void renderTopBar(DisplayDriver& display, const char* tab, const char* title, bool blink) {
-    cyber::HeaderInfo h;
-    h.tab = tab;
-    h.title = title;
-    h.pct = lipoPercentFromMv(battMv());
-    h.usb = wolfExtPower();
-    h.blink = blink;
-    h.page = _page;
-    h.pages = (_sub == SUB_NONE) ? (int)HomePage::Count : 0;
-    cyber::header(display, h);
+  void sendSelected(const char* text) {
+    if (!target.direct) {
+      ChannelDetails ch;
+      if (!the_mesh.getChannel(target.slot, ch) ||
+          !target.channelMatches(target.slot, channelBinding(ch))) {
+        _task->showAlert("Канал изменён", 1600);
+        return;
+      }
+      bool queued = the_mesh.sendQuickChannelMsg(target.slot, text);
+      if (queued) {
+        thread = target;
+        thread_post = history.push(target.slot, target.binding, _rtc->getCurrentTime(), text, true);
+        thread_page = 0;
+        _page = HomePage::CHANNELS;
+        _reply_return_sub = SUB_THREAD;
+      }
+      _task->showAlert(queued ? "Канал: без ACK" : "Ошибка отправки", 1300);
+      return;
+    }
+    if (outgoing.busy() || the_mesh.isSosActive()) {
+      _task->showAlert("Идёт отправка", 1200);
+      return;
+    }
+    uint32_t ack = 0, timeout_ms = 0;
+    if (!target.binding.present() ||
+        !the_mesh.sendTrackedDirectMsg(target.binding.id, text, 0, ack, timeout_ms, PUB_KEY_SIZE)) {
+      _task->showAlert("Ошибка отправки", 1100);
+      return;
+    }
+    memcpy(out_key, target.binding.id, sizeof(out_key));
+    StrHelper::strncpy(out_target_name, target_name, sizeof(out_target_name));
+    StrHelper::strncpy(out_text, text, sizeof(out_text));
+    outgoing.begin(ack, millis(), timeout_ms);
+    _task->showAlert(ack ? "ЛС: жду ACK" : "ЛС: нет ACK", 1100);
+  }
+
+  void renderTopBar(DisplayDriver& display, const char* tab, const char* title) {
+    cyber::header(display, tab, title, _sub == SUB_NONE ? ylgr::positionOf(g_profile, _page) : -1);
   }
 
   // Battery voltage is cached: an ADC read toggles the divider and blocks for ~7 ms, a frame may need it twice.
@@ -625,118 +697,345 @@ public:
     loadArchiveFromFlash();
   }
 
+  bool confirming() const {
+    return _sub == SUB_SOS_CFG || _sub == SUB_SHUTDOWN_CFG ||
+           _sub == SUB_HUB_REBOOT_CFG || _sub == SUB_MOW_CFG;
+  }
+
+  void cancelReaction() { reaction.cancel(); }
+
+  bool startReaction(const char* label, bool tag) {
+    if (!reaction.begin(millis(), _page == HomePage::FIRST && _sub == SUB_NONE,
+                        _task->isDisplayOn(), the_mesh.isSosActive())) return false;
+    cyber::singleLine(noticeName, sizeof(noticeName), label);
+    noticeTag = tag;
+    return true;
+  }
+
+  void updateUnread() {
+    int dm = 0, tags = 0;
+    for (int i = 0; i < archive_count; ++i) {
+      if (!mailbox.reads.unread(i)) continue;
+      if (archive[mailbox.index(i)].is_direct) ++dm;
+      else ++tags;
+    }
+    _task->setPersonalUnread(dm, tags);
+  }
+
+  int firstUnreadIndex() const { return mailbox.index(mailbox.reads.first(archive_count)); }
+
+  void addChannelPost(uint8_t slot, const ChannelDetails& ch, const char* text) {
+    const int added = history.push(slot, channelBinding(ch), _rtc->getCurrentTime(), text, false);
+    if (added == thread_post) {
+      thread_post = -1;
+      thread_page = 0;
+    }
+  }
+
+  void refreshChannels(int preferred = -1) {
+    channel_count = channel_idx = 0;
+    ChannelDetails ch;
+    bool selected = false;
+    for (int i = 0; i < MAX_GROUP_CHANNELS; ++i) {
+      if (!the_mesh.getChannel(i, ch) || !ch.name[0]) continue;
+      if (preferred == i || (preferred < 0 && !selected && history.find(i, channelBinding(ch)))) {
+        channel_idx = channel_count;
+        selected = true;
+      }
+      channel_slots[channel_count++] = i;
+    }
+  }
+
+  void renderChannels(DisplayDriver& display, bool picker) {
+    if (picker) refreshChannels(channel_count ? channel_slots[channel_idx] : -1);
+    shown_channel = {};
+    char pos[16];
+    if (picker) {
+      snprintf(pos, sizeof(pos), "%d/%d", channel_count ? channel_idx + 1 : 0, channel_count);
+      cyber::header(display, "КАНАЛЫ", pos);
+    }
+    if (!channel_count) {
+      cyber::scene(display, "Нет каналов", "в памяти");
+      cyber::footer(display, picker ? "2x назад" : "1x далее");
+      return;
+    }
+    // Only copy the visible rows. Avoid 40 names on the loop task's stack.
+    cyber::ListRow rows[3];
+    char names[3][40], badges[3][12];
+    int start = std::max<int>(0, std::min<int>(channel_idx - 1, channel_count - 3));
+    int n = std::min<int>(3, channel_count - start);
+    for (int i = 0; i < n; ++i) {
+      const uint8_t slot = channel_slots[start + i];
+      ChannelDetails ch{};
+      the_mesh.getChannel(slot, ch);
+      const auto binding = channelBinding(ch);
+      if (start + i == channel_idx) shown_channel.select(false, slot, binding);
+      snprintf(names[i], sizeof(names[i]), "%02u %.32s", (unsigned)slot, ch.name);
+      const int unread = history.find(slot, binding);
+      if (unread) snprintf(badges[i], sizeof(badges[i]), "+%d", unread);
+      rows[i] = {names[i], unread ? badges[i] : nullptr};
+    }
+    cyber::list(display, rows, n, picker ? channel_idx - start : -1);
+    cyber::footer(display, picker ? "1x вниз  Уд выбор" : "Уд список каналов");
+  }
+
+  bool currentThread(ChannelDetails& ch) const {
+    return the_mesh.getChannel(thread.slot, ch) && thread.channelMatches(thread.slot, channelBinding(ch));
+  }
+
+  void renderThread(DisplayDriver& display) {
+    ChannelDetails ch{};
+    if (!currentThread(ch)) {
+      cyber::header(display, "КАНАЛ", "");
+      cyber::scene(display, "Канал изменён", "Выбери заново");
+      cyber::footer(display, "2x к каналам");
+      return;
+    }
+    uint8_t ids[History::Capacity];
+    const int count = history.find(thread.slot, thread.binding, ids);
+    if (!count) {
+      ch.name[sizeof(ch.name)-1] = 0;
+      cyber::header(display, "КАНАЛ", ch.name);
+      cyber::scene(display, "Сообщений", "пока нет");
+      cyber::footer(display, "Уд писать  2x назад");
+      return;
+    }
+    int at = 0;
+    while (at < count && ids[at] != thread_post) ++at;
+    if (at == count) {
+      at = 0;
+      while (at < count && !history.posts[ids[at]].unread) ++at;
+      if (at == count) at = 0;
+      thread_post = ids[at];
+      thread_page = 0;
+    }
+    auto& p = history.posts[thread_post];
+    if (_task->messageVisible()) p.unread = false;
+    char age[12], name[48], pos[20];
+    formatAgeShort(_rtc->getCurrentTime(), p.timestamp, age, sizeof(age));
+    snprintf(name, sizeof(name), "%s%.32s", p.mine ? "Я > " : "", ch.name);
+    thread_pages = cyber::message(display, name, age, p.text, thread_page, 3);
+    snprintf(pos, sizeof(pos), "%d/%d  %d/%d", at + 1, count, thread_page + 1, thread_pages);
+    cyber::header(display, "КАНАЛ", pos);
+    cyber::footer(display, thread_page + 1 < thread_pages ? "1x лист  Уд писать" : "1x след. Уд писать");
+  }
+
+  void openInbox() {
+    if (!archive_count) return;
+    _page = HomePage::INBOX;
+    _sub = SUB_ARCHIVE;
+    archive_offset = mailbox.reads.first(archive_count);
+    archive_page = 0;
+    archive_total_pages = 1;
+  }
+
   void loadArchiveFromFlash() {
 #ifdef ESP32
-    struct DiskHdr {
-      uint32_t magic;
-      uint16_t version;
-      int16_t count;
-      int16_t head;
-      uint16_t entry_size;
-    };
-    File f = SPIFFS.open("/wolf_inbox.bin", "r");
-    if (!f) f = SPIFFS.open("/wolf_inbox.tmp", "r");   // power was lost between remove and rename
-    if (!f) return;
-    DiskHdr hdr{};
-    if (f.read((uint8_t*)&hdr, sizeof(hdr)) == sizeof(hdr) &&
-        hdr.magic == 0x574F4C46UL &&
-        hdr.entry_size == sizeof(ArchiveEntry) &&
-        hdr.count >= 0 && hdr.count <= kArchiveMax) {
-      if (hdr.version == 2) {
-        size_t bytes = (size_t)hdr.count * sizeof(ArchiveEntry);
-        if (bytes == 0 || f.read((uint8_t*)archive, bytes) == bytes) {
-          archive_count = hdr.count;
-          archive_head = (hdr.count > 0) ? (hdr.count - 1) : (kArchiveMax - 1);
-        }
-      } else if (hdr.version == 1 && hdr.head >= 0 && hdr.head < kArchiveMax) {
-        if (f.read((uint8_t*)archive, sizeof(archive)) == sizeof(archive)) {
-          archive_count = hdr.count;
-          archive_head = hdr.head;
-        }
-      }
-    }
-    f.close();
+    mailbox.restore(SPIFFS);
+    updateUnread();
 #endif
   }
 
-  void saveArchiveToFlash() {
+  bool commitArchive() {
 #ifdef ESP32
-    struct DiskHdr {
-      uint32_t magic;
-      uint16_t version;
-      int16_t count;
-      int16_t head;
-      uint16_t entry_size;
-    };
-    // v2 compact format: write ONLY archive_count active entries (oldest..newest) instead of all 16 slots!
-    int cnt = (archive_count < 0) ? 0 : ((archive_count > kArchiveMax) ? kArchiveMax : archive_count);
-    DiskHdr hdr = { 0x574F4C46UL, 2, (int16_t)cnt, (int16_t)(cnt > 0 ? cnt - 1 : 0), (uint16_t)sizeof(ArchiveEntry) };
-    File f = SPIFFS.open("/wolf_inbox.tmp", "w");
-    if (f) {
-      size_t n = f.write((const uint8_t*)&hdr, sizeof(hdr));
-      int oldest = (archive_head - cnt + 1 + kArchiveMax) % kArchiveMax;
-      for (int i = 0; i < cnt; i++) {
-        int idx = (oldest + i) % kArchiveMax;
-        n += f.write((const uint8_t*)&archive[idx], sizeof(ArchiveEntry));
-      }
-      f.close();
-      if (n == sizeof(hdr) + (size_t)cnt * sizeof(ArchiveEntry)) {
-        SPIFFS.remove("/wolf_inbox.bin");
-        SPIFFS.rename("/wolf_inbox.tmp", "/wolf_inbox.bin");
-      }
+    if (SPIFFS.exists(Mail::path()) && !SPIFFS.remove(Mail::path())) return false;
+    if (!SPIFFS.rename(Mail::tempPath(), Mail::path())) return false;
+    mailbox.staged = false;
+#endif
+    return true;
+  }
+
+  bool saveArchiveToFlash() {
+#ifdef ESP32
+    // Do not truncate the sole surviving copy after an interrupted rename.
+    if (mailbox.writesBlocked || (mailbox.staged && !commitArchive())) return false;
+    File f = SPIFFS.open(Mail::tempPath(), "w");
+    if (!f) return false;
+    const bool ok = mailbox.save(f);
+    f.close();
+    // Buffered writes may report success before a full volume rejects the flush.
+    File check = SPIFFS.open(Mail::tempPath(), "r");
+    const bool complete = ok && check && check.size() == mailbox.savedSize();
+    check.close();
+    if (!complete) {
+      SPIFFS.remove(Mail::tempPath());
+      return false;
     }
+    mailbox.staged = true;
+    return commitArchive();
+#else
+    return true;
 #endif
   }
 
-  // The hub's contact name for screens: "Хаб" when it is not in contacts, a notice when the build sets no hub
-  const char* hubName() {
-    if (!kHubSet) return "Хаб не задан";
-    ContactInfo* c = the_mesh.lookupContactByPubKey(kHubPubPrefix, 6);
-    return (c && c->name[0]) ? c->name : "Хаб";
+  void flushArchive(bool force) {
+    if (mailbox.writesBlocked) return;
+    const uint32_t now = millis();
+    if (archive_writes.due(now, force)) archive_writes.finish(now, saveArchiveToFlash());
   }
 
-  void hubMissingAlert() { _task->showAlert(kHubSet ? "Хаб не в контактах" : "Хаб не задан", 1100); }
+  ContactInfo* hubContact() {
+    if (hub_pin.mode == ylgr::HubPin::None) return nullptr;
+    if (hub_pin.mode == ylgr::HubPin::Build && !build_peer.present()) {
+      if (!kHubSet) return nullptr;
+      ContactInfo* c = the_mesh.resolvePeer(kHubPubPrefix, sizeof(kHubPubPrefix));
+      if (!c || c->type != ADV_TYPE_REPEATER) return nullptr;
+      memcpy(build_peer.id, c->id.pub_key, PUB_KEY_SIZE);
+    }
+    const auto& binding = hub_pin.mode == ylgr::HubPin::Selected ? hub_pin.key : build_peer;
+    ContactInfo* c = the_mesh.resolvePeer(binding.id, PUB_KEY_SIZE);
+    return c && c->type == ADV_TYPE_REPEATER ? c : nullptr;
+  }
+
+  const char* hubName() {
+    ContactInfo* c = hubContact();
+    return c ? (c->name[0] ? c->name : "Репитер") : "+ Репитер";
+  }
+
+  bool hubAdmin() {
+    ContactInfo* c = hubContact();
+    return c && the_mesh.hubRole(c->id.pub_key) == ylgr::HubAccess::Admin;
+  }
+
+  void openHub() {
+    _page = HomePage::HUB;
+    _sub = SUB_NONE;
+  }
+
+  void openPinPicker() {
+    stopWalk();
+    pin_idx = 0;
+    pin_drawn = false;
+    _sub = SUB_PIN;
+  }
+
+  // Page directly through all repeaters. Never truncate this list to the chat
+  // shortlist or reuse a favourite flag. Only the three visible rows need RAM.
+  void renderPins(DisplayDriver& display) {
+    ContactInfo ci;
+    ContactsIterator it = the_mesh.startContactsIterator();
+    int total = 0;
+    while (it.hasNext(&the_mesh, ci))
+      if (!ci.isEmptySlot() && ci.type == ADV_TYPE_REPEATER) ++total;
+    pin_count = total + 2 + (kHubSet ? 1 : 0);
+    if (pin_idx >= pin_count) pin_idx = 0;
+    const int first = std::max<int>(0, std::min<int>(pin_idx - 1, pin_count - 3));
+    cyber::ListRow rows[3]{};
+    char names[3][36], suffix[3][8], page[18];
+    pin_candidate = {};
+    ContactInfo* selected = hubContact();
+    it = the_mesh.startContactsIterator();
+    int index = 0;
+    while (index < first + 3 && it.hasNext(&the_mesh, ci)) {
+      if (ci.isEmptySlot() || ci.type != ADV_TYPE_REPEATER) continue;
+      int row = index++ - first;
+      if (row < 0) continue;
+      const auto* key = ci.id.pub_key;
+      ci.name[sizeof(ci.name) - 1] = 0;
+      snprintf(names[row], sizeof(names[row]), "%s%s",
+               selected && !memcmp(selected->id.pub_key, key, PUB_KEY_SIZE) ? "*" : "",
+               ci.name[0] ? ci.name : "Репитер");
+      snprintf(suffix[row], sizeof(suffix[row]), "%02X%02X%02X", key[0], key[1], key[PUB_KEY_SIZE-1]);
+      rows[row] = {names[row], suffix[row]};
+      if (index - 1 == pin_idx) memcpy(pin_candidate.id, key, PUB_KEY_SIZE);
+    }
+    for (int i = total; i < pin_count && i < first + 3; ++i) {
+      rows[i - first] = {i == total ? "Снять закреп" : i == pin_count - 1 ? "< Назад" : "Вернуть исходный", nullptr};
+    }
+    snprintf(page, sizeof(page), "%d/%d", pin_idx + 1, pin_count);
+    renderTopBar(display, "РЕПИТЕР", page);
+    cyber::list(display, rows, std::min<int>(3, pin_count - first), pin_idx - first);
+    cyber::footer(display, total ? "1x вниз  Уд выбор" : "Нет репитеров");
+    pin_drawn = true;
+  }
+
+  void applyPin() {
+    // Resolve the identity that was displayed. Phone edits may reorder the table.
+    if (!pin_drawn) return;
+    if (pin_idx == pin_count - 1) { _sub = SUB_NONE; return; }
+    ylgr::HubPin next;
+    if (pin_candidate.present()) {
+      ContactInfo* c = the_mesh.resolvePeer(pin_candidate.id, PUB_KEY_SIZE);
+      if (!c || c->type != ADV_TYPE_REPEATER) {
+        _task->showAlert("Контакт изменён", 1200);
+        return;
+      }
+      next.mode = ylgr::HubPin::Selected;
+      next.key = pin_candidate;
+    } else if (pin_idx == pin_count - 2 - (kHubSet ? 1 : 0)) {
+      next.mode = ylgr::HubPin::None;
+    } else if (!kHubSet || pin_idx != pin_count - 2) return;
+    if (next.mode != hub_pin.mode || memcmp(next.key.id, hub_pin.key.id, PUB_KEY_SIZE)) {
+      if (!saveHubPin(next)) { _task->showAlert("Не сохранено", 1200); return; }
+    }
+    hub_pin = next;
+    build_peer = {};
+    hub_status.pending = hub_cli.pending = hub_timed_out = hub_has_data = false;
+    hub_cli_reply[0] = 0;
+    walk = {};
+    openHub();
+    _task->showAlert(next.mode == ylgr::HubPin::None ? "Закреп снят" :
+                     hubContact() ? "Репитер выбран" : "Нет контакта", 1100);
+  }
+
+  void hubMissingAlert() { _task->showAlert(hubContact() ? "Запрос недоступен" : "Нет репитера", 1100); }
 
   void sendHubRemoteCmd(const char* cmd, const char* title) {
+    ContactInfo* peer = hubContact();
+    if (!peer) { hubMissingAlert(); return; }
+    if (!hubAdmin()) { _sub = SUB_NONE; _task->showAlert("Нет прав", 1100); return; }
+    if (hub_cli.pending) { _task->showAlert("Жду ответ хаба", 1000); return; }
+    if (!cli_sequence) the_mesh.getRNG()->random((uint8_t*)&cli_sequence, sizeof(cli_sequence));
+    const uint16_t token = ylgr::cliToken(cli_sequence++);
+    char tagged[48];
+    int n = snprintf(tagged, sizeof(tagged), "%c%c|%s", token >> 8, token & 255, cmd);
+    if (n < 0 || (size_t)n >= sizeof(tagged) || !the_mesh.sendHubCliCommand(peer->id.pub_key, tagged)) {
+      _task->showAlert("Ошибка отправки", 1100);
+      return;
+    }
     StrHelper::strncpy(hub_cli_cmd, title, sizeof(hub_cli_cmd));
     hub_cli_reply[0] = 0;
     hub_cli_page = 0;
     hub_cli_total_pages = 1;
-    if (kHubSet && the_mesh.sendHubCliCommand(kHubPubPrefix, cmd)) {
-      const bool no_reply = (strcmp(cmd, "reboot") == 0);   // the hub restarts instead of answering
-      hub_cli_waiting = !no_reply;
-      hub_cli_sent_ms = millis();
-      if (no_reply) StrHelper::strncpy(hub_cli_reply, "Ребут отправлен", sizeof(hub_cli_reply));
-      _reply_return_sub = SUB_HUB_MENU;
-      _sub = SUB_HUB_CLI;
+    if (strcmp(cmd, "reboot") == 0) {
+      StrHelper::strncpy(hub_cli_reply, "Ребут отправлен", sizeof(hub_cli_reply));
     } else {
-      hubMissingAlert();
+      hub_cli.start(peer->id.pub_key, token, millis());
     }
+    _reply_return_sub = SUB_HUB_MENU;
+    _sub = SUB_HUB_CLI;
   }
 
-  void handleHubCliReply(const char* reply_text) {
-    hub_cli_waiting = false;
-    StrHelper::strncpy(hub_cli_reply, reply_text ? reply_text : "OK", sizeof(hub_cli_reply));
+  bool handleHubCliReply(const ContactInfo& from, const char* text) {
+    const uint16_t token = ylgr::replyToken(text);
+    const uint32_t now = millis();
+    if (!token || !hub_cli.owns(from.id.pub_key, token, now)) return false;
+    if (!hub_cli.accept(from.id.pub_key, token, now, 8000)) return true;
+    if (!hubAdmin()) return true;  // role may have changed since transmission
+    StrHelper::strncpy(hub_cli_reply, text + 3, sizeof(hub_cli_reply));
     hub_cli_page = 0;
     hub_cli_total_pages = 1;
     _task->notify(UIEventType::ack);
+    return true;
   }
 
   bool sendHubPing() {
+    ContactInfo* peer = hubContact();
     uint32_t tag = 0;
-    if (kHubSet && the_mesh.requestRepeaterStatus(kHubPubPrefix, 6, tag)) {
-      hub_req_tag = tag;
-      hub_req_time = millis();
-      hub_waiting = true;
-      if (hub_auto_walk) walk_sent++;
-      return true;
-    }
-    return false;
+    if (!peer || hub_status.pending ||
+        !the_mesh.requestRepeaterStatus(peer->id.pub_key, PUB_KEY_SIZE, tag)) return false;
+    hub_status.start(peer->id.pub_key, tag, millis());
+    hub_timed_out = false;
+    if (walk.active) walk.sentAt(hub_status.started);
+    else walk = {};
+    return true;
   }
 
-  bool handleHubResponse(uint32_t tag, const uint8_t* data, uint8_t len) {
-    if (!hub_waiting || tag != hub_req_tag || len < 52) return false;
-    hub_waiting = false;
+  bool handleHubResponse(const ContactInfo& from, uint32_t tag, const uint8_t* data, uint8_t len) {
+    const uint32_t now = millis();
+    if (len < 52 || !hub_status.owns(from.id.pub_key, tag, now)) return false;
+    if (walk.expired(now)) { stopWalk(); return true; }
+    if (!hub_status.accept(from.id.pub_key, tag, now, 6000)) return true;
     hub_has_data = true;
     hub_rx_time = millis();
     memcpy(&hub_batt_mv,   data + 0,  2);
@@ -753,29 +1052,37 @@ public:
     memcpy(&snr_x4,        data + 42, 2);
     hub_snr = snr_x4 / 4.0f;
 
-    // Also evaluate our local RX RSSI from the hub reply if hub_rssi is hub-side
-    int16_t local_rssi = (int16_t)radio_driver.getLastRSSI();
-    int16_t metric_rssi = (local_rssi < 0) ? local_rssi : hub_rssi;
-    if (hub_auto_walk) {
-      walk_ok++;
-      if (walk_ok == 1 || metric_rssi < walk_min_rssi) walk_min_rssi = metric_rssi;
-      if (walk_ok == 1 || metric_rssi > walk_max_rssi) walk_max_rssi = metric_rssi;
-    }
+    // A delayed inbound packet may no longer be the last packet heard.
+    // Never substitute remote RSSI or another local packet for this reply.
+    hub_local_rssi = _node_prefs->rx_delay_base > 0 ? 0 :
+                     ylgr::CoverageWalk::localRSSI(radio_driver.getLastRSSI());
+    walk.reply(now, hub_local_rssi);
     _task->notify(UIEventType::ack);
     return true;
   }
 
-  void addPersonalMsg(bool is_direct, const uint8_t* pub_prefix, uint8_t ch_idx,
-                      uint8_t path_len, const char* sender_or_ch, const char* msg) {
-    archive_head = (archive_head + 1) % kArchiveMax;
-    if (archive_count < kArchiveMax) archive_count++;
+  void addPersonalMsg(bool is_direct, const uint8_t* peer_key, uint8_t ch_idx,
+                      uint8_t path_len, const char* sender_or_ch, const char* msg,
+                      const ChannelDetails* channel = nullptr) {
+    // Keep an open archive page on the same record as the head moves.
+    if (_sub == SUB_ARCHIVE || (_sub == SUB_QUICK_REPLY && _reply_return_sub == SUB_ARCHIVE)) {
+      if (++archive_offset >= kArchiveMax) {
+        archive_offset = archive_page = 0;
+        _sub = SUB_NONE;
+        _task->showAlert("Запись вытеснена", 1400);
+      }
+    }
+    const int archive_head = mailbox.push();
     auto e = &archive[archive_head];
     e->timestamp = _rtc->getCurrentTime();
     e->is_direct = is_direct;
     e->channel_idx = ch_idx;
-    if (pub_prefix) memcpy(e->pub_prefix, pub_prefix, 6);
-    else memset(e->pub_prefix, 0, 6);
-    StrHelper::strncpy(e->sender_label, sender_or_ch, sizeof(e->sender_label));
+    auto& binding = mailbox.bindings[archive_head];
+    binding = channel ? channelBinding(*channel) : ylgr::Binding{};
+    if (is_direct && peer_key) memcpy(binding.id, peer_key, sizeof(binding.id));
+    if (is_direct) memcpy(e->pub_prefix, binding.id, sizeof(e->pub_prefix));
+    else memset(e->pub_prefix, 0, sizeof(e->pub_prefix));
+    cyber::singleLine(e->sender_label, sizeof(e->sender_label), sender_or_ch, 27);
 
     if (is_direct) {
       if (path_len == 0xFF) {
@@ -783,75 +1090,79 @@ public:
       } else {
         snprintf(e->origin, sizeof(e->origin), "[ЛС %uх] %s", (unsigned)(path_len & 63), sender_or_ch);
       }
-      target_is_direct = true;
-      if (pub_prefix) memcpy(target_pub_prefix, pub_prefix, 6);
-      StrHelper::strncpy(target_name, sender_or_ch, sizeof(target_name));
     } else {
       snprintf(e->origin, sizeof(e->origin), "[@ %s]", sender_or_ch);
-      target_is_direct = false;
-      target_channel_idx = ch_idx;
-      StrHelper::strncpy(target_name, sender_or_ch, sizeof(target_name));
     }
     StrHelper::strncpy(e->msg, msg, sizeof(e->msg));
-    saveArchiveToFlash();
+    updateUnread();
+    archive_writes.changed(true);
+    flushArchive(false);
   }
 
   bool handleAckReceived(uint32_t ack_crc) {
-    if (ack_crc == 0 || (ack_crc != out_expected_ack && ack_crc != out_prev_ack)) return false;
-    if (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) {
-      out_state = OUT_DELIVERED;
-      out_rtt_ms = millis() - out_first_sent_ms;
-      out_done_ms = millis();
-      out_expected_ack = 0;
-      out_prev_ack = 0;
-      _task->notify(UIEventType::ack);
-      char msg[48];
-      snprintf(msg, sizeof(msg), "Доставлено! (%luмс)", (unsigned long)out_rtt_ms);
-      _task->showAlert(msg, 1400);
-      return true;
-    }
-    return false;
+    if (!outgoing.receive(ack_crc, millis())) return false;
+    _task->notify(UIEventType::ack);
+    char msg[48];
+    snprintf(msg, sizeof(msg), "ACK узла: %luмс", (unsigned long)outgoing.rtt);
+    _task->showAlert(msg, 1400);
+    return true;
+  }
+
+  void openHeard() {
+    heard_cursor.open(the_mesh.heardPackets());
+    _sub = SUB_HEARD;
   }
 
   bool handleTraceReceived(mesh::Packet* pkt, uint32_t tag, uint8_t flags,
                            const uint8_t* path_snrs, const uint8_t* path_hashes, uint8_t path_len) {
-    if (!trace_waiting || tag != trace_tag) return false;
+    if (!trace_waiting || !trace_is_direct || !ylgr::traceMatches(trace_tag, tag, trace_sent_ms, millis())) return false;
+    const uint8_t width = 1 << (flags & 3);
+    if (width > 2 || !path_len || path_len > sizeof(trace_hashes) ||
+        path_len % width || pkt->path_len != path_len / width) return false;
     trace_waiting = false;
     trace_has_result = true;
     trace_is_direct = true;
     trace_rtt_ms = millis() - trace_sent_ms;
-    uint8_t path_sz = flags & 0x03;
-    uint8_t hops = path_len >> path_sz;
-    if (hops > 10) hops = 10;
-    trace_hop_count = hops;
-    for (uint8_t i = 0; i < hops; i++) {
-      trace_snrs_x4[i] = (int8_t)path_snrs[i];
-      trace_hashes[i] = path_hashes[i << path_sz];
-    }
+    trace_hash_bytes = width;
+    trace_hop_count = path_len / width;
+    memcpy(trace_hashes, path_hashes, path_len);
+    memcpy(trace_snrs_x4, path_snrs, std::min<size_t>(trace_hop_count, sizeof(trace_snrs_x4)));
     trace_final_snr_x4 = (int8_t)(pkt->getSNR() * 4.0f);
     _task->notify(UIEventType::ack);
     return true;
   }
 
-  bool handlePathDiscovered(const ContactInfo& contact) {
-    if (!trace_waiting || trace_is_direct) return false;
-    if (memcmp(contact.id.pub_key, trace_target_prefix, 6) != 0) return false;
+  bool handlePathDiscovered(const ContactInfo& contact, uint32_t tag) {
+    if (!trace_waiting || trace_is_direct || !ylgr::traceMatches(trace_tag, tag, trace_sent_ms, millis())) return false;
+    if (!trace_target.matches(contact.id.pub_key)) return false;
+    if (!mesh::Packet::isValidPathLen(contact.out_path_len)) return false;
     trace_waiting = false;
     trace_has_result = true;
     trace_rtt_ms = millis() - trace_sent_ms;
-    uint8_t hsz = (contact.out_path_len >> 6) + 1;
-    uint8_t hops = (contact.out_path_len == OUT_PATH_UNKNOWN) ? 0 : (contact.out_path_len & 63);
-    if (hops > 10) hops = 10;
-    trace_hop_count = hops;
-    for (uint8_t i = 0; i < hops; i++) {
-      trace_hashes[i] = contact.out_path[i * hsz];
-      trace_snrs_x4[i] = 0;
-    }
+    trace_hash_bytes = (contact.out_path_len >> 6) + 1;
+    trace_hop_count = contact.out_path_len & 63;
+    memcpy(trace_hashes, contact.out_path, trace_hop_count * trace_hash_bytes);
     _task->notify(UIEventType::ack);
     return true;
   }
 
-  bool isCoverageWalkActive() const { return hub_auto_walk && _page == HomePage::HUB && _sub == SUB_NONE; }
+  bool isCoverageWalkActive() const { return walk.active; }
+
+  void stopWalk() {
+    if (!walk.active) return;
+    walk.stop(hub_status.pending);
+    hub_status.pending = false;
+  }
+
+  void toggleWalk() {
+    if (walk.active) { stopWalk(); openHub(); return; }
+    if (!hubContact()) { openPinPicker(); return; }
+    if (hub_status.pending) { _task->showAlert("Жду ответ", 1000); return; }
+    openHub();
+    walk.begin(millis());
+    if (!sendHubPing()) { stopWalk(); hubMissingAlert(); return; }
+    hub_has_data = false;
+  }
 
 #if UI_DISCOVER_SCREEN
   bool sendDiscoverRequest() {
@@ -890,81 +1201,99 @@ public:
     }
     unsigned long now = millis();
 
-    // Smart 2-attempt outgoing message ACK watchdog + automatic 28 dBm Flood retry
-    if (out_state == OUT_WAIT_ACK && (now - out_sent_ms >= out_timeout_ms)) {
-      uint32_t ack = 0, timeout_ms = 0;
-      if (the_mesh.sendTrackedDirectMsg(out_pub_prefix, out_text, 1, ack, timeout_ms) && ack != 0) {
-        out_prev_ack = out_expected_ack;
-        out_expected_ack = ack;
-        out_sent_ms = now;
-        out_timeout_ms = (timeout_ms > 3000) ? timeout_ms : 7000;
-        out_state = OUT_RETRY_TURBO;
+    activity.update(now, radio_driver.getPacketsRecv());
+    flushArchive(false);
+    if (outgoing.expired(now)) {
+      if (outgoing.state == Delivery::Waiting) {
+        uint32_t ack = 0, timeout_ms = 0;
+        const bool sent = the_mesh.sendTrackedDirectMsg(out_key, out_text, 1, ack, timeout_ms, PUB_KEY_SIZE);
+        outgoing.retried(sent ? ack : 0, now, timeout_ms);
       } else {
-        out_state = OUT_NO_ACK;
-        out_done_ms = now;
-        out_expected_ack = 0;
-        out_prev_ack = 0;
+        outgoing.finish(now);
       }
-    } else if (out_state == OUT_RETRY_TURBO && (now - out_sent_ms >= out_timeout_ms)) {
-      out_state = OUT_NO_ACK;
-      out_done_ms = now;
-      out_expected_ack = 0;
-      out_prev_ack = 0;
     }
 
-    if (trace_waiting && (now - trace_sent_ms > 7000UL)) {
+    if (trace_waiting && (now - trace_sent_ms > ylgr::TraceTimeoutMs)) {
       trace_waiting = false;
     }
-    if (hub_cli_waiting && (now - hub_cli_sent_ms > 8000UL)) {
-      hub_cli_waiting = false;
+    if (hub_cli.pending && (uint32_t)(now - hub_cli.started) >= 8000U) hub_cli.pending = false;
+    if (walk.active && (_page != HomePage::HUB || _sub != SUB_NONE)) stopWalk();
+    if (hub_status.pending && (uint32_t)(now - hub_status.started) >= 6000U) {
+      hub_status.pending = false;
+      hub_timed_out = true;
+      // Do not schedule repeated floods to an unresponsive or unpaired peer.
+      if (walk.active && !walk.replies) {
+        stopWalk();
+        _task->showAlert("Нет ответа: стоп", 1800);
+      }
     }
 
-    if (hub_auto_walk && (now - hub_walk_start_ms >= 1800000UL)) {
-      hub_auto_walk = false;
-      _task->showAlert("Тест покр.: авто-стоп", 1500);
+    if (walk.expired(now)) {
+      stopWalk();
+      _task->showAlert("Автостоп: 30 мин", 1500);
     }
-    if (hub_auto_walk && _page == HomePage::HUB && _sub == SUB_NONE && !hub_waiting && (now - hub_last_auto_ms >= 15000UL)) {
-      hub_last_auto_ms = now;
-      sendHubPing();
+    if (walk.due(now) && !hub_status.pending) {
+      if (!sendHubPing()) {
+        stopWalk();
+        hubMissingAlert();
+      }
     }
   }
 
   int render(DisplayDriver& display) override {
     char tmp[88];
     uint32_t now_rtc = _rtc->getCurrentTime();
-    const bool blink = ((millis() / 500UL) & 1UL) != 0;
+
+    if (_sub == SUB_TOOLS) {
+      cyber::tools(display, tool_idx, isCoverageWalkActive());
+      return 3000;
+    }
+    if (_sub == SUB_MODE) {
+      cyber::profiles(display, g_profile, mode_idx);
+      return 3000;
+    }
+    if (_sub == SUB_MOW_INFO) {
+      cyber::mowInfo(display, mow_info_page != 0, mowAllOk());
+      return 3000;
+    }
 
     // --- SUB-MODES ---
+    if (_sub == SUB_CHANNELS) {
+      renderChannels(display, true);
+      return 2000;
+    }
+    if (_sub == SUB_THREAD) {
+      renderThread(display);
+      return 2000;
+    }
     if (_sub == SUB_ARCHIVE) {
-      _task->clearPersonalUnread();
-      int idx = (archive_head - archive_offset + kArchiveMax) % kArchiveMax;
+      if (_task->messageVisible() && mailbox.reads.open(archive_offset)) {
+        updateUnread();
+        archive_writes.changed(false);
+      }
+      int idx = mailbox.index(archive_offset);
       auto e = &archive[idx];
       char age[12];
       formatAgeShort(now_rtc, e->timestamp, age, sizeof(age));
-      snprintf(tmp, sizeof(tmp), "%d/%d | %s", archive_offset + 1, archive_count, age);
-      renderTopBar(display, "ЛС", tmp, blink);
-      cyber::on(display);
-      display.drawTextEllipsized(0, 15, display.width(), e->origin);
-      display.setCursor(0, 25);
-      archive_total_pages = display.printWordWrapPaged(e->msg, display.width(), archive_page, 3);
-      cyber::footer(display, archive_total_pages > 1 ? "1x:лист Уд:ответ" : "1x:след Уд:ответ");
+      archive_total_pages = cyber::message(display, e->origin, age, e->msg, archive_page, 3);
+      snprintf(tmp, sizeof(tmp), "%d/%d  %d/%d", archive_offset + 1, archive_count,
+               archive_page + 1, archive_total_pages);
+      renderTopBar(display, "АРХИВ", tmp);
+      if (!mailbox.replyAllowed(archive_offset)) cyber::footer(display, "1x далее  Без ответа");
+      else cyber::footer(display, archive_page + 1 < archive_total_pages ? "1x лист  Уд ответ" : "1x след. Уд ответ");
       return 3000;
     }
 
     if (_sub == SUB_QUICK_REPLY) {
-      renderTopBar(display, "ОТВЕТ", target_name, blink);
-      cyber::ListRow rows[kQuickTemplateCount];
-      for (int i = 0; i < kQuickTemplateCount; i++) rows[i] = { kQuickTemplates[i], nullptr };
-      cyber::list(display, rows, kQuickTemplateCount, quick_idx);
-      cyber::footer(display, "1x:фраза Уд:слать");
+      cyber::replies(display, target_name, quick_idx);
       return 3000;
     }
 
     if (_sub == SUB_CONTACTS) {
-      snprintf(tmp, sizeof(tmp), "(%d)", ui_contacts_count);
-      renderTopBar(display, "КОНТ", tmp, blink);
+      snprintf(tmp, sizeof(tmp), "%02d/%02d", ui_contacts_count ? contact_idx + 1 : 0, ui_contacts_count);
+      renderTopBar(display, "КОНТ", tmp);
       if (ui_contacts_count == 0) {
-        cyber::empty(display, "// СПИСОК ПУСТ", "");
+        cyber::scene(display, "Список", "пуст");
       } else {
         static char texts[kMaxUiContacts][34];
         static char rights[kMaxUiContacts][10];
@@ -984,176 +1313,89 @@ public:
 
     if (_sub == SUB_CONTACT_ACT && contact_idx < ui_contacts_count) {
       auto& c = ui_contacts[contact_idx];
-      renderTopBar(display, "КОНТ", c.name, blink);
-      static const char* kActLabels[4] = {
-        "Написать шаблон...",
-        "Трасса / Маршрут",
-        "Сбросить маршрут",
-        "< К списку"
-      };
-      cyber::ListRow rows[4];
-      for (int i = 0; i < 4; i++) rows[i] = { kActLabels[i], nullptr };
-      cyber::list(display, rows, 4, contact_act_idx);
-      cyber::footer(display, "1x:вниз Удерж:выбор");
+      cyber::actions(display, c.name, contact_act_idx);
       return 3000;
     }
 
+    if (_sub == SUB_HEARD) {
+      cyber::heard(display, the_mesh.heardPackets(), heard_cursor, millis());
+      return 1000;
+    }
+
     if (_sub == SUB_TRACE) {
-      renderTopBar(display, "ТРАСС", trace_target_name, blink);
-      cyber::on(display);
-      if (trace_waiting) {
-        display.drawTextCentered(display.width() / 2, 25,
-          trace_is_direct ? "Трассировка SNR..." : "Поиск маршрута...");
-        int sec = (int)((millis() - trace_sent_ms) / 1000UL);
-        snprintf(tmp, sizeof(tmp), "Жду отклик (%dс)", sec);
-        display.drawTextCentered(display.width() / 2, 39, tmp);
-        return 500;
-      } else if (!trace_has_result) {
-        display.drawTextCentered(display.width() / 2, 26, "Нет ответа на трассу");
-        cyber::footer(display, "Уд:повтор  2x:назад");
-        return 2000;
-      } else if (trace_is_direct) {
-        snprintf(tmp, sizeof(tmp), "ОК за %luмс (%u пр.)",
-                 (unsigned long)trace_rtt_ms, (unsigned)trace_hop_count);
-        display.setCursor(0, 15);
-        display.print(tmp);
-        if (trace_hop_count == 1) {
-          snprintf(tmp, sizeof(tmp), "Туда:    %+.1f дБ SNR", trace_snrs_x4[0] / 4.0f);
-          display.setCursor(0, 27);
-          display.print(tmp);
-          snprintf(tmp, sizeof(tmp), "Обратно: %+.1f дБ SNR", trace_final_snr_x4 / 4.0f);
-          display.setCursor(0, 39);
-          display.print(tmp);
-        } else {
-          int y = 26;
-          for (uint8_t i = 0; i < trace_hop_count && i < 2; i++, y += 10) {
-            snprintf(tmp, sizeof(tmp), "%u) [%02X] SNR %+.1fдБ",
-                     (unsigned)(i + 1), trace_hashes[i], trace_snrs_x4[i] / 4.0f);
-            display.setCursor(0, y);
-            display.print(tmp);
-          }
-          snprintf(tmp, sizeof(tmp), "Вход к нам: %+.1fдБ", trace_final_snr_x4 / 4.0f);
-          display.setCursor(0, 45);
-          display.print(tmp);
-        }
-        cyber::footer(display, "Уд:повтор  2x:назад");
-        return 2000;
-      } else {
-        snprintf(tmp, sizeof(tmp), "Путь найден (%luмс):", (unsigned long)trace_rtt_ms);
-        display.setCursor(0, 16);
-        display.print(tmp);
-        if (trace_hop_count == 0) {
-          display.setCursor(0, 30);
-          display.print("Прямая связь (0 хоп.)");
-        } else {
-          snprintf(tmp, sizeof(tmp), "Хопов: %u", (unsigned)trace_hop_count);
-          display.setCursor(0, 28);
-          display.print(tmp);
-          int pos = 0;
-          tmp[0] = 0;
-          for (uint8_t i = 0; i < trace_hop_count && i < 5; i++) {
-            pos += snprintf(tmp + pos, sizeof(tmp) - pos, "%s%02X", (i > 0) ? "->" : "", trace_hashes[i]);
-          }
-          display.setCursor(0, 40);
-          display.print(tmp);
-        }
-        cyber::footer(display, "Уд:ещё раз  2x:назад");
-        return 2000;
-      }
+      cyber::trace(display, trace_target_name, trace_waiting, trace_has_result, trace_is_direct,
+                   trace_waiting ? millis() - trace_sent_ms : trace_rtt_ms, trace_hop_count,
+                   trace_snrs_x4, trace_hashes, trace_final_snr_x4, trace_hash_bytes);
+      return trace_waiting ? 500 : 2000;
+    }
+
+    if (_sub == SUB_PIN) {
+      renderPins(display);
+      return 3000;
+    }
+
+    if ((_sub == SUB_HUB_CLI || _sub == SUB_HUB_REBOOT_CFG) && !hubAdmin()) {
+      hub_cli.pending = false;
+      hub_cli_reply[0] = 0;
+      _sub = SUB_HUB_MENU;
     }
 
     if (_sub == SUB_HUB_MENU) {
-      renderTopBar(display, "ХАБ", "пульт", blink);
-      char itemBuf[kHubMenuItems][40];
-      snprintf(itemBuf[0], 40, "Пинг / Сводка");
-      snprintf(itemBuf[1], 40, "%s", hub_auto_walk ? "Стоп тест покр." : "Тест покр. (15с)");
-      snprintf(itemBuf[2], 40, "Трасса SNR (2x)");
-      snprintf(itemBuf[3], 40, "Wi-Fi статус хаба");
-      snprintf(itemBuf[4], 40, "Переподкл. Wi-Fi");
-      snprintf(itemBuf[5], 40, "LNA хаба: ВКЛ");
-      snprintf(itemBuf[6], 40, "LNA хаба: ВЫКЛ");
-      snprintf(itemBuf[7], 40, "Перезагрузить хаб");
-      snprintf(itemBuf[8], 40, "< Назад");
-      cyber::ListRow rows[kHubMenuItems];
-      for (int i = 0; i < kHubMenuItems; i++) rows[i] = { itemBuf[i], nullptr };
-      cyber::list(display, rows, kHubMenuItems, hub_menu_idx);
-      cyber::footer(display, "1x:вниз Удерж:выбор");
+      const bool admin = hubAdmin();
+      if (menu_admin != admin) { menu_admin = admin; hub_menu_idx = 0; }
+      cyber::remote(display, hub_menu_idx, walk.active, menu_admin);
       return 3000;
     }
 
     if (_sub == SUB_HUB_CLI) {
-      renderTopBar(display, "ХАБ", hub_cli_cmd, blink);
+      renderTopBar(display, "ХАБ", hub_cli_cmd);
       cyber::on(display);
-      if (hub_cli_waiting) {
-        display.drawTextCentered(display.width() / 2, 26, "Команда по LoRa...");
-        int sec = (int)((millis() - hub_cli_sent_ms) / 1000UL);
-        snprintf(tmp, sizeof(tmp), "Жду ответ (%dс)", sec);
-        display.drawTextCentered(display.width() / 2, 40, tmp);
+      if (hub_cli.pending) {
+        snprintf(tmp, sizeof(tmp), "Жду ответ %lu с", (unsigned long)((millis() - hub_cli.started) / 1000));
+        cyber::note(display, "ЗАПРОС", tmp);
+        cyber::footer(display, "2x назад");
         return 500;
       } else if (hub_cli_reply[0] == 0) {
-        display.drawTextCentered(display.width() / 2, 24, "Хаб не ответил");
-        display.drawTextCentered(display.width() / 2, 38, "(8с, повтори позже)");
-        cyber::footer(display, "2x: назад");
+        cyber::note(display, "НЕТ ОТВЕТА", "Прошло 8 с");
+        cyber::footer(display, "2x назад");
         return 2000;
       } else {
-        display.setCursor(0, 15);
-        hub_cli_total_pages = display.printWordWrapPaged(hub_cli_reply, display.width(), hub_cli_page, 4);
-        cyber::footer(display, (hub_cli_total_pages > 1) ? "1x:лист  2x:назад" : "2x: назад");
+        hub_cli_total_pages = cyber::cliReply(display, hub_cli_reply, hub_cli_page);
         return 3000;
       }
     }
 
     if (_sub == SUB_HUB_REBOOT_CFG) {
-      renderTopBar(display, "ХАБ", "ребут", blink);
-      cyber::confirm(display, "РЕБУТ ХАБА?", "Хаб перезагрузится", "~1 мин без связи", "Удерж:ДА  1x:отмена");
+      cyber::dialog(display, cyber::Dialog::Reboot);
       return 2000;
     }
 
     if (_sub == SUB_MENU) {
-      renderTopBar(display, "МЕНЮ", "", blink);
-      static const char* kLedLabels[3] = { "ВКЛ", "НОЧЬ", "ВЫКЛ" };
-      char itemBuf[kMenuItems][40];
-      snprintf(itemBuf[0], 40, "PA: %s", _node_prefs->radio_fem_txgain ? "ТУРБО -> ЭКО" : "ЭКО -> ТУРБО");
-      snprintf(itemBuf[1], 40, "Маяк в сеть");
-      snprintf(itemBuf[2], 40, "Поиск репитеров");
-      snprintf(itemBuf[3], 40, "Профиль МСК: %s", mowAllOk() ? "OK" : "!!");
-      snprintf(itemBuf[4], 40, "LED ЛС: %s", kLedLabels[_node_prefs->led_dnd_mode % 3]);
-      snprintf(itemBuf[5], 40, "BLE: %s", _task->isBluetoothEnabled() ? "ВКЛ -> ВЫКЛ" : "ВЫКЛ -> ВКЛ");
-      snprintf(itemBuf[6], 40, "SOS в канал");
       wolfScrLoad();
-      snprintf(itemBuf[7], 40, "Экран: %u сек", (unsigned)kScrSecs[g_scr_idx]);
-      snprintf(itemBuf[8], 40, "На USB всегда: %s", g_scr_usb_on ? "ДА" : "НЕТ");
-      snprintf(itemBuf[9], 40, "BLE окно 10м: %s", g_ble_win_on ? "ВКЛ" : "ВЫКЛ");
-      snprintf(itemBuf[10], 40, "Выключить (Сон)");
-      snprintf(itemBuf[11], 40, "< На Главную");
-      cyber::ListRow rows[kMenuItems];
-      for (int i = 0; i < kMenuItems; i++) rows[i] = { itemBuf[i], nullptr };
-      cyber::list(display, rows, kMenuItems, menu_idx);
-      cyber::footer(display, "1x:вниз Удерж:выбор");
+      cyber::menu(display, menu_idx, _node_prefs->radio_fem_txgain, mowAllOk(), _node_prefs->led_dnd_mode,
+                  _task->isBluetoothEnabled(), kScrSecs[g_scr_idx], g_scr_usb_on, g_ble_win_on);
       return 3000;
     }
 
     if (_sub == SUB_MOW_CFG) {
-      renderTopBar(display, "СИС", "МСК", blink);
-      cyber::confirm(display, "ПРОФИЛЬ МСК?", "868.731  SF7  CR7", "BW62.5 хеш2Б UTC+3", "Удерж:ДА  1x:отмена");
+      cyber::dialog(display, cyber::Dialog::Mow);
       return 2000;
     }
 
     if (_sub == SUB_SOS_CFG) {
-      renderTopBar(display, "МЕНЮ", "SOS", blink);
-      cyber::confirm(display, "ОТПРАВИТЬ SOS?", "Канал0 + избранные", "ТУРБО, до 3 попыток", "Удерж:SOS  1x:отмена");
+      cyber::dialog(display, cyber::Dialog::Sos);
       return 2000;
     }
 
 #if UI_DISCOVER_SCREEN
     if (_sub == SUB_DISCOVER) {
-      renderTopBar(display, "СКАН", "репитеры", blink);
+      renderTopBar(display, "СКАН", "репитеры");
       cyber::on(display);
       if (disc_nodes_count == 0) {
-        display.drawTextCentered(display.width() / 2, 28,
-          (millis() < discovery_req_time + 5000) ? "Сканирую эфир..." : "Никого не найдено");
+        if (millis() - discovery_req_time < 5000) cyber::scene(display, "Слушаю", "эфир...");
+        else cyber::note(display, "ТИШИНА", "Никого не найдено");
       } else {
-        int y = 15;
+        int y = 16;
         for (int i = 0; i < (int)disc_nodes_count && i < 3; i++, y += 12) {
           auto a = &discovered[i];
           char nm[24];
@@ -1173,140 +1415,145 @@ public:
 #endif
 
     if (_sub == SUB_SHUTDOWN_CFG) {
-      renderTopBar(display, "МЕНЮ", "выкл.", blink);
-      if (_shutdown_init) {
-        cyber::empty(display, "Ухожу в сон...", "отпусти кнопку");
-      } else {
-        cyber::confirm(display, "ВЫКЛЮЧИТЬ?", "Пейджер уйдёт в сон", "Разбудит кнопка", "Удерж:ДА  1x:отмена");
-      }
+      if (_shutdown_init) cyber::powerDown(display);
+      else cyber::dialog(display, cyber::Dialog::Power);
       return 1000;
     }
 
     // --- TOP-LEVEL 7-SCREEN CAROUSEL ---
-    static const char* kTabs[HomePage::Count] = { "ДОМ", "ЛС", "КОНТ", "ЭФИР", "ХАБ", "СИС", "МЕНЮ" };
+    static const char* kTabs[HomePage::Count] = {
+      "ДОМ", "ЛС", "УЗЛЫ", "ЭФИР", "ХАБ", "СИС", "МЕНЮ", "КАНАЛЫ", "СЕРВИС"
+    };
     char title[24];
     title[0] = 0;
-    if (_page == HomePage::FIRST) snprintf(title, sizeof(title), "%s", _node_prefs->node_name);
-    else if (_page == HomePage::INBOX) snprintf(title, sizeof(title), "личные+@");
+    if (_page == HomePage::CHANNELS) {
+      refreshChannels();
+      snprintf(title, sizeof(title), "%d", channel_count);
+    } else if (_page == HomePage::INBOX) {
+      int unread = _task->getPersonalUnread();
+      snprintf(title, sizeof(title), unread ? "Новых %d" : "Архив %d", unread ? unread : archive_count);
+    }
     else if (_page == HomePage::AIR) snprintf(title, sizeof(title), "%.3f", _node_prefs->freq);
+    else if (_page == HomePage::TOOLS) snprintf(title, sizeof(title), "%s", mowAllOk() ? "MOW" : "MOW!");
     else if (_page == HomePage::HUB) {
       char hub_short[16];   // first word of the hub's name: the title fits ~8 glyphs next to the tab and battery
-      firstWordOf(kHubSet ? hubName() : "", hub_short, sizeof(hub_short), 6);
-      if (hub_has_data) snprintf(title, sizeof(title), "%s %dс", hub_short, (int)((millis() - hub_rx_time) / 1000UL));
+      firstWordOf(hubContact() ? hubName() : "", hub_short, sizeof(hub_short), 6);
+      if (hub_has_data && !walk.sent) snprintf(title, sizeof(title), "%s %dс", hub_short, (int)((millis() - hub_rx_time) / 1000UL));
       else snprintf(title, sizeof(title), "%s", hub_short);
     } else if (_page == HomePage::SYS) {
       static const char* kSysTitles[5] = { "диагн.", "МСК", "сон/ISR", "о софте", "батарея" };
       snprintf(title, sizeof(title), "%s", kSysTitles[_sys_view % 5]);
     } else if (_page == HomePage::MENU) {
-      snprintf(title, sizeof(title), "YLGR %s", cyber::shortVerTag(FIRMWARE_VERSION));
+      snprintf(title, sizeof(title), "%s", cyber::shortVerTag(FIRMWARE_VERSION));
     }
-    renderTopBar(display, kTabs[_page], title, blink);
+    if (_page != HomePage::FIRST) renderTopBar(display, kTabs[_page], title);
 
     if (_page == HomePage::FIRST) {
-      cyber::HomeView v;
-      memset(&v, 0, sizeof(v));
-      if (now_rtc > 1700000000UL) {
-        DateTime dt(now_rtc + (int32_t)_node_prefs->tz_offset * 3600);
-        static const char* kDow[7] = { "ВС", "ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ" };
-        snprintf(v.time, sizeof(v.time), "%02d:%02d", dt.hour(), dt.minute());
-        snprintf(v.date, sizeof(v.date), "%s %02d.%02d", kDow[dt.dayOfTheWeek() % 7], dt.day(), dt.month());
+      const uint32_t now = millis();
+      const uint32_t age = reaction.elapsed(now);
+      char card[34], detail[44], lower[48], bottom[28];
+      const uint16_t mv = battMv();
+      const int pct = lipoPercentFromMv(mv);
+      const int dm = _task->getDmUnread(), tags = _task->getTagUnread();
+      const bool unread = dm || tags;
+      const auto* rx = the_mesh.lastRx();
+      const uint32_t seconds = g_profile == ylgr::Coverage ?
+          (rx ? (now - rx->at) / 1000u : UINT32_MAX) : activity.age(now);
+      if (unread) {
+        snprintf(card, sizeof(card), "ЛС %d  @%d", dm, tags);
+        cyber::singleLine(detail, sizeof(detail), archive_count ? archive[firstUnreadIndex()].sender_label : "Архив");
       } else {
-        snprintf(v.time, sizeof(v.time), "--:--");
-        snprintf(v.date, sizeof(v.date), "НЕТ ВРЕМЕНИ");
-      }
-      v.ble = _task->hasConnection() ? 2 : (_task->isBluetoothEnabled() ? 1 : 0);
-      snprintf(v.pin, sizeof(v.pin), "%06lu", (unsigned long)the_mesh.getBLEPin());
-      v.paTurbo = _node_prefs->radio_fem_txgain != 0;
-      v.mowOk = mowAllOk();
-      v.blink = blink;
-
-      // Smart row: unread Personal/Tag -> outgoing ACK status -> RF noise/SNR
-      int dm_u = _task->getDmUnread();
-      int tg_u = _task->getTagUnread();
-      bool show_out_status = (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) ||
-                             ((out_state == OUT_DELIVERED || out_state == OUT_NO_ACK) &&
-                              (millis() - out_done_ms < 45000UL));
-      if (dm_u > 0 || tg_u > 0) {
-        v.kind = 1;
-        if (dm_u > 0 && tg_u > 0) snprintf(v.line, sizeof(v.line), "ЛС:%d ТЕГ:%d", dm_u, tg_u);
-        else if (dm_u > 0) snprintf(v.line, sizeof(v.line), "НОВОЕ ЛС: %d", dm_u);
-        else snprintf(v.line, sizeof(v.line), "НОВЫЙ @ТЕГ: %d", tg_u);
-        snprintf(v.hint, sizeof(v.hint), "Уд:чит");
-      } else if (show_out_status) {
-        if (out_state == OUT_WAIT_ACK) {
-          v.kind = 2;
-          snprintf(v.line, sizeof(v.line), "Жду ACK: %s", out_target_name);
-        } else if (out_state == OUT_RETRY_TURBO) {
-          v.kind = 2;
-          snprintf(v.line, sizeof(v.line), "Повтор 28dB: %s", out_target_name);
-        } else if (out_state == OUT_DELIVERED) {
-          v.kind = 3;
-          snprintf(v.line, sizeof(v.line), "ОК доставл. %luмс", (unsigned long)out_rtt_ms);
+        if (seconds == UINT32_MAX) strcpy(card, "Нет RX");
+        else if (seconds < 60) snprintf(card, sizeof(card), "RX %luс", (unsigned long)seconds);
+        else if (seconds < 3600) snprintf(card, sizeof(card), "RX %luм", (unsigned long)(seconds / 60));
+        else snprintf(card, sizeof(card), "RX %luч", (unsigned long)(seconds / 3600));
+        if (g_profile == ylgr::Coverage) {
+          if (rx) snprintf(detail, sizeof(detail), "%.0f dBm", (double)rx->rssi);
+          else strcpy(detail, "RSSI --");
+        } else if (g_profile == ylgr::Standalone) {
+          strcpy(detail, card);
+          strcpy(card, "ЛС 0  @0");
         } else {
-          v.kind = 4;
-          snprintf(v.line, sizeof(v.line), "Нет ACK: %s", out_target_name);
+          snprintf(detail, sizeof(detail), "%lu пак/мин", (unsigned long)activity.packets());
         }
-      } else {
-        v.kind = 0;
-        snprintf(v.line, sizeof(v.line), "ШУМ %d  SNR %+.1f",
-                 (int)radio_driver.getNoiseFloor(), (float)radio_driver.getLastSNR());
       }
 
-      // Battery: volts + remaining time estimate (Light Sleep when BLE is off); on USB there is nothing to estimate
-      uint16_t mv = battMv();
-      int pct = lipoPercentFromMv(mv);
-      snprintf(v.volt, sizeof(v.volt), "%.2fВ", mv / 1000.0f);
-      float rate = 0;
-      int left_h = 0;
-      const uint16_t ref_mv = wolfdiag::g_rtc.batt_ref_mv;
-      if (board.isExternalPowered()) {
-        snprintf(v.est, sizeof(v.est), "USB");
-      } else if (wolfExtPower()) {
-        snprintf(v.est, sizeof(v.est), "ЗАР");
-      } else if (ref_mv != 0 && wolfBattRate(lipoPercentFromMv(ref_mv), pct, wolfdiag::g_rtc.batt_secs, rate, left_h)) {
-        // измеренный расход с момента отключения питания (без «~»), а не прикидка
-        if (left_h >= 48) snprintf(v.est, sizeof(v.est), "%dд", (left_h + 12) / 24);
-        else snprintf(v.est, sizeof(v.est), "%dч", left_h);
-      } else if (!_task->isBluetoothEnabled()) {
-        int est_hrs = (pct * 110) / 100;   // ~4.5 days in ESP32-S3 Light Sleep (~8 mA), not measured
-        if (est_hrs >= 48) snprintf(v.est, sizeof(v.est), "~%dд", (est_hrs + 12) / 24);
-        else snprintf(v.est, sizeof(v.est), "~%dч", est_hrs);
+      const bool showAck = outgoing.busy() ||
+        ((outgoing.state == Delivery::Delivered || outgoing.state == Delivery::Missing) &&
+         (uint32_t)(now - outgoing.done) < 45000u);
+      if (showAck) {
+        const char* status = outgoing.state == Delivery::Delivered ? "ACK узла" :
+                             outgoing.state == Delivery::Missing ? "Нет ACK" :
+                             outgoing.state == Delivery::Retry ? "Повтор" : "Жду ACK";
+        strcpy(lower, status);
+        if (outgoing.state == Delivery::Delivered)
+          snprintf(bottom, sizeof(bottom), "%lu мс", (unsigned long)outgoing.rtt);
+        else cyber::singleLine(bottom, sizeof(bottom), out_target_name);
       } else {
-        int est_hrs = (pct * (_node_prefs->radio_fem_txgain ? 24 : 32)) / 100;
-        snprintf(v.est, sizeof(v.est), "~%dч", est_hrs);
+        char time[8] = "--:--";
+        if (now_rtc > 1700000000UL) {
+          DateTime dt(now_rtc + (int32_t)_node_prefs->tz_offset * 3600);
+          snprintf(time, sizeof(time), "%02d:%02d", dt.hour(), dt.minute());
+        }
+        snprintf(bottom, sizeof(bottom), "MOW%s %s", mowAllOk() ? "" : "!", time);
+        if (g_profile == ylgr::Coverage && !unread)
+          cyber::singleLine(bottom, sizeof(bottom), hubContact() ? hubName() : "+ Репитер");
+        if (_task->isBluetoothEnabled() && !_task->phoneLinked()) {
+          // Pairing must remain possible without the phone app.
+          snprintf(lower, sizeof(lower), "PIN %06lu", (unsigned long)the_mesh.getBLEPin());
+        } else if (pct <= 10 && !wolfExtPower()) {
+          snprintf(lower, sizeof(lower), "! %.2fВ", mv / 1000.0);
+        } else if (g_profile == ylgr::Coverage && !unread) {
+          if (rx) snprintf(lower, sizeof(lower), "SNR %+.1f", (double)rx->snr);
+          else strcpy(lower, "SNR --");
+        } else if (g_profile == ylgr::Standalone) {
+          if (!contacts_sampled || now - contacts_sample_ms >= 5000) {
+            refreshContactsList();
+            contacts_sampled = true;
+            contacts_sample_ms = now;
+          }
+          if (ui_contacts_count) snprintf(lower, sizeof(lower), "%s%s", ui_contacts[0].is_fav ? "* " : "", ui_contacts[0].name);
+          else strcpy(lower, "Нет узлов");
+        } else if (wolfExtPower()) {
+          strcpy(lower, board.isExternalPowered() ? "USB" : "ЗАР");
+        } else {
+          cyber::singleLine(lower, sizeof(lower), hubContact() ? hubName() : "+ Репитер");
+        }
       }
+      cyber::HomeView v{_task->bleLabel(), pct, card, detail, lower, bottom,
+                        noticeName, noticeTag, age, reaction.readIntent(now)};
       cyber::home(display, v);
-      return (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) ? 800 : 3000;
+      const uint32_t delayMs = eclipse::nextFrame(age);
+      if (delayMs) return (int)delayMs;
+      return outgoing.busy() ? 800 : 1000;
 
+    } else if (_page == HomePage::CHANNELS) {
+      renderChannels(display, false);
     } else if (_page == HomePage::INBOX) {
-      _task->clearPersonalUnread();
       cyber::on(display);
       if (archive_count == 0) {
-        cyber::empty(display, "// НЕТ СООБЩЕНИЙ", "(каналы скрыты)");
-        cyber::footer(display, "Удерж: написать конт.");
+        if (mailbox.writesBlocked) cyber::scene(display, "Ошибка архива", "Новые только в RAM");
+        else cyber::scene(display, "Нет личных", "сообщений");
+        cyber::footer(display, "Уд к контактам");
       } else {
-        auto latest = &archive[archive_head];
+        auto latest = &archive[firstUnreadIndex()];
         char age[12];
         formatAgeShort(now_rtc, latest->timestamp, age, sizeof(age));
-        int aw = display.getTextWidth(age);
-        display.drawTextEllipsized(0, 16, display.width() - aw - 2, latest->origin);
-        display.setCursor(display.width() - aw - 1, 16);
-        display.print(age);
-
-        display.setCursor(0, 27);
-        display.printWordWrapPaged(latest->msg, display.width(), 0, 2);
-        snprintf(tmp, sizeof(tmp), "Уд:архив (%d) и ответ", archive_count);
+        cyber::message(display, latest->origin, age, latest->msg, 0, 2);
+        if (mailbox.writesBlocked) strcpy(tmp, "Уд архив! Только RAM");
+        else if (mailbox.noReply) strcpy(tmp, "Уд архив! Сбой данных");
+        else snprintf(tmp, sizeof(tmp), "Уд архив %d и ответ", archive_count);
         cyber::footer(display, tmp);
       }
 
     } else if (_page == HomePage::CONTACTS) {
       refreshContactsList();
       if (ui_contacts_count == 0) {
-        cyber::empty(display, "// КОНТАКТОВ НЕТ", "");
-        cyber::footer(display, "Удерж: маяк в сеть");
+        cyber::scene(display, "Контактов", "пока нет");
+        cyber::footer(display, "Уд репитеры");
       } else {
-        bool status = (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) ||
-                      (out_state == OUT_DELIVERED && (millis() - out_done_ms < 60000UL));
+        bool status = outgoing.busy() ||
+                      (outgoing.state == Delivery::Delivered && (millis() - outgoing.done < 60000UL));
         int n = status ? 2 : 3;
         if (n > ui_contacts_count) n = ui_contacts_count;
         static char texts[3][34];
@@ -1324,25 +1571,22 @@ public:
         cyber::list(display, rows, n, -1, n);
         cyber::on(display);
         if (status) {
-          if (out_state == OUT_DELIVERED) snprintf(tmp, sizeof(tmp), "ОК: %s (%luмс)", out_target_name, (unsigned long)out_rtt_ms);
+          if (outgoing.state == Delivery::Delivered) snprintf(tmp, sizeof(tmp), "ОК: %s (%luмс)", out_target_name, (unsigned long)outgoing.rtt);
           else snprintf(tmp, sizeof(tmp), "Жду ACK -> %s...", out_target_name);
           display.drawTextEllipsized(0, 41, display.width(), tmp);
         }
-        snprintf(tmp, sizeof(tmp), "Удерж: все конт. (%d)", ui_contacts_count);
+        snprintf(tmp, sizeof(tmp), "Уд все контакты (%d)", ui_contacts_count);
         cyber::footer(display, tmp);
       }
 
     } else if (_page == HomePage::AIR) {
       if (spec_inited && (millis() - spec_last_ms > 30000UL)) {   // page was away for a while: history is stale
         spec_inited = false;
-        spec_pkts_per_min = 0;
       }
       if (!spec_inited) {
         spec_last_ms = 0;
         int8_t nf = (int8_t)constrain(radio_driver.getNoiseFloor(), -125, -50);
         for (int i = 0; i < kSpecBars; i++) spec_rssi[i] = nf;
-        spec_last_pkts = radio_driver.getPacketsRecv();
-        spec_last_min_ms = millis();
         spec_inited = true;
       }
       if (spec_last_ms == 0 || (millis() - spec_last_ms >= 300UL)) {   // render() can be called far more often than we want samples
@@ -1356,83 +1600,89 @@ public:
       }
       const int cur_rssi = spec_cur_rssi;
 
-      unsigned long elapsed = millis() - spec_last_min_ms;
-      if (elapsed >= 15000UL) {
-        uint32_t now_pkts = radio_driver.getPacketsRecv();
-        spec_pkts_per_min = (uint16_t)(((now_pkts - spec_last_pkts) * 60000UL) / elapsed);
-        spec_last_pkts = now_pkts;
-        spec_last_min_ms = millis();
-      }
-
       cyber::on(display);
-      snprintf(tmp, sizeof(tmp), "Шум:%d Пак/м:%u", cur_rssi, (unsigned)spec_pkts_per_min);
-      display.setCursor(0, 16);
-      display.print(tmp);
+      char count[18];
+      snprintf(tmp, sizeof(tmp), "%d dBm", cur_rssi);
+      snprintf(count, sizeof(count), "%lu пак/м", (unsigned long)activity.packets());
+      cyber::pair(display, 14, tmp, count);
 
       cyber::spectrum(display, spec_rssi, kSpecBars, spec_idx);
 
-      the_mesh.getRecentlyHeard(recent, UI_RECENT_LIST_SIZE);
-      for (int i = 0; i < 2; i++) {
-        auto a = &recent[i];
-        if (!a->name[0]) continue;
-        int y = 44 + i * 10;
-        char age[12];
-        formatAgeShort(now_rtc, a->recv_timestamp, age, sizeof(age));
-        char hp[8];
-        uint8_t hops = (a->path_len == 0xFF) ? 0 : (a->path_len & 0x3F);
-        snprintf(hp, sizeof(hp), "%uх ", (unsigned)hops);
-        int hw = display.getTextWidth(hp);
-        int tw = display.getTextWidth(age);
-        display.setCursor(0, y);
-        display.print(hp);
-        display.drawTextEllipsized(hw, y, display.width() - hw - tw - 2, a->name);
-        display.setCursor(display.width() - tw - 1, y);
-        display.print(age);
+      const auto* rx = the_mesh.lastRx();
+      if (rx) {
+        char age[16];
+        cyber::airAge(age, sizeof(age), rx->age(millis()));
+        snprintf(tmp, sizeof(tmp), "%s %s", rx->name(), rx->direct() ? "DIRECT" : "FLOOD");
+        cyber::pair(display, 43, tmp, age);
+        snprintf(tmp, sizeof(tmp), "SNR %+.1f", rx->snr);
+      } else {
+        cyber::center(display, 43, "Пока нет пакетов");
+        strcpy(tmp, "SNR --");
       }
+#if UI_DISCOVER_SCREEN
+      cyber::pair(display, 54, tmp, "Уд скан");
+#else
+      cyber::pair(display, 54, tmp, "Уд пакеты");
+#endif
       return 300;
 
     } else if (_page == HomePage::HUB) {
-      if (hub_waiting && (millis() - hub_req_time < 6000UL)) {
-        cyber::empty(display, hub_auto_walk ? "Хаб [АВТО 15с]" : hubName(), "Опрос по LoRa...");
+      ContactInfo* peer = hubContact();
+      const auto role = peer ? the_mesh.hubRole(peer->id.pub_key) : ylgr::HubAccess::Unknown;
+      const bool admin = role == ylgr::HubAccess::Admin;
+      const char* hint = admin ? "Уд пульт" : "Уд пробы";
+      if (walk.sent) {
+        char counts[16], range[20] = "--", age[20] = "--", last[20] = "--";
+        snprintf(counts, sizeof(counts), "%u/%u", (unsigned)walk.replies, (unsigned)walk.sent);
+        if (walk.weakest) snprintf(range, sizeof(range), "%d..%d", walk.weakest, walk.strongest);
+        if (walk.replies) snprintf(age, sizeof(age), "%lu с", (millis() - hub_rx_time) / 1000UL);
+        if (walk.latest) snprintf(last, sizeof(last), "%d dBm", walk.latest);
+        cyber::KvRow rows[] = {
+          {"Ответы", counts, 0}, {"RX dBm", range, 0}, {"Ответ", age, 0},
+          {walk.active ? "Тест 15с" : "Итог", hub_status.pending ? "Жду..." :
+           walk.interrupted ? "Прервано" : hub_timed_out ? "Нет ответа" : last, 0}
+        };
+        cyber::kv(display, rows, 4);
+        cyber::footer(display, walk.active ? "Уд стоп  2x домой" : peer ? hint : "Уд выбрать");
+        return 1000;
+      } else if (!peer) {
+        const bool missing = hub_pin.mode == ylgr::HubPin::Selected || (hub_pin.mode == ylgr::HubPin::Build && kHubSet);
+        cyber::note(display, missing ? "НЕТ УЗЛА" : "НЕ ВЫБРАН", missing ? "Проверь контакты" : "Закрепи репитер");
+        cyber::footer(display, "Уд выбрать");
+      } else if (hub_status.pending) {
+        cyber::scene(display, "Опрос...", "По LoRa");
         return 500;
-      } else if (hub_waiting) {
-        hub_waiting = false;
-        cyber::empty(display, hubName(), "Нет ответа (6с)");
-        cyber::footer(display, "Удерж: повторить");
+      } else if (hub_timed_out) {
+        cyber::scene(display, "Нет ответа", "за 6 с");
+        cyber::footer(display, hint);
+      } else if (hub_has_data && role == ylgr::HubAccess::Unknown) {
+        char local[16] = "--";
+        if (hub_local_rssi) snprintf(local, sizeof(local), "%d dBm", hub_local_rssi);
+        cyber::KvRow rows[] = {{"Ответ", "Получен", 0}, {"RX здесь", local, 0}, {"Доступ", "Проба", 0}};
+        cyber::kv(display, rows, 3);
+        cyber::footer(display, hint);
+        return 1000;
       } else if (hub_has_data) {
         char v0[24], v1[24], v2[28], v3[28];
         char c_rx[8], c_tx[8], c_er[8], up_s[12];
-        const bool walk_wait = hub_auto_walk && walk_ok == 0;   // no reply yet in this walk: hub data below is from before it
-        if (hub_auto_walk) {
-          if (walk_ok == 0) snprintf(v0, sizeof(v0), "0/%u --", (unsigned)walk_sent);
-          else snprintf(v0, sizeof(v0), "%u/%u %d..%dдБ", (unsigned)walk_ok, (unsigned)walk_sent, (int)walk_min_rssi, (int)walk_max_rssi);
-        } else {
-          fmtDur(hub_uptime, up_s, sizeof(up_s));
-          fmtCnt(hub_errors, c_er, sizeof(c_er));
-          snprintf(v0, sizeof(v0), "%s Ош:%s", up_s, c_er);
-        }
+        fmtDur(hub_uptime, up_s, sizeof(up_s));
+        fmtCnt(hub_errors, c_er, sizeof(c_er));
+        snprintf(v0, sizeof(v0), "%s Ош:%s", up_s, c_er);
         fmtCnt(hub_rx_pkts, c_rx, sizeof(c_rx));
         fmtCnt(hub_tx_pkts, c_tx, sizeof(c_tx));
-        if (walk_wait) {
-          snprintf(v1, sizeof(v1), "--");
-          snprintf(v2, sizeof(v2), "--");
-          snprintf(v3, sizeof(v3), "--");
-        } else {
-          snprintf(v1, sizeof(v1), "%d SNR%+.1f", (int)hub_rssi, hub_snr);
-          // Real hub counters reach 5 digits within days (69k RX after 80 h), so packets get their own row:
-          // 'RX/TX 69.3k/20.4k' fits 21 glyphs even at 4294M/4294M. Flood/direct split: web panel and /api/health.
-          snprintf(v2, sizeof(v2), "%d %.2fВ", (int)hub_noise, hub_batt_mv / 1000.0f);
-          snprintf(v3, sizeof(v3), "%s/%s", c_rx, c_tx);
-        }
+        snprintf(v1, sizeof(v1), "%d SNR%+.1f", (int)hub_rssi, hub_snr);
+        snprintf(v2, sizeof(v2), "%d %.2fВ", (int)hub_noise, hub_batt_mv / 1000.0f);
+        snprintf(v3, sizeof(v3), "%s/%s", c_rx, c_tx);
         cyber::KvRow rows[4] = {
-          { hub_auto_walk ? "АВТО" : "АПТАЙМ", v0, 0 }, { "RSSI", v1, 0 }, { "ШУМ/ПИТ", v2, 0 }, { "RX/TX", v3, 0 }
+          { "АПТАЙМ", v0, 0 }, { "RSSI", v1, 0 }, { "ШУМ/ПИТ", v2, 0 }, { "RX/TX", v3, 0 }
         };
         cyber::kv(display, rows, 4);
-        cyber::footer(display, hub_auto_walk ? "Удерж: пульт / стоп" : "Удерж: пульт хаба");
+        cyber::footer(display, hint);
         return 1000;
       } else {
-        cyber::empty(display, hubName(), kHubSet ? "Сводка и LoRa-пульт" : "Задаётся при сборке");
-        cyber::footer(display, "Удерж: открыть пульт");
+        cyber::scene(display, admin ? "Мой хаб" : "Репитер",
+                     admin ? "Управление" : role == ylgr::HubAccess::Guest ? "Гость" : "Без пульта");
+        cyber::footer(display, hint);
       }
 
     } else if (_page == HomePage::SYS) {
@@ -1524,17 +1774,26 @@ public:
       }
       return 3000;
 
+    } else if (_page == HomePage::TOOLS) {
+      char last[18] = "--";
+      if (hub_has_data) fmtDur((millis() - hub_rx_time) / 1000UL, last, sizeof(last));
+      const cyber::KvRow rows[] = {
+        {"Узел", hubContact() ? hubName() : "Не выбран", 0},
+        {"Ответ", last, 0}, {"Профиль", mowAllOk() ? "MOW OK" : "Проверить", uint8_t(mowAllOk() ? 0 : 2)}
+      };
+      cyber::kv(display, rows, 3);
+      cyber::footer(display, "Уд инструменты");
     } else if (_page == HomePage::MENU) {
       static const char* kLedModes[3] = { "ВКЛ", "НОЧЬ", "ВЫКЛ" };
       char v0[24], v1[24], v2[24];
       snprintf(v0, sizeof(v0), "%s %ddBm", _node_prefs->radio_fem_txgain ? "ТУРБО" : "ЭКО", (int)_node_prefs->tx_power_dbm);
       snprintf(v1, sizeof(v1), "%s", kLedModes[_node_prefs->led_dnd_mode % 3]);
-      snprintf(v2, sizeof(v2), "%s", _task->isBluetoothEnabled() ? "ВКЛ" : "СОН");
+      snprintf(v2, sizeof(v2), "%s", _task->bleLabel());
       cyber::KvRow rows[4] = {
         { "PA / TX", v0, 0 },
         { "LED ЛС", v1, 0 },
         { "BLE", v2, 0 },
-        { "СОФТ", "Ylgr by RudyWolf", 0 }
+        { "Режим", cyber::profileName(g_profile), 0 }
       };
       cyber::kv(display, rows, 4);
       cyber::footer(display, "Удерж: открыть меню");
@@ -1546,6 +1805,21 @@ public:
   bool handleInput(char c) override {
     // Universal Back / Home on double-click (KEY_PREV)
     if (c == KEY_PREV || c == KEY_LEFT) {
+      if (_sub == SUB_MOW_INFO || _sub == SUB_HEARD || (_sub == SUB_PIN && _page == HomePage::TOOLS)) {
+        _sub = SUB_TOOLS;
+        return true;
+      }
+      if (_sub == SUB_MODE || (_page == HomePage::SYS && _sub == SUB_NONE)) {
+        menu_idx = _sub == SUB_MODE ? 12 : 11;
+        _page = HomePage::MENU;
+        _sub = SUB_MENU;
+        return true;
+      }
+      if (_sub == SUB_THREAD) {
+        refreshChannels(thread.slot);
+        _sub = SUB_CHANNELS;
+        return true;
+      }
       if (_sub == SUB_QUICK_REPLY || _sub == SUB_TRACE || _sub == SUB_HUB_CLI) {
         _sub = _reply_return_sub;
         return true;
@@ -1562,12 +1836,113 @@ public:
         _sub = SUB_NONE;
         return true;
       }
-      hub_auto_walk = false;
+      if (isCoverageWalkActive()) stopWalk();
       _page = HomePage::FIRST;
       return true;
     }
 
+    if (_sub == SUB_MODE) {
+      if (c == KEY_NEXT || c == KEY_RIGHT) {
+        mode_idx = (mode_idx + 1) % ylgr::ProfileCount;
+      } else if (c == KEY_ENTER) {
+        const auto previous = g_profile;
+        g_profile = ylgr::profile(mode_idx);
+        if (g_profile != previous && !wolfScrSave()) {
+          g_profile = previous;
+          _task->showAlert("Ошибка сохранения", 1500);
+          return true;
+        }
+        _task->setProfileBle(g_profile == ylgr::Phone);
+        contacts_sampled = false;
+        _page = HomePage::FIRST;
+        _sub = SUB_NONE;
+        _task->showAlert(cyber::profileName(g_profile), 950);
+      }
+      return true;
+    }
+    if (_sub == SUB_MOW_INFO) {
+      if (c == KEY_NEXT || c == KEY_RIGHT) mow_info_page ^= 1;
+      else if (c == KEY_ENTER) { _page = HomePage::SYS; _sys_view = 1; _sub = SUB_NONE; }
+      return true;
+    }
+    if (_sub == SUB_TOOLS) {
+      if (c == KEY_NEXT || c == KEY_RIGHT) tool_idx = (tool_idx + 1) % cyber::kToolCount;
+      else if (c == KEY_ENTER) {
+        switch (tool_idx) {
+          case 0: openHub(); break;
+          case 1: openPinPicker(); break;
+          case 2: toggleWalk(); break;
+          case 3:
+#if UI_DISCOVER_SCREEN
+            _sub = SUB_DISCOVER;
+            sendDiscoverRequest();
+#else
+            _task->showAlert("Поиск недоступен", 1000);
+#endif
+            break;
+          case 4: openHeard(); break;
+          case 5: _task->showAlert(the_mesh.advertFlood() ? "Маяк ушёл в сеть!" : "Ошибка маяка", 1200); break;
+          case 6: _confirm_return = SUB_TOOLS; _sub = SUB_SOS_CFG; break;
+          case 7: mow_info_page = 0; _sub = SUB_MOW_INFO; break;
+          default: _page = HomePage::FIRST; _sub = SUB_NONE; break;
+        }
+      }
+      return true;
+    }
+
     // --- SUB-MODES ---
+    if (_sub == SUB_CHANNELS) {
+      if (c == KEY_NEXT || c == KEY_RIGHT) {
+        if (channel_count) channel_idx = (channel_idx + 1) % channel_count;
+        return true;
+      }
+      if (c == KEY_ENTER) {
+        ChannelDetails ch;
+        if (!channel_count || !the_mesh.getChannel(channel_slots[channel_idx], ch) ||
+            !shown_channel.channelMatches(channel_slots[channel_idx], channelBinding(ch))) {
+          _task->showAlert(channel_count ? "Канал изменён" : "Нет каналов", 1400);
+          return true;
+        }
+        thread = shown_channel;
+        thread_post = -1;
+        thread_page = 0;
+        _sub = SUB_THREAD;
+        return true;
+      }
+      return false;
+    }
+    if (_sub == SUB_THREAD) {
+      ChannelDetails ch;
+      if (!currentThread(ch)) {
+        _task->showAlert("Канал изменён", 1400);
+        return true;
+      }
+      if (c == KEY_NEXT || c == KEY_RIGHT) {
+        uint8_t ids[History::Capacity];
+        const int count = history.find(thread.slot, thread.binding, ids);
+        if (count && thread_post >= 0) {
+          if (thread_page + 1 < thread_pages) ++thread_page;
+          else {
+            thread_page = 0;
+            for (int i = 0; i < count; ++i) {
+              if (ids[i] != thread_post) continue;
+              thread_post = ids[(i + 1) % count];
+              break;
+            }
+          }
+        }
+        return true;
+      }
+      if (c == KEY_ENTER) {
+        target = thread;
+        cyber::singleLine(target_name, sizeof(target_name), ch.name);
+        quick_idx = 0;
+        _reply_return_sub = SUB_THREAD;
+        _sub = SUB_QUICK_REPLY;
+        return true;
+      }
+      return false;
+    }
     if (_sub == SUB_ARCHIVE) {
       if (c == KEY_NEXT || c == KEY_RIGHT) {
         if (archive_page + 1 < archive_total_pages) {
@@ -1579,12 +1954,11 @@ public:
         return true;
       }
       if (c == KEY_ENTER) {
-        int idx = (archive_head - archive_offset + kArchiveMax) % kArchiveMax;
-        auto& e = archive[idx];
-        target_is_direct = e.is_direct;
-        memcpy(target_pub_prefix, e.pub_prefix, 6);
-        target_channel_idx = e.channel_idx;
-        StrHelper::strncpy(target_name, e.sender_label, sizeof(target_name));
+        int idx = mailbox.index(archive_offset);
+        if (!selectArchivedReply(idx)) {
+          _task->showAlert("Проверь адресата", 1500);
+          return true;
+        }
         quick_idx = 0;
         _reply_return_sub = SUB_ARCHIVE;
         _sub = SUB_QUICK_REPLY;
@@ -1599,14 +1973,8 @@ public:
         return true;
       }
       if (c == KEY_ENTER) {
-        if (target_is_direct) {
-          startTrackedSend(target_pub_prefix, target_name, kQuickTemplates[quick_idx]);
-        } else {
-          bool ok = the_mesh.sendQuickChannelMsg(target_channel_idx, kQuickTemplates[quick_idx]);
-          _task->notify(UIEventType::ack);
-          _task->showAlert(ok ? "Отправлено в канал!" : "Ошибка отправки", 1100);
-        }
-        _sub = SUB_NONE;
+        sendSelected(kQuickTemplates[quick_idx]);
+        _sub = _reply_return_sub == SUB_THREAD ? SUB_THREAD : SUB_NONE;
         return true;
       }
       return false;
@@ -1639,17 +2007,18 @@ public:
       if (c == KEY_ENTER && contact_idx < ui_contacts_count) {
         auto& ct = ui_contacts[contact_idx];
         if (contact_act_idx == 0) {
-          target_is_direct = true;
-          memcpy(target_pub_prefix, ct.pub_prefix, 6);
+          ylgr::Binding id{};
+          memcpy(id.id, ct.key, sizeof(id.id));
+          target.select(true, 0, id);
           StrHelper::strncpy(target_name, ct.name, sizeof(target_name));
           quick_idx = 0;
           _reply_return_sub = SUB_CONTACTS;
           _sub = SUB_QUICK_REPLY;
         } else if (contact_act_idx == 1) {
           _reply_return_sub = SUB_CONTACTS;
-          startTraceFor(ct.pub_prefix, 6, ct.name);
+          startTraceFor(ct.key, PUB_KEY_SIZE, ct.name);
         } else if (contact_act_idx == 2) {
-          if (the_mesh.resetContactPath(ct.pub_prefix, 6)) {
+          if (the_mesh.resetContactPath(ct.key, PUB_KEY_SIZE)) {
             ct.out_path_len = OUT_PATH_UNKNOWN;
             _task->showAlert("Маршрут сброшен!", 1000);
           }
@@ -1662,9 +2031,21 @@ public:
       return false;
     }
 
+    if (_sub == SUB_HEARD) {
+      if (c == KEY_ENTER) heard_cursor.enter(the_mesh.heardPackets());
+      else if (c == KEY_NEXT || c == KEY_RIGHT) heard_cursor.next(the_mesh.heardPackets());
+      else return false;
+      return true;
+    }
+
     if (_sub == SUB_TRACE) {
       if (c == KEY_ENTER) {
-        startTraceFor(trace_target_prefix, 6, trace_target_name);
+        if (_reply_return_sub == SUB_HUB_MENU) {
+          ContactInfo* peer = hubContact();
+          if (peer && trace_target.matches(peer->id.pub_key))
+            startTraceFor(peer->id.pub_key, PUB_KEY_SIZE, hubName());
+          else hubMissingAlert();
+        } else startTraceFor(trace_target.key, trace_target.length, trace_target_name);
         return true;
       }
       if (c == KEY_NEXT || c == KEY_RIGHT) {
@@ -1674,9 +2055,23 @@ public:
       return false;
     }
 
-    if (_sub == SUB_HUB_MENU) {
+    if (_sub == SUB_PIN) {
       if (c == KEY_NEXT || c == KEY_RIGHT) {
-        hub_menu_idx = (hub_menu_idx + 1) % kHubMenuItems;
+        if (pin_count) pin_idx = (pin_idx + 1) % pin_count;
+        pin_drawn = false;
+      } else if (c == KEY_ENTER) applyPin();
+      return true;
+    }
+
+    if (_sub == SUB_HUB_MENU) {
+      const bool admin = hubAdmin();
+      if (menu_admin != admin) {
+        menu_admin = admin;
+        hub_menu_idx = 0;
+        return true;
+      }
+      if (c == KEY_NEXT || c == KEY_RIGHT) {
+        hub_menu_idx = (hub_menu_idx + 1) % (menu_admin ? kHubMenuItems : 4);
         return true;
       }
       if (c == KEY_ENTER) {
@@ -1684,27 +2079,14 @@ public:
           _sub = SUB_NONE;
           if (!sendHubPing()) hubMissingAlert();
         } else if (hub_menu_idx == 1) {
-          _sub = SUB_NONE;
-          if (hub_auto_walk) {
-            hub_auto_walk = false;
-            _task->showAlert("Тест покр.: СТОП", 900);
-          } else if (!kHubSet) {
-            hubMissingAlert();
-          } else {
-            hub_auto_walk = true;
-            walk_sent = 0;
-            walk_ok = 0;
-            walk_min_rssi = 0;
-            walk_max_rssi = -150;
-            hub_last_auto_ms = millis();
-            hub_walk_start_ms = hub_last_auto_ms;
-            _task->showAlert("Тест покр.: 15с ВКЛ", 1000);
-            sendHubPing();
-          }
+          toggleWalk();
         } else if (hub_menu_idx == 2) {
           _reply_return_sub = SUB_HUB_MENU;
-          if (kHubSet) startTraceFor(kHubPubPrefix, 6, hubName());
+          ContactInfo* peer = hubContact();
+          if (peer) startTraceFor(peer->id.pub_key, PUB_KEY_SIZE, hubName());
           else hubMissingAlert();
+        } else if (!menu_admin) {
+          _sub = SUB_NONE;
         } else if (hub_menu_idx == 3) {
           sendHubRemoteCmd("get wifi.status", "Wi-Fi Хаба");
         } else if (hub_menu_idx == 4) {
@@ -1790,26 +2172,35 @@ public:
           _task->manualBleToggle();
           _task->showAlert(_task->isBluetoothEnabled() ? "BLE: ВКЛ" : "BLE: ВЫКЛ", 900);
         } else if (menu_idx == 6) {
+          _confirm_return = SUB_MENU;
           _sub = SUB_SOS_CFG;
         } else if (menu_idx == 7) {
           wolfScrLoad();
+          const uint8_t before = g_scr_idx;
           g_scr_idx = (g_scr_idx + 1) % 5;
-          wolfScrSave();
+          if (!wolfScrSave()) { g_scr_idx = before; _task->showAlert("Не сохранено", 1500); return true; }
           static char scr_alert[24];
           snprintf(scr_alert, sizeof(scr_alert), "Экран: %u сек", (unsigned)kScrSecs[g_scr_idx]);
           _task->showAlert(scr_alert, 900);
         } else if (menu_idx == 8) {
           wolfScrLoad();
           g_scr_usb_on = g_scr_usb_on ? 0 : 1;
-          wolfScrSave();
+          if (!wolfScrSave()) { g_scr_usb_on ^= 1; _task->showAlert("Не сохранено", 1500); return true; }
           _task->showAlert(g_scr_usb_on ? "USB: экран всегда" : "USB: экран гаснет", 900);
         } else if (menu_idx == 9) {
           wolfScrLoad();
           g_ble_win_on = g_ble_win_on ? 0 : 1;
-          wolfScrSave();
+          if (!wolfScrSave()) { g_ble_win_on ^= 1; _task->showAlert("Не сохранено", 1500); return true; }
           _task->showAlert(g_ble_win_on ? "BLE окно: ВКЛ" : "BLE окно: ВЫКЛ", 900);
         } else if (menu_idx == 10) {
           _sub = SUB_SHUTDOWN_CFG;
+        } else if (menu_idx == 11) {
+          _sub = SUB_NONE;
+          _page = HomePage::SYS;
+          _sys_view = 0;
+        } else if (menu_idx == 12) {
+          mode_idx = g_profile;
+          _sub = SUB_MODE;
         } else {
           _sub = SUB_NONE;
           _page = HomePage::FIRST;
@@ -1832,7 +2223,7 @@ public:
           if (d.name[0]) StrHelper::strncpy(nm, d.name, sizeof(nm));
           else mesh::Utils::toHex(nm, d.pubkey_prefix, 4);
           _reply_return_sub = SUB_DISCOVER;
-          startTraceFor(d.pubkey_prefix, 6, nm);
+          startTraceFor(d.pubkey_prefix, ylgr::TraceTarget::DiscoveryBytes, nm);
         } else if (millis() > discovery_req_time + 4000) {
           sendDiscoverRequest();
         }
@@ -1846,7 +2237,7 @@ public:
       if (c == KEY_ENTER) {
         the_mesh.applyMowProfile();
         _task->notify(UIEventType::ack);
-        _task->showAlert("Профиль МСК применён", 1400);
+        _task->showAlert("МСК применён", 1400);
         _sub = _confirm_return;
         return true;
       }
@@ -1859,17 +2250,26 @@ public:
 
     if (_sub == SUB_SOS_CFG) {
       if (c == KEY_ENTER) {
-        // Show "queued" first: sendSos() may report a channel-only session (no favourites) synchronously
-        // through onSosStatus(), and that more precise text must not be overwritten here.
-        _task->showAlert("SOS в очереди", 1600);
-        int n = the_mesh.sendSos();
-        _task->notify(UIEventType::ack);
-        if (n <= 0) _task->showAlert("Ошибка SOS", 1600);
+        const int n = the_mesh.sendSos();
+        const auto& sos = the_mesh.sosSession();
+        if (n < 0) {
+          _task->showAlert(sos.active() ? "SOS уже запущен" : "SOS завершается", 1600);
+        } else if (n == 0) {
+          _task->showAlert(sos.active() ? "SOS: повтор ЛС 30с" : "Ошибка SOS", 2500);
+        } else {
+          _task->notify(UIEventType::ack);
+          // A channel-only success was already reported by onSosStatus().
+          if (sos.active()) {
+            if (!sos.channelQueued()) _task->showAlert("SOS: ЛС без канала", 2500);
+            else if (!sos.directQueued()) _task->showAlert("SOS: канал, ЛС 30с", 2500);
+            else _task->showAlert("SOS в очереди", 1600);
+          }
+        }
         _sub = SUB_NONE;
         return true;
       }
       if (c == KEY_NEXT || c == KEY_RIGHT) {
-        _sub = SUB_MENU;
+        _sub = _confirm_return;
         return true;
       }
       return false;
@@ -1887,37 +2287,42 @@ public:
       return false;
     }
 
-    // --- TOP-LEVEL 6-SCREEN CAROUSEL ---
+    // Seven pages per scenario. The hub and diagnostics are reached from tools/settings.
     if (c == KEY_NEXT || c == KEY_RIGHT) {
-      if (_page == HomePage::HUB) hub_auto_walk = false;
-      _page = (_page + 1) % HomePage::Count;
+      if (isCoverageWalkActive()) stopWalk();
+      _page = ylgr::nextPage(g_profile, _page);
       return true;
     }
 
     if (c == KEY_ENTER) {
       if (_page == HomePage::FIRST) {
-        if (archive_count > 0 && _task->getPersonalUnread() > 0) {
-          _task->clearPersonalUnread();
-          _page = HomePage::INBOX;
-          _sub = SUB_ARCHIVE;
-          archive_offset = 0;
-          archive_page = 0;
-        } else {
-          refreshContactsList();
-          if (ui_contacts_count > 0) {
+        const bool reading = archive_count > 0 && (_task->getPersonalUnread() > 0 || reaction.readIntent(millis()));
+        switch (ylgr::shortcut(g_profile, reading, hubContact() != nullptr)) {
+          case ylgr::Shortcut::Read: openInbox(); break;
+          case ylgr::Shortcut::Pin: openPinPicker(); break;
+          case ylgr::Shortcut::Hub: openHub(); break;
+          case ylgr::Shortcut::Walk: toggleWalk(); break;
+          case ylgr::Shortcut::Contacts:
+            refreshContactsList();
             _page = HomePage::CONTACTS;
-            _sub = SUB_CONTACTS;
-          } else {
-            _task->showAlert(the_mesh.advertFlood() ? "Маяк ушёл в сеть!" : "Ошибка маяка..", 1000);
-          }
+            if (ui_contacts_count) { contact_idx = 0; _sub = SUB_CONTACTS; }
+            break;
         }
+        return true;
+      }
+      if (_page == HomePage::TOOLS) {
+        tool_idx = 0;
+        _sub = SUB_TOOLS;
+        return true;
+      }
+      if (_page == HomePage::CHANNELS) {
+        refreshChannels();
+        _sub = SUB_CHANNELS;
         return true;
       }
       if (_page == HomePage::INBOX) {
         if (archive_count > 0) {
-          _sub = SUB_ARCHIVE;
-          archive_offset = 0;
-          archive_page = 0;
+          openInbox();
         } else {
           refreshContactsList();
           if (ui_contacts_count > 0) {
@@ -1932,7 +2337,7 @@ public:
         if (ui_contacts_count > 0) {
           _sub = SUB_CONTACTS;
         } else {
-          _task->showAlert(the_mesh.advertFlood() ? "Маяк ушёл в сеть!" : "Ошибка маяка..", 1000);
+          openPinPicker();
         }
         return true;
       }
@@ -1940,10 +2345,15 @@ public:
 #if UI_DISCOVER_SCREEN
         _sub = SUB_DISCOVER;
         sendDiscoverRequest();
+#else
+        openHeard();
 #endif
         return true;
       }
       if (_page == HomePage::HUB) {
+        if (walk.active) { stopWalk(); return true; }
+        if (!hubContact()) { openPinPicker(); return true; }
+        menu_admin = hubAdmin();
         hub_menu_idx = 0;
         _sub = SUB_HUB_MENU;
         return true;
@@ -2004,13 +2414,35 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 
   splash = new SplashScreen(this);
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
+  setProfileBle(g_profile == ylgr::Phone);
   msg_preview = nullptr;
   setCurrScreen(splash);
 }
 
 void UITask::showAlert(const char* text, int duration_millis) {
-  StrHelper::strncpy(_alert, text, sizeof(_alert));
-  _alert_expiry = millis() + duration_millis;
+  const uint32_t now = millis();
+  const bool sos = strncmp(text, "SOS", 3) == 0 || strcmp(text, "Ошибка SOS") == 0;
+  if (!sos && _sosAlert && (int32_t)(_alert_expiry - now) > 0) return;
+  if (home) static_cast<HomeScreen*>(home)->cancelReaction();
+  _sosAlert = sos;
+  cyber::singleLine(_alert, sizeof(_alert), text, 38);
+  _alert_expiry = now + duration_millis;
+  _next_refresh = 0;
+}
+
+void UITask::incomingNotice(const char* label, bool mention) {
+  // Receiving a message must not change power state, current page or auto-off.
+  if (!isDisplayOn() || !home || static_cast<HomeScreen*>(home)->confirming() || the_mesh.isSosActive() ||
+      (_sosAlert && (int32_t)(_alert_expiry - millis()) > 0)) return;
+  if (curr == home && static_cast<HomeScreen*>(home)->startReaction(label, mention)) {
+    _alert_expiry = 0;
+    _sosAlert = false;
+    _next_refresh = 0;
+  } else {
+    char toast[64];
+    snprintf(toast, sizeof(toast), "%s %s", mention ? "[@ТЕГ]" : "[ЛС]", label);
+    showAlert(toast, 1300);
+  }
 }
 
 void UITask::notify(UIEventType t) {
@@ -2039,29 +2471,15 @@ void UITask::notify(UIEventType t) {
 
 void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t txt_type, uint32_t sender_timestamp, const char* text) {
   (void)sender_timestamp;
-  if (kHubSet && txt_type == TXT_TYPE_CLI_DATA && memcmp(from.id.pub_key, kHubPubPrefix, 6) == 0) {
-    if (home) {
-      ((HomeScreen *)home)->handleHubCliReply(text);
-      _next_refresh = 0;
-    }
-    return;
-  }
   if (!(txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)) return;
 
   uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
-  _dm_unread++;
   if (home) {
     ((HomeScreen *)home)->addPersonalMsg(true, from.id.pub_key, 0, path_len, from.name, text);
   }
   wakeBleIfAutoSlept();
 
-  // NEVER auto-turn-on the display on incoming messages!
-  if (_display != NULL && _display->isOn()) {
-    char toast[48];
-    snprintf(toast, sizeof(toast), "[ЛС] %s", from.name);
-    showAlert(toast, 1300);
-    _next_refresh = 0;
-  }
+  incomingNotice(from.name, false);
 
   if (!hasConnection()) {
     notify(UIEventType::contactMessage);
@@ -2069,29 +2487,23 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
 }
 
 void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) {
-  // Strictly ignore all public/group channel chatter UNLESS it explicitly @tags our node name!
+  const int found_ch = the_mesh.findChannelIdx(channel_details.channel);
+  if (found_ch < 0 || !channel_details.name[0] || !text) return;
+  const uint8_t ch_idx = (uint8_t)found_ch;
+  if (home) static_cast<HomeScreen*>(home)->addChannelPost(ch_idx, channel_details, text);
+  // Ordinary traffic stays in RAM with no screen, LED, sound or BLE wake.
   const char* my_name = _node_prefs ? _node_prefs->node_name : nullptr;
   if (!isPersonalChannelMention(text, my_name)) {
     return;
   }
 
   uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
-  int found_ch = the_mesh.findChannelIdx(channel_details.channel);
-  uint8_t ch_idx = (found_ch >= 0) ? (uint8_t)found_ch : 0;
-
-  _tag_unread++;
   if (home) {
-    ((HomeScreen *)home)->addPersonalMsg(false, nullptr, ch_idx, path_len, channel_details.name, text);
+    ((HomeScreen *)home)->addPersonalMsg(false, nullptr, ch_idx, path_len, channel_details.name, text, &channel_details);
   }
   wakeBleIfAutoSlept();
 
-  // NEVER auto-turn-on the display on incoming @tags!
-  if (_display != NULL && _display->isOn()) {
-    char toast[48];
-    snprintf(toast, sizeof(toast), "[@ТЕГ] %s", channel_details.name);
-    showAlert(toast, 1300);
-    _next_refresh = 0;
-  }
+  incomingNotice(channel_details.name, true);
 
   if (!hasConnection()) {
     notify(UIEventType::contactMessage);
@@ -2099,11 +2511,8 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 }
 
 void UITask::onQueueSizeChanged(int msgcount) {
+  // Companion sync is independent of which records were opened on this pager.
   _msgcount = msgcount;
-  if (msgcount == 0) {
-    // Phone synced all messages over BLE -> clear unread badge on pager too
-    clearPersonalUnread();
-  }
 }
 
 void UITask::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) {
@@ -2113,8 +2522,8 @@ void UITask::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
   (void)path;
 }
 
-void UITask::onContactPathUpdated(const ContactInfo &contact) {
-  if (home && ((HomeScreen *)home)->handlePathDiscovered(contact)) {
+void UITask::onProbePath(const ContactInfo &contact, uint32_t tag) {
+  if (home && ((HomeScreen *)home)->handlePathDiscovered(contact, tag)) {
     _next_refresh = 0;
   }
 }
@@ -2142,11 +2551,13 @@ void UITask::onSosStatus(uint8_t acked, uint8_t total, bool done) {
     if (acked == 0) return;
     snprintf(msg, sizeof(msg), "SOS: ACK %u/%u", (unsigned)acked, (unsigned)total);
   } else if (total == 0) {
-    snprintf(msg, sizeof(msg), "SOS: ушло в канал");
+    snprintf(msg, sizeof(msg), "SOS: канал в очереди");
+  } else if (!the_mesh.sosSession().directQueued()) {
+    snprintf(msg, sizeof(msg), "%s", the_mesh.sosSession().channelQueued() ? "SOS: сбой ЛС" : "Ошибка SOS");
   } else if (acked == 0) {
     snprintf(msg, sizeof(msg), "SOS: нет ACK");
   } else {
-    snprintf(msg, sizeof(msg), "SOS: ACK %u/%u", (unsigned)acked, (unsigned)total);
+    snprintf(msg, sizeof(msg), "SOS итог: ACK %u/%u", (unsigned)acked, (unsigned)total);
   }
   if (_display != NULL && !_display->isOn()) {
     _display->turnOn();
@@ -2167,9 +2578,14 @@ void UITask::onTraceRecv(mesh::Packet *pkt, uint32_t tag, uint32_t auth_code, ui
   }
 }
 
+bool UITask::consumeHubCli(const ContactInfo& from, const char* text) {
+  if (!home || !((HomeScreen *)home)->handleHubCliReply(from, text)) return false;
+  _next_refresh = 0;
+  return true;
+}
+
 bool UITask::onUnhandledResponse(const ContactInfo &from, uint32_t tag, const uint8_t* data, uint8_t len) {
-  (void)from;
-  if (home && ((HomeScreen *)home)->handleHubResponse(tag, data, len)) {
+  if (home && ((HomeScreen *)home)->handleHubResponse(from, tag, data, len)) {
     _next_refresh = 0;
     return true;
   }
@@ -2227,10 +2643,11 @@ void UITask::userLedHandler() {
 
 void UITask::setCurrScreen(UIScreen* c) {
   curr = c;
-  _next_refresh = 100;
+  _next_refresh = 0;
 }
 
 void UITask::shutdown(bool restart) {
+  if (home) static_cast<HomeScreen*>(home)->flushArchive(true);
   the_mesh.flushDirtyContacts();
 #ifdef PIN_BUZZER
   buzzer.shutdown();
@@ -2284,6 +2701,11 @@ void UITask::loop() {
   }
 #elif defined(PIN_USER_BTN)
   int ev = user_btn.check();
+  // Swallow the entire press if a notice obscures the selected action.
+  if (_inputOverlay && (ev != BUTTON_EVENT_NONE || user_btn.isPressed())) {
+    user_btn.cancelClick();
+    ev = BUTTON_EVENT_NONE;
+  }
   #ifdef UI_HAS_NAV_INPUT
   if (ev == BUTTON_EVENT_CLICK) {
     c = checkDisplayOn(KEY_ENTER);
@@ -2344,9 +2766,10 @@ void UITask::loop() {
 #endif
 
   if (c != 0 && curr) {
-    curr->handleInput(c);
+    if (!_inputOverlay) curr->handleInput(c);
+    if (home) static_cast<HomeScreen*>(home)->cancelReaction();
     _auto_off = millis() + wolfAutoOffMs();
-    _next_refresh = 100;
+    _next_refresh = 0;
   }
 
   userLedHandler();
@@ -2416,21 +2839,20 @@ void UITask::loop() {
 
   if (_display != NULL && _display->isOn()) {
     if (scr_hold) _auto_off = millis() + wolfAutoOffMs();   // после отключения USB погаснет по обычному таймауту
-    if (millis() >= _next_refresh && curr) {
+    if (curr && (!_next_refresh || (int32_t)(millis() - _next_refresh) >= 0)) {
       updateDayNightContrast();
       _display->startFrame();
       int delay_millis = curr->render(*_display);
-      if (millis() < _alert_expiry) {
-        _display->setTextSize(1);
-        int y = _display->height() / 3;
-        int p = _display->height() / 32;
-        _display->setColor(UIColor::popup_bkg);
-        _display->fillRect(p, y, _display->width() - p*2, y);
-        _display->setColor(UIColor::popup_txt);
-        _display->drawRect(p, y, _display->width() - p*2, y);
-        _display->drawTextCentered(_display->width() / 2, y + p*3, _alert);
+      // Keep confirmation text and the real action visible together.
+      const bool dialog = curr == home && static_cast<HomeScreen*>(home)->confirming();
+      _inputOverlay = false;
+      if (_alert_expiry && (int32_t)(_alert_expiry - millis()) > 0 && (!dialog || _sosAlert)) {
+        _inputOverlay = true;
+        cyber::alert(*_display, _alert);
         _next_refresh = _alert_expiry;
       } else {
+        _sosAlert = false;
+        _alert_expiry = 0;
         _next_refresh = millis() + delay_millis;
       }
       _display->endFrame();
@@ -2439,7 +2861,9 @@ void UITask::loop() {
     if (home && ((HomeScreen *)home)->isCoverageWalkActive()) {
       _auto_off = millis() + 20000UL;
     }
-    if (millis() > _auto_off) {
+    if ((int32_t)(millis() - _auto_off) >= 0) {
+      if (home) static_cast<HomeScreen*>(home)->cancelReaction();
+      _inputOverlay = false;
       _display->turnOff();
     }
 #endif
@@ -2477,10 +2901,7 @@ void UITask::loop() {
       {
         if (_display != NULL) {
           _display->startFrame();
-          _display->setTextSize(1);
-          _display->setColor(UIColor::warning_txt);
-          _display->drawTextCentered(_display->width() / 2, 22, "Батарея разряжена!");
-          _display->drawTextCentered(_display->width() / 2, 38, "Ухожу в сон...");
+          cyber::flatBattery(*_display);
           _display->endFrame();
           if (_display->isEink() == false) { delay(3000); }
         }
@@ -2506,16 +2927,18 @@ void UITask::updateDayNightContrast() {
 
 // Menu toggle: restart the auto-sleep timer on enable, drop the auto-sleep/window state on disable
 void UITask::manualBleToggle() {
-  if (isBluetoothEnabled()) {
-    disableBluetooth();
-    ble_auto_slept = false;
-    ble_win_open = false;
-  } else {
-    enableBluetooth();
-    last_ble_activity_ms = millis();
-    ble_auto_slept = false;
-    ble_win_open = false;
-  }
+  setProfileBle(!isBluetoothEnabled());
+}
+
+void UITask::setProfileBle(bool enabled) {
+  // Reset both timers even if the radio is already in the requested state.
+  ble_auto_slept = false;
+  ble_win_open = false;
+  ble_win_until_ms = ble_win_next_ms = 0;
+  last_ble_activity_ms = millis();
+  if (enabled == isBluetoothEnabled()) return;
+  if (enabled) enableBluetooth();
+  else disableBluetooth();
 }
 
 void UITask::wakeBleIfAutoSlept() {

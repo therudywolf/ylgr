@@ -58,7 +58,9 @@ class UITask : public AbstractUITask {
   unsigned long _next_refresh, _auto_off;
   NodePrefs* _node_prefs;
   char _alert[80];
-  unsigned long _alert_expiry;
+  unsigned long _alert_expiry = 0;
+  bool _sosAlert = false, _inputOverlay = false;
+  void incomingNotice(const char* label, bool mention);
   int _msgcount;
   int _dm_unread = 0;
   int _tag_unread = 0;
@@ -79,7 +81,7 @@ class UITask : public AbstractUITask {
 #endif
 
   UIScreen* splash;
-  UIScreen* home;
+  UIScreen* home = nullptr;
   UIScreen* msg_preview;
   UIScreen* curr;
 
@@ -110,13 +112,22 @@ public:
   int  getPersonalUnread() const { return _dm_unread + _tag_unread; }
   int  getDmUnread() const { return _dm_unread; }
   int  getTagUnread() const { return _tag_unread; }
-  void clearPersonalUnread() { _dm_unread = 0; _tag_unread = 0; }
+  void setPersonalUnread(int dm, int tags) { _dm_unread = dm; _tag_unread = tags; }
+  bool messageVisible() const { return !_alert_expiry || (int32_t)(_alert_expiry - millis()) <= 0; }
   bool isLedAllowedNow() const;
   bool hasDisplay() const { return _display != NULL; }
   NodePrefs* prefs() const { return _node_prefs; }
   bool isDisplayOn() const { return _display != NULL && _display->isOn(); }
   void onWakeFromLightSleepButton();
   void manualBleToggle();
+  void setProfileBle(bool enabled);
+  bool phoneLinked() const { return _interfaceManager->isBluetoothConnected(); }
+  const char* bleLabel() const {
+    if (phoneLinked()) return "СВЯЗЬ";
+    if (ble_win_open) return "ОКНО";
+    if (isBluetoothEnabled()) return "ПОИСК";
+    return ble_auto_slept ? "СОН" : "ВЫКЛ";
+  }
   bool isButtonPressed() const;
 
   bool isBuzzerQuiet() { 
@@ -136,8 +147,9 @@ public:
   void onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) override;
   void onQueueSizeChanged(int offline_queue_size) override;
   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
-  void onContactPathUpdated(const ContactInfo &contact) override;
+  void onProbePath(const ContactInfo &contact, uint32_t tag) override;
   void onControlDataRecv(const mesh::Packet* pkt) override;
+  bool consumeHubCli(const ContactInfo& from, const char* text) override;
   void onACKRecv(uint32_t ack_crc) override;
   void onSosStatus(uint8_t acked, uint8_t total, bool done) override;
   void onTraceRecv(mesh::Packet *pkt, uint32_t tag, uint32_t auth_code, uint8_t flags,

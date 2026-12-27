@@ -1,0 +1,2254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:20:52 +0300
+Subject: [PATCH] Ylgr v8.4.6: pin reply targets and isolate ACK, SOS and hub
+ requests
+
+---
+ examples/companion_radio/MyMesh.cpp           | 313 +++++---------
+ examples/companion_radio/MyMesh.h             |  69 ++--
+ examples/companion_radio/YlgrDelivery.h       | 176 ++++++++
+ examples/companion_radio/YlgrPendingRequest.h |  63 +++
+ examples/companion_radio/YlgrSos.h            | 102 +++++
+ examples/companion_radio/ui-new/UITask.cpp    | 385 ++++++++++--------
+ examples/companion_radio/ui-new/UITask.h      |   1 +
+ src/helpers/BaseChatMesh.cpp                  |   4 +
+ src/helpers/BaseChatMesh.h                    |   2 +
+ .../test_empty_contact_slots.cpp              |  28 ++
+ test/test_ylgr_delivery/test_delivery.cpp     | 151 +++++++
+ .../test_ylgr_requests/test_ylgr_requests.cpp |  92 +++++
+ test/test_ylgr_sos/test_main.cpp              | 159 ++++++++
+ variants/heltec_v4/platformio.ini             |   2 +-
+ 14 files changed, 1132 insertions(+), 415 deletions(-)
+ create mode 100644 examples/companion_radio/YlgrDelivery.h
+ create mode 100644 examples/companion_radio/YlgrPendingRequest.h
+ create mode 100644 examples/companion_radio/YlgrSos.h
+ create mode 100644 test/test_ylgr_delivery/test_delivery.cpp
+ create mode 100644 test/test_ylgr_requests/test_ylgr_requests.cpp
+ create mode 100644 test/test_ylgr_sos/test_main.cpp
+
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index cdf55c70..9255efc3 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -421,31 +421,26 @@ void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
+   dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+ }
+ 
+-ContactInfo*  MyMesh::processAck(const uint8_t *data) {
+-  if (_sos_active) {
+-    uint32_t sos_ack;
+-    memcpy(&sos_ack, data, 4);
+-    sosOnAck(sos_ack);
+-  }
+-  if (_listener) {
+-    uint32_t ack_crc;
+-    memcpy(&ack_crc, data, 4);
+-    _listener->onACKRecv(ack_crc);
+-  }
+-  // see if matches any in a table
+-  for (int i = 0; i < EXPECTED_ACK_TABLE_SIZE; i++) {
+-    if (memcmp(data, &expected_ack_table[i].ack, 4) == 0) { // got an ACK from recipient
+-      out_frame[0] = PUSH_CODE_SEND_CONFIRMED;
+-      memcpy(&out_frame[1], data, 4);
+-      uint32_t trip_time = _ms->getMillis() - expected_ack_table[i].msg_sent;
+-      memcpy(&out_frame[5], &trip_time, 4);
+-      _serial->writeFrame(out_frame, 9);
+-
+-      // NOTE: the same ACK can be received multiple times!
+-      expected_ack_table[i].ack = 0; // clear expected hash, now that we have received ACK
+-      return expected_ack_table[i].contact;
+-    }
+-  }
++ContactInfo* MyMesh::processAck(const uint8_t* data) {
++  uint32_t token;
++  memcpy(&token, data, sizeof(token));
++  if (!token) return nullptr;
++
++  uint32_t rtt = 0;
++  const uint32_t now = _ms->getMillis();
++  const uint8_t* local = pager_acks.take(token, now, rtt);
++  const uint8_t* phone = phone_acks.take(token, now, rtt);
++  if (phone && local) return nullptr; // never attribute an ambiguous ACK
++  if (!phone && _sos.active()) sosOnAck(token);
++  if (local && _listener) _listener->onACKRecv(token);
++  if (phone) {
++    out_frame[0] = PUSH_CODE_SEND_CONFIRMED;
++    memcpy(out_frame + 1, data, 4);
++    memcpy(out_frame + 5, &rtt, 4);
++    _serial->writeFrame(out_frame, 9);
++  }
++  // The slot may have been deleted, moved or reused since transmission.
++  if (phone || local) return lookupContactByPubKey(phone ? phone : local, PUB_KEY_SIZE);
+   return checkConnectionsAck(data);
+ }
+ 
+@@ -545,6 +540,7 @@ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t
+ 
+ void MyMesh::onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text) {
+   markConnectionActive(from); // in case this is from a server, and we have a connection
++  if (_listener && _listener->consumeHubCli(from, text)) return;
+   queueMessage(from, TXT_TYPE_CLI_DATA, pkt, sender_timestamp, NULL, 0, text);
+ }
+ 
+@@ -602,10 +598,8 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
+   }
+   if (_listener) {
+     // Get the channel name from the channel index
+-    ChannelDetails channel_details;
+-    if (!getChannel(channel_idx, channel_details)) {
+-      strcpy(channel_details.name, "Unknown");
+-    }
++    ChannelDetails channel_details{};
++    if (!getChannel(channel_idx, channel_details)) return;
+     _listener->onChannelMessageRecv(pkt, channel_details, text);
+     _listener->onQueueSizeChanged(offline_queue_len);
+   }
+@@ -701,20 +695,19 @@ uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_tim
+ }
+ 
+ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, uint8_t len) {
++  if (len < 4) return;
+   uint32_t tag;
+   memcpy(&tag, data, 4);
++  auto matched = pending_phone.take(contact.id.pub_key, tag, data, len, millis());
+ 
+-  if (pending_login && memcmp(&pending_login, contact.id.pub_key, 4) == 0) { // check for login response
+-    // yes, is response to pending sendLogin()
+-    pending_login = 0;
+-
++  if (matched == YlgrPendingRequest::Login) {
+     int i = 0;
+     if (memcmp(&data[4], "OK", 2) == 0) { // legacy Repeater login OK response
+       out_frame[i++] = PUSH_CODE_LOGIN_SUCCESS;
+       out_frame[i++] = 0; // legacy: is_admin = false
+       memcpy(&out_frame[i], contact.id.pub_key, 6);
+       i += 6;                                     // pub_key_prefix
+-    } else if (data[4] == RESP_SERVER_LOGIN_OK) { // new login response
++    } else { // validated 13-byte RESP_SERVER_LOGIN_OK
+       uint16_t keep_alive_secs = ((uint16_t)data[5]) * 16;
+       if (keep_alive_secs > 0) {
+         startConnection(contact, keep_alive_secs);
+@@ -727,20 +720,9 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data,
+       i += 4; // NEW: include server timestamp
+       out_frame[i++] = data[7]; // NEW (v7): ACL permissions
+       out_frame[i++] = data[12]; // FIRMWARE_VER_LEVEL
+-    } else {
+-      out_frame[i++] = PUSH_CODE_LOGIN_FAIL;
+-      out_frame[i++] = 0; // reserved
+-      memcpy(&out_frame[i], contact.id.pub_key, 6);
+-      i += 6; // pub_key_prefix
+     }
+     _serial->writeFrame(out_frame, i);
+-  } else if (len > 4 && // check for status response
+-             pending_status &&
+-             memcmp(&pending_status, contact.id.pub_key, 4) == 0 // legacy matching scheme
+-                                                                 // FUTURE: tag == pending_status
+-  ) {
+-    pending_status = 0;
+-
++  } else if (matched == YlgrPendingRequest::Status) {
+     int i = 0;
+     out_frame[i++] = PUSH_CODE_STATUS_RESPONSE;
+     out_frame[i++] = 0; // reserved
+@@ -749,9 +731,7 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data,
+     memcpy(&out_frame[i], &data[4], len - 4);
+     i += (len - 4);
+     _serial->writeFrame(out_frame, i);
+-  } else if (len > 4 && tag == pending_telemetry) {  // check for matching response tag
+-    pending_telemetry = 0;
+-
++  } else if (matched == YlgrPendingRequest::Telemetry) {
+     int i = 0;
+     out_frame[i++] = PUSH_CODE_TELEMETRY_RESPONSE;
+     out_frame[i++] = 0; // reserved
+@@ -760,9 +740,7 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data,
+     memcpy(&out_frame[i], &data[4], len - 4);
+     i += (len - 4);
+     _serial->writeFrame(out_frame, i);
+-  } else if (len > 4 && tag == pending_req) {  // check for matching response tag
+-    pending_req = 0;
+-
++  } else if (matched == YlgrPendingRequest::Binary) {
+     int i = 0;
+     out_frame[i++] = PUSH_CODE_BINARY_RESPONSE;
+     out_frame[i++] = 0; // reserved
+@@ -794,9 +772,7 @@ bool MyMesh::onContactPathRecv(ContactInfo& contact, uint8_t* in_path, uint8_t i
+     uint32_t tag;
+     memcpy(&tag, extra, 4);
+ 
+-    if (tag == pending_discovery) {  // check for matching response tag)
+-      pending_discovery = 0;
+-
++    if (pending_phone.take(contact.id.pub_key, tag, extra, extra_len, millis(), true) == YlgrPendingRequest::Discovery) {
+       if (!mesh::Packet::isValidPathLen(in_path_len) || !mesh::Packet::isValidPathLen(out_path_len)) {
+         MESH_DEBUG_PRINTLN("onContactPathRecv, invalid path sizes: %d, %d", in_path_len, out_path_len);
+       } else {
+@@ -918,15 +894,8 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
+   cli_command[0] = 0;
+   offline_queue_len = 0;
+   app_target_ver = 0;
+-  clearPendingReqs();
+-  next_ack_idx = 0;
+   sign_data = NULL;
+   dirty_contacts_expiry = 0;
+-  memset(_sos_targets, 0, sizeof(_sos_targets));
+-  _sos_dm_text[0] = 0;
+-  _sos_n = _sos_round = _sos_pa_prev = 0;
+-  _sos_active = _sos_pa_forced = false;
+-  _sos_next_ms = _sos_pa_deadline = 0;
+   memset(advert_paths, 0, sizeof(advert_paths));
+   memset(send_scope.key, 0, sizeof(send_scope.key));
+   send_unscoped = false;
+@@ -1166,7 +1135,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     i += 4;
+     uint8_t *pub_key_prefix = &cmd_frame[i];
+     i += 6;
+-    ContactInfo *recipient = lookupContactByPubKey(pub_key_prefix, 6);
++    ContactInfo *recipient = resolvePeer(pub_key_prefix, 6);
+     if (recipient && (txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_CLI_DATA || txt_type == TXT_TYPE_CLI_COMMAND)) {
+       char *text = (char *)&cmd_frame[i];
+       int tlen = len - i;
+@@ -1179,23 +1148,17 @@ void MyMesh::handleCmdFrame(size_t len) {
+         result = sendCommandData(*recipient, msg_timestamp, attempt, txt_type, text, est_timeout);
+         expected_ack = 0; // no Ack expected
+       } else {
++        result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
+         #ifdef HELTEC_LORA_V4
+-        if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
+-          board.setTempTxBoost(true); // Smart Adaptive Auto-PA: boost retries & weak-SNR contacts to 28dBm
++        if (result != MSG_SEND_FAILED && (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key))) {
++          board.setTempTxBoost(true);
+         }
+         #endif
+-        result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
+       }
+-      // TODO: add expected ACK to table
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        if (expected_ack) {
+-          expected_ack_table[next_ack_idx].msg_sent = _ms->getMillis(); // add to circular table
+-          expected_ack_table[next_ack_idx].ack = expected_ack;
+-          expected_ack_table[next_ack_idx].contact = recipient;
+-          next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
+-        }
++        phone_acks.record(expected_ack, _ms->getMillis(), recipient->id.pub_key);
+ 
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+@@ -1620,11 +1583,10 @@ void MyMesh::handleCmdFrame(size_t len) {
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        clearPendingReqs();
+-        memcpy(&pending_login, recipient->id.pub_key, 4); // match this to onContactResponse()
++        pending_phone.begin(YlgrPendingRequest::Login, recipient->id.pub_key, 0, millis(), est_timeout);
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+-        memcpy(&out_frame[2], &pending_login, 4);
++        memcpy(&out_frame[2], recipient->id.pub_key, 4);
+         memcpy(&out_frame[6], &est_timeout, 4);
+         _serial->writeFrame(out_frame, 10);
+       }
+@@ -1651,8 +1613,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        clearPendingReqs();
+-        pending_req = tag; // match this to onContactResponse()
++        pending_phone.begin(YlgrPendingRequest::Binary, recipient->id.pub_key, tag, millis(), est_timeout);
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+         memcpy(&out_frame[2], &tag, 4);
+@@ -1671,9 +1632,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        clearPendingReqs();
+-        // FUTURE:  pending_status = tag;  // match this in onContactResponse()
+-        memcpy(&pending_status, recipient->id.pub_key, 4); // legacy matching scheme
++        pending_phone.begin(YlgrPendingRequest::Status, recipient->id.pub_key, tag, millis(), est_timeout);
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+         memcpy(&out_frame[2], &tag, 4);
+@@ -1701,8 +1660,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        clearPendingReqs();
+-        pending_discovery = tag; // match this in onContactResponse()
++        pending_phone.begin(YlgrPendingRequest::Discovery, recipient->id.pub_key, tag, millis(), est_timeout);
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+         memcpy(&out_frame[2], &tag, 4);
+@@ -1721,8 +1679,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        clearPendingReqs();
+-        pending_telemetry = tag; // match this in onContactResponse()
++        pending_phone.begin(YlgrPendingRequest::Telemetry, recipient->id.pub_key, tag, millis(), est_timeout);
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+         memcpy(&out_frame[2], &tag, 4);
+@@ -1762,8 +1719,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        clearPendingReqs();
+-        pending_req = tag; // match this in onContactResponse()
++        pending_phone.begin(YlgrPendingRequest::Binary, recipient->id.pub_key, tag, millis(), est_timeout);
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+         memcpy(&out_frame[2], &tag, 4);
+@@ -2467,7 +2423,7 @@ void MyMesh::loop() {
+     dirty_contacts_expiry = 0;
+   }
+ 
+-  if (_sos_active || _sos_pa_forced) sosLoop();
++  if (isSosActive()) sosLoop();
+ }
+ 
+ bool MyMesh::advert() {
+@@ -2496,15 +2452,25 @@ bool MyMesh::advertFlood() {
+   return true;
+ }
+ 
++ContactInfo* MyMesh::resolvePeer(const uint8_t* key, size_t length) {
++  if (!key || (length != 6 && length != PUB_KEY_SIZE)) return nullptr;
++  if (length == PUB_KEY_SIZE) return lookupContactByPubKey(key, PUB_KEY_SIZE);
++  ContactsIterator it = startContactsIterator();
++  ContactInfo entry;
++  ContactInfo* match = nullptr;
++  while (it.hasNext(this, entry)) {
++    if (entry.isEmptySlot() || memcmp(entry.id.pub_key, key, length) != 0) continue;
++    if (match) return nullptr;
++    match = lookupContactByPubKey(entry.id.pub_key, PUB_KEY_SIZE);
++  }
++  return match;
++}
++
+ bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, uint8_t attempt,
+-                                  uint32_t& out_ack, uint32_t& out_timeout_ms) {
+-  ContactInfo* recipient = lookupContactByPubKey(pub_prefix, 6);
++                                  uint32_t& out_ack, uint32_t& out_timeout_ms, size_t key_len) {
++  out_ack = out_timeout_ms = 0;
++  ContactInfo* recipient = resolvePeer(pub_prefix, key_len);
+   if (!recipient) return false;
+-#ifdef HELTEC_LORA_V4
+-  if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
+-    board.setTempTxBoost(true);  // Smart Adaptive Auto-PA: boost retries & weak-SNR contacts to 28 dBm
+-  }
+-#endif
+   uint8_t saved_path = recipient->out_path_len;
+   if (attempt > 0 && saved_path != OUT_PATH_UNKNOWN) {
+     recipient->out_path_len = OUT_PATH_UNKNOWN;  // Flood fallback on retry around dead hops
+@@ -2513,28 +2479,27 @@ bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, u
+   int res = sendMessage(*recipient, ts, attempt, text, out_ack, out_timeout_ms);
+   recipient->out_path_len = saved_path;
+   if (res == MSG_SEND_FAILED) return false;
+-  if (out_ack) {
+-    expected_ack_table[next_ack_idx].msg_sent = _ms->getMillis();
+-    expected_ack_table[next_ack_idx].ack = out_ack;
+-    expected_ack_table[next_ack_idx].contact = recipient;
+-    next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
++  pager_acks.record(out_ack, _ms->getMillis(), recipient->id.pub_key);
++#ifdef HELTEC_LORA_V4
++  if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
++    board.setTempTxBoost(true);
+   }
++#endif
+   return true;
+ }
+ 
+-bool MyMesh::sendHubCliCommand(const uint8_t* pub_prefix, const char* cmd) {
+-  ContactInfo* recipient = lookupContactByPubKey(pub_prefix, 6);
++bool MyMesh::sendHubCliCommand(const uint8_t* key, const char* cmd) {
++  ContactInfo* recipient = resolvePeer(key, PUB_KEY_SIZE);
+   if (!recipient || !cmd || !cmd[0]) return false;
+-#ifdef HELTEC_LORA_V4
+-  if (shouldAutoBoostFor(recipient->id.pub_key)) {
+-    board.setTempTxBoost(true);
+-  }
+-#endif
+-  uint32_t est_timeout = 0;
+   uint32_t ts = getRTCClock()->getCurrentTimeUnique();
++  uint32_t est_timeout = 0;
+   // TXT_TYPE_CLI_DATA (1), as the MeshCore app sends remote CLI: the hub (VBart MeshCoreTel, older MeshCore base) accepts
+   // only PLAIN/CLI_DATA from admins and silently drops TXT_TYPE_CLI_COMMAND (3), so the pager's hub menu never got a reply.
+-  return sendCommandData(*recipient, ts, 0, TXT_TYPE_CLI_DATA, cmd, est_timeout) != MSG_SEND_FAILED;
++  if (sendCommandData(*recipient, ts, 0, TXT_TYPE_CLI_DATA, cmd, est_timeout) == MSG_SEND_FAILED) return false;
++#ifdef HELTEC_LORA_V4
++  if (shouldAutoBoostFor(recipient->id.pub_key)) board.setTempTxBoost(true);
++#endif
++  return true;
+ }
+ 
+ void MyMesh::recordContactSnr(const uint8_t* pub_prefix, float snr) {
+@@ -2660,120 +2625,62 @@ void MyMesh::applyMowProfile() {
+ }
+ 
+ // ---- SOS session ----
+-#define SOS_ROUND_MS      30000UL   // pause between rounds; also the wait after the last round
+-#define SOS_PA_MAX_MS    150000UL   // hard cap for the forced Turbo PA
+-
+-void MyMesh::sosSendRound(uint8_t round, int& queued) {
+-  for (uint8_t i = 0; i < _sos_n; i++) {
+-    SosTarget& t = _sos_targets[i];
+-    if (t.acked) continue;
+-    uint32_t ack = 0, timeout_ms = 0;
+-    // attempt = round: retries go flood and boosted, like the UI retry in sendTrackedDirectMsg()
+-    if (sendTrackedDirectMsg(t.prefix, _sos_dm_text, round, ack, timeout_ms)) {
+-      t.acks[round] = ack;   // keep every attempt's ACK: a late ACK of an earlier attempt still counts
+-      queued++;
+-    }
+-  }
++int MyMesh::sosSendRound(uint32_t now) {
++  return _sos.sendRound(now, [this](const uint8_t* key, uint8_t round, uint32_t& ack) {
++    uint32_t timeout_ms = 0;
++    return sendTrackedDirectMsg(key, _sos_dm_text, round, ack, timeout_ms, PUB_KEY_SIZE);
++  });
+ }
+ 
+ void MyMesh::sosOnAck(uint32_t ack) {
+-  if (ack == 0) return;
+-  for (uint8_t i = 0; i < _sos_n; i++) {
+-    SosTarget& t = _sos_targets[i];
+-    if (t.acked) continue;
+-    for (uint8_t r = 0; r < SOS_MAX_ROUNDS; r++) {
+-      if (t.acks[r] == ack) {
+-        t.acked = true;
+-        uint8_t acked = 0;
+-        for (uint8_t k = 0; k < _sos_n; k++) if (_sos_targets[k].acked) acked++;
+-        if (acked >= _sos_n) {
+-          sosEnd();   // reports done=true
+-        } else if (_listener) {
+-          _listener->onSosStatus(acked, _sos_n, false);
+-        }
+-        return;
+-      }
+-    }
++  if (_sos.takeAck(ack, _ms->getMillis()) && _listener) {
++    _listener->onSosStatus(_sos.acked(), _sos.total(), !_sos.active());
+   }
+ }
+ 
+-void MyMesh::sosEnd() {
+-  if (!_sos_active) return;
+-  _sos_active = false;
+-  uint8_t acked = 0;
+-  for (uint8_t k = 0; k < _sos_n; k++) if (_sos_targets[k].acked) acked++;
+-  if (_listener) _listener->onSosStatus(acked, _sos_n, true);
+-}
+-
+-void MyMesh::sosRestorePa() {
+-  _sos_pa_forced = false;
++void MyMesh::sosLoop() {
++  const uint32_t now = _ms->getMillis();
++  if (_sos.finishIfExpired(now)) {
++    if (_listener) _listener->onSosStatus(_sos.acked(), _sos.total(), true);
++  } else if (_sos.active()) {
++    sosSendRound(now);
++  }
++  // The dispatcher removes a packet from the queue before TX completes.
++  const bool idle = _mgr->getOutboundTotal() == 0 && _radio->isInRecvMode();
+ #ifdef HELTEC_LORA_V4
+-  // If the user changed the PA setting meanwhile, their choice is already applied: do not override it
+-  if (_prefs.radio_fem_txgain == _sos_pa_prev) {
+-    board.setTxPaRuntime(_sos_pa_prev != 0);
+-  }
++  if (_sos.restoreEco(now, idle, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(false);
++#else
++  _sos.restoreEco(now, idle, true);
+ #endif
+ }
+ 
+-void MyMesh::sosLoop() {
+-  if (_sos_active && millisHasNowPassed(_sos_next_ms)) {
+-    if (_sos_round < SOS_MAX_ROUNDS) {
+-      int queued = 0;
+-      sosSendRound(_sos_round, queued);
+-      _sos_round++;
+-      _sos_next_ms = futureMillis(SOS_ROUND_MS);
+-    } else {
+-      sosEnd();   // waited SOS_ROUND_MS after the last round
+-    }
+-  }
+-  if (_sos_pa_forced && ((!_sos_active && _mgr->getOutboundTotal() == 0) || millisHasNowPassed(_sos_pa_deadline))) {
+-    sosRestorePa();
+-  }
+-}
+-
+ int MyMesh::sendSos() {
+-  // Channel text gets "name: " from sendGroupMessage(); the DM has no sender prefix, so it carries the name itself
++  if (!_sos.prepare()) return -1;
++
++  // Channel text gets "name: " from sendGroupMessage(); the DM carries the name itself.
+   const char* chan_text = "SOS! нужна помощь";
+   snprintf(_sos_dm_text, sizeof(_sos_dm_text), "SOS! %s: нужна помощь", _prefs.node_name);
+ 
+-#ifdef HELTEC_LORA_V4
+-  // Force Turbo PA for the whole session (runtime only, prefs untouched); remember the previous mode
+-  if (!_sos_pa_forced && !_prefs.radio_fem_txgain) {
+-    _sos_pa_prev = _prefs.radio_fem_txgain;
+-    board.setTxPaRuntime(true);
+-    _sos_pa_forced = true;
+-  }
+-  if (_sos_pa_forced) _sos_pa_deadline = futureMillis(SOS_PA_MAX_MS);
+-#endif
+-
+-  // restart: drop the previous session without reporting
+-  _sos_active = false;
+-  memset(_sos_targets, 0, sizeof(_sos_targets));
+-  _sos_n = 0;
+-  _sos_round = 0;
+-
+-  int sent = 0;
+-  if (sendQuickChannelMsg(0, chan_text)) sent++;
+-
+-  // BaseChatMesh keeps MAX_ANON_CONTACTS reserved slots at the start of contacts[]: use the iterator, skip empty ones
+   ContactsIterator it = startContactsIterator();
+   ContactInfo ci;
+-  while (_sos_n < SOS_MAX_TARGETS && it.hasNext(this, ci)) {
++  while (_sos.total() < YlgrSos::MaxTargets && it.hasNext(this, ci)) {
+     if (ci.isEmptySlot() || !ci.isFav() || ci.type != ADV_TYPE_CHAT) continue;
+-    memcpy(_sos_targets[_sos_n].prefix, ci.id.pub_key, 6);
+-    _sos_n++;
++    _sos.addTarget(ci.id.pub_key);
+   }
+ 
+-  if (_sos_n == 0) {
+-    if (_listener) _listener->onSosStatus(0, 0, true);
+-    return sent;
++  // The dispatcher starts TX later. Do not force Turbo if there is no work.
++  const bool channel = sendQuickChannelMsg(0, chan_text);
++  const uint32_t now = _ms->getMillis();
++#ifdef HELTEC_LORA_V4
++  if (_sos.begin(now, channel, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(true);
++#else
++  _sos.begin(now, channel, true);
++#endif
++  if (!_sos.active()) {
++    if (channel && _listener) _listener->onSosStatus(0, 0, true);
++    return channel ? 1 : 0;
+   }
+-
+-  sosSendRound(0, sent);
+-  _sos_round = 1;
+-  _sos_active = true;
+-  _sos_next_ms = futureMillis(SOS_ROUND_MS);
+-  return sent;
++  return (channel ? 1 : 0) + sosSendRound(now);
+ }
+ 
+ void MyMesh::flushDirtyContacts() {
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index cadf4fe0..283554ef 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -2,6 +2,7 @@
+ 
+ #include <Arduino.h>
+ #include <Mesh.h>
++#include "YlgrDelivery.h"
+ 
+ /*------------ Frame Protocol --------------*/
+ #define FIRMWARE_VER_CODE 14
+@@ -24,6 +25,8 @@
+ 
+ #include "DataStore.h"
+ #include "NodePrefs.h"
++#include "YlgrPendingRequest.h"
++#include "YlgrSos.h"
+ 
+ #include <RTClib.h>
+ #include <helpers/ArduinoHelpers.h>
+@@ -99,6 +102,7 @@ public:
+       virtual void onControlDataRecv(const mesh::Packet* pkt) { }
+       virtual void onChannelDataRecv(mesh::Packet *pkt, const mesh::GroupChannel &channel, uint16_t data_type,
+                                      const uint8_t *data, size_t data_len) { }
++      virtual bool consumeHubCli(const ContactInfo&, const char*) { return false; }
+       virtual void onACKRecv(uint32_t ack_crc) { }
+       virtual uint8_t onUnhandledRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data,
+                                          uint8_t len, uint8_t *reply) { return 0; /* unknown request type */ }
+@@ -159,6 +163,9 @@ protected:
+   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
+   void onContactPathUpdated(const ContactInfo &contact) override;
+   ContactInfo* processAck(const uint8_t *data) override;
++  bool canTrackAck(uint32_t token) const override {
++    return token && !phone_acks.contains(token) && !pager_acks.contains(token);
++  }
+   void queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packet *pkt, uint32_t sender_timestamp,
+                     const uint8_t *extra, int extra_len, const char *text);
+ 
+@@ -193,10 +200,6 @@ protected:
+   bool onChannelLoaded(uint8_t channel_idx, const ChannelDetails& ch) override { return setChannel(channel_idx, ch); }
+   bool getChannelForSave(uint8_t channel_idx, ChannelDetails& ch) override { return getChannel(channel_idx, ch); }
+ 
+-  void clearPendingReqs() {
+-    pending_login = pending_status = pending_telemetry = pending_discovery = pending_req = 0;
+-  }
+-
+ public:
+   void savePrefs() {
+     _prefs.node_lat = sensors.node_lat;
+@@ -220,38 +223,42 @@ public:
+   bool hasPendingWork() const;
+   void flushDirtyContacts();
+ 
++  // A short identifier is usable only when exactly one current contact matches.
++  ContactInfo* resolvePeer(const uint8_t* key, size_t length);
++
+   // Trigger a direct LoRa Repeater status ping from UI (reply routed via Listener::onUnhandledResponse)
+   bool requestRepeaterStatus(const uint8_t* pub_prefix, size_t prefix_len, uint32_t& tag) {
+-    ContactInfo* recipient = lookupContactByPubKey(pub_prefix, prefix_len);
++    ContactInfo* recipient = resolvePeer(pub_prefix, prefix_len);
+     if (!recipient) return false;
+     uint32_t est_timeout = 0;
+     return sendRequest(*recipient, REQ_TYPE_GET_STATUS, tag, est_timeout) != MSG_SEND_FAILED;
+   }
+ 
+-  // Send a Quick Reply directly to a contact (by 6-byte pubkey prefix) or fallback to channel 0
++  // Never fall back to a public channel for an unresolved direct recipient.
+   bool sendQuickDirectMsg(const uint8_t* pub_prefix, const char* text) {
+     uint32_t ack = 0, timeout_ms = 0;
+     return sendTrackedDirectMsg(pub_prefix, text, 0, ack, timeout_ms);
+   }
+ 
+   bool sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, uint8_t attempt,
+-                            uint32_t& out_ack, uint32_t& out_timeout_ms);
+-  bool sendHubCliCommand(const uint8_t* pub_prefix, const char* cmd);
++                            uint32_t& out_ack, uint32_t& out_timeout_ms, size_t key_len = 6);
++  bool sendHubCliCommand(const uint8_t* key, const char* cmd);
+   bool sendNodeTraceOrProbe(const uint8_t* pub_prefix, size_t prefix_len,
+                             uint32_t& out_tag, bool& out_is_direct_trace);
+   bool resetContactPath(const uint8_t* pub_prefix, size_t prefix_len = 6);
+   void applyMowProfile();   // MeshCoreTel RU/MOW preset: 868.731 / 62.5 / SF7 / CR7, 2-byte path hash, UTC+3
+   // SOS session: channel 0 once + DMs to up to 3 favourite chat contacts, resent in up to 2 more rounds ~30 s apart
+   // to targets without an ACK; Turbo PA forced for the session. Progress via Listener::onSosStatus().
+-  // Returns messages queued in this call; calling it again restarts the session.
++  // Returns -1 if busy, otherwise messages queued now. Zero may still leave DM retries pending.
+   int sendSos();
+-  bool isSosActive() const { return _sos_active || _sos_pa_forced; }   // session or forced Turbo still running
++  bool isSosActive() const { return _sos.busy(); }
++  const YlgrSos& sosSession() const { return _sos; }
+   void recordContactSnr(const uint8_t* pub_prefix, float snr);
+   bool shouldAutoBoostFor(const uint8_t* pub_prefix) const;
+ 
+   bool sendQuickChannelMsg(uint8_t channel_idx, const char* text) {
+     ChannelDetails channel;
+-    if (!getChannel(channel_idx, channel)) return false;
++    if (!getChannel(channel_idx, channel) || !channel.name[0]) return false;
+     uint32_t ts = getRTCClock()->getCurrentTimeUnique();
+     return sendGroupMessage(ts, channel.channel, _prefs.node_name, text, strlen(text));
+   }
+@@ -282,10 +289,7 @@ private:
+ 
+   DataStore* _store;
+   NodePrefs _prefs;
+-  uint32_t pending_login;
+-  uint32_t pending_status;
+-  uint32_t pending_telemetry, pending_discovery;   // pending _TELEMETRY_REQ
+-  uint32_t pending_req;   // pending _BINARY_REQ
++  YlgrPendingRequest pending_phone;
+   BaseSerialInterface *_serial;
+   Listener* _listener;
+ 
+@@ -326,36 +330,13 @@ private:
+   int offline_queue_len;
+   Frame offline_queue[OFFLINE_QUEUE_SIZE];
+ 
+-  struct AckTableEntry {
+-    unsigned long msg_sent;
+-    uint32_t ack;
+-    ContactInfo* contact;
+-  };
+-  #define EXPECTED_ACK_TABLE_SIZE 8
+-  AckTableEntry expected_ack_table[EXPECTED_ACK_TABLE_SIZE]; // circular table
+-  int next_ack_idx;
+-
+-  // SOS session state (fixed size, idle cost is one bool check in loop())
+-  #define SOS_MAX_TARGETS 3
+-  #define SOS_MAX_ROUNDS  3        // initial send + 2 resends
+-  struct SosTarget {
+-    uint8_t prefix[6];
+-    uint32_t acks[SOS_MAX_ROUNDS];   // expected ACK of each attempt (0 = none)
+-    bool acked;
+-  };
+-  SosTarget _sos_targets[SOS_MAX_TARGETS];
+-  char _sos_dm_text[80];
+-  uint8_t _sos_n;                 // number of DM targets
+-  uint8_t _sos_round;             // rounds sent so far
+-  bool _sos_active;               // session running (resends / waiting for ACKs)
+-  unsigned long _sos_next_ms;     // when to run the next round / end the session
+-  bool _sos_pa_forced;            // we switched the PA to Turbo and must restore it
+-  uint8_t _sos_pa_prev;           // radio_fem_txgain before forcing
+-  unsigned long _sos_pa_deadline; // hard cap for the forced Turbo
+-  void sosSendRound(uint8_t round, int& queued);
++  ylgr::AckLedger<8> phone_acks;
++  ylgr::AckLedger<12> pager_acks;  // 3 x 3 SOS attempts plus a DM and its retry
++
++  YlgrSos _sos;
++  char _sos_dm_text[80] = {};
++  int sosSendRound(uint32_t now);
+   void sosLoop();
+-  void sosEnd();
+-  void sosRestorePa();
+   void sosOnAck(uint32_t ack);
+ 
+   #define ADVERT_PATH_TABLE_SIZE   16
+diff --git a/examples/companion_radio/YlgrDelivery.h b/examples/companion_radio/YlgrDelivery.h
+new file mode 100644
+index 00000000..eb79d6cd
+--- /dev/null
++++ b/examples/companion_radio/YlgrDelivery.h
+@@ -0,0 +1,176 @@
++#pragma once
++
++#include <MeshCore.h>
++#include <string.h>
++
++namespace ylgr {
++
++// Both the initial transmission and its single retry can be acknowledged.
++// The value zero is reserved for the absence of an expected token.
++struct AckWindow {
++  enum State { Idle, Waiting, Retry, Late, Delivered, Missing };
++  State state = Idle;
++  uint32_t first = 0, second = 0, started = 0, sent = 0, timeout = 0;
++  uint32_t rtt = 0, done = 0;
++
++  bool busy() const { return state == Waiting || state == Retry || state == Late; }
++
++  bool begin(uint32_t token, uint32_t now, uint32_t estimate) {
++    if (busy()) return false;
++    first = token;
++    second = 0;
++    started = sent = now;
++    timeout = estimate > 2500 ? estimate : 6000;
++    rtt = 0;
++    state = token ? Waiting : Missing;
++    done = now;
++    return true;
++  }
++
++  bool expired(uint32_t now) const { return busy() && now - sent >= timeout; }
++
++  void retried(uint32_t token, uint32_t now, uint32_t estimate) {
++    second = token;
++    state = token ? Retry : Late;  // enqueue failed: keep listening for the first ACK
++    sent = now;
++    timeout = estimate > 3000 ? estimate : 7000;
++  }
++
++  void finish(uint32_t now) {
++    state = Missing;
++    done = now;
++    first = second = 0;
++  }
++
++  bool receive(uint32_t token, uint32_t now) {
++    if (!busy() || !token || (token != first && token != second)) return false;
++    if (state != Waiting && expired(now)) {
++      finish(now);
++      return false;
++    }
++    state = Delivered;
++    rtt = now - started;
++    done = now;
++    first = second = 0;
++    return true;
++  }
++};
++
++// Store identities rather than pointers into mutable slots. Keep independent
++// tables so an SOS with retries cannot evict the phone's outstanding sends.
++template<size_t N>
++class AckLedger {
++  struct Entry {
++    uint32_t token, at;
++    uint8_t key[PUB_KEY_SIZE];
++  };
++  Entry entries[N] = {};
++  size_t next = 0;
++public:
++  bool contains(uint32_t token) const {
++    for (const auto& e : entries) if (e.token == token) return true;
++    return false;
++  }
++
++  void record(uint32_t token, uint32_t now, const uint8_t* key) {
++    if (!token) return;
++    Entry& e = entries[next];
++    next = (next + 1) % N;
++    e.token = token;
++    e.at = now;
++    memcpy(e.key, key, sizeof(e.key));
++  }
++  const uint8_t* take(uint32_t token, uint32_t now, uint32_t& elapsed) {
++    if (!token) return nullptr;
++    for (auto& e : entries) {
++      if (e.token != token) continue;
++      e.token = 0;
++      elapsed = now - e.at;
++      return e.key;
++    }
++    return nullptr;
++  }
++};
++
++// Archive v2 may end with one 32-byte binding per entry in chronological
++// order. Older readers ignore the trailer. Never serialize a channel secret.
++struct Binding {
++  uint8_t id[PUB_KEY_SIZE];
++
++  bool present() const {
++    for (uint8_t b : id) if (b) return true;
++    return false;
++  }
++  bool matches(const uint8_t* key) const {
++    return present() && memcmp(id, key, sizeof(id)) == 0;
++  }
++};
++
++struct ReplyTarget {
++  Binding binding = {};
++  bool direct = false;
++  uint8_t slot = 0;
++
++  void select(bool dm, uint8_t index, const Binding& identity) {
++    binding = identity;
++    direct = dm;
++    slot = index;
++  }
++  bool channelMatches(uint8_t index, const Binding& current) const {
++    return !direct && index == slot && binding.matches(current.id);
++  }
++};
++
++struct HubRequest {
++  Binding peer = {};
++  uint32_t started = 0;
++  uint32_t tag = 0;
++  bool pending = false;
++  // Do not feed stale UI responses into the phone's unrelated inbox.
++  struct Recent {
++    uint32_t tag;
++    uint32_t start;
++  } recent[3] = {};
++  uint8_t count = 0;
++
++  void start(const uint8_t* key, uint32_t id, uint32_t now) {
++    if (peer.matches(key)) {
++      recent[2] = recent[1];
++      recent[1] = recent[0];
++      recent[0] = {tag, started};
++      if (count < 3) ++count;
++    } else {
++      count = 0;
++    }
++    memcpy(peer.id, key, sizeof(peer.id));
++    tag = id;
++    started = now;
++    pending = true;
++  }
++  bool owns(const uint8_t* key, uint32_t id, uint32_t now) const {
++    if (!peer.matches(key)) return false;
++    if (tag == id && now - started < 60000) return true;
++    for (uint8_t i = 0; i < count; ++i) {
++      if (id == recent[i].tag && now - recent[i].start < 60000) return true;
++    }
++    return false;
++  }
++  bool accept(const uint8_t* key, uint32_t id, uint32_t now, uint32_t limit) {
++    if (!pending || now - started >= limit || tag != id || !peer.matches(key)) return false;
++    pending = false;
++    return true;
++  }
++};
++
++// The repeater echoes the optional two-character CLI command prefix.
++// Use a non-hex first character to stay outside normal numeric client IDs.
++inline uint16_t cliToken(uint32_t seq) {
++  const char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
++  return (uint16_t)('G' + (seq / 62) % 20) << 8 | alphabet[seq % 62];
++}
++inline uint16_t replyToken(const char* text) {
++  if (!text || !text[0] || !text[1] || text[2] != '|') return 0;
++  return (uint16_t)(uint8_t)text[0] << 8 | (uint8_t)text[1];
++}
++
++} // namespace ylgr
+diff --git a/examples/companion_radio/YlgrPendingRequest.h b/examples/companion_radio/YlgrPendingRequest.h
+new file mode 100644
+index 00000000..698f19f4
+--- /dev/null
++++ b/examples/companion_radio/YlgrPendingRequest.h
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include <MeshCore.h>
++#include <string.h>
++
++// The companion protocol tracks one phone command at a time. UI requests
++// share the RTC tag allocator but must neither replace nor consume this slot.
++class YlgrPendingRequest {
++public:
++  enum Kind : uint8_t { None, Login, Status, Telemetry, Binary, Discovery };
++
++  void begin(Kind kind, const uint8_t* key, uint32_t tag, uint32_t now, uint32_t timeout) {
++    _kind = kind;
++    memcpy(_key, key, sizeof(_key));
++    _tag = tag;
++    _start = now;
++    _timeout = timeout;
++  }
++
++  Kind take(const uint8_t* key, uint32_t tag, const uint8_t* data, uint8_t len,
++            uint32_t now, bool pathDiscovery = false) {
++    if (_kind == None || len <= 4) return None;
++    if (now - _start >= _timeout) {
++      _kind = None;
++      return None;
++    }
++    if ((_kind == Discovery) != pathDiscovery || memcmp(_key, key, sizeof(_key)) != 0) return None;
++    if (_kind == Login) {
++      // Login carries the server clock, not the request tag. The servers
++      // send no response on failure, so an unrelated reply is not a rejection.
++      if (!isLoginSuccess(data, len)) return None;
++    } else if (tag != _tag) {
++      return None;
++    }
++    // A login reply uses the server clock, which can equal the STATUS tag.
++    if (_kind == Status && len < 4 + 52) return None;
++    Kind matched = _kind;
++    _kind = None;
++    return matched;
++  }
++
++private:
++  static bool isLoginSuccess(const uint8_t* data, uint8_t len) {
++    uint8_t used;
++    if (len >= 6 && memcmp(data + 4, "OK", 2) == 0) {
++      used = 6;  // legacy repeater
++    } else if (len >= 13 && data[4] == 0 && data[6] <= 2) {
++      used = 13; // RESP_SERVER_LOGIN_OK, including room guest mode and firmware level
++    } else {
++      return false;
++    }
++    // A PATH wrapper changes the alignment, leaving 0..15 bytes of zero padding.
++    if (len - used >= CIPHER_BLOCK_SIZE) return false;
++    while (used < len) {
++      if (data[used++] != 0) return false;
++    }
++    return true;
++  }
++
++  Kind _kind = None;
++  uint8_t _key[PUB_KEY_SIZE];
++  uint32_t _tag, _start, _timeout;
++};
+diff --git a/examples/companion_radio/YlgrSos.h b/examples/companion_radio/YlgrSos.h
+new file mode 100644
+index 00000000..2011e4f4
+--- /dev/null
++++ b/examples/companion_radio/YlgrSos.h
+@@ -0,0 +1,102 @@
++#pragma once
++
++#include <MeshCore.h>
++#include <string.h>
++
++// Keep each recipient and all its ACKs until the last reply window closes.
++class YlgrSos {
++public:
++  static constexpr uint8_t MaxTargets = 3;
++  static constexpr uint8_t MaxRounds = 3;
++  static constexpr uint32_t RoundMs = 30000;
++  static constexpr uint32_t TurboMs = 150000;
++
++  bool busy() const { return _active || _draining; }
++  bool active() const { return _active; }
++  bool channelQueued() const { return _channel; }
++  bool directQueued() const { return _direct; }
++  uint8_t total() const { return _total; }
++  uint8_t acked() const { return _acked; }
++
++  bool prepare() {
++    if (busy()) return false;
++    *this = YlgrSos();
++    return true;
++  }
++
++  void addTarget(const uint8_t* key) {
++    if (_total < MaxTargets) memcpy(_targets[_total++].key, key, PUB_KEY_SIZE);
++  }
++
++  // Return true only if Turbo needs to be enabled at runtime.
++  bool begin(uint32_t now, bool channelQueued, bool turboEnabled) {
++    _channel = channelQueued;
++    _active = _total != 0;
++    _draining = _active || _channel;
++    _forced = _draining && !turboEnabled;
++    _start = now;
++    return _forced;
++  }
++
++  template<class Send>
++  int sendRound(uint32_t now, Send send) {
++    if (!_active || _round >= MaxRounds || (_round && now - _last < RoundMs)) return 0;
++    int queued = 0;
++    for (uint8_t i = 0; i < _total; ++i) {
++      Target& t = _targets[i];
++      if (t.acked) continue;
++      uint32_t ack = 0;
++      if (send(t.key, _round, ack)) {
++        t.acks[_round] = ack;
++        _direct = true;
++        ++queued;
++      }
++    }
++    _last = now;
++    ++_round;
++    return queued;
++  }
++
++  bool takeAck(uint32_t ack, uint32_t now) {
++    if (!_active || !ack || (_round == MaxRounds && now - _last >= RoundMs)) return false;
++    Target* match = nullptr;
++    for (uint8_t i = 0; i < _total; ++i) {
++      Target& t = _targets[i];
++      for (uint8_t r = 0; r < _round; ++r) {
++        if (t.acks[r] != ack) continue;
++        if (match && match != &t) return false;  // ambiguous across recipients
++        match = &t;
++      }
++    }
++    if (!match || match->acked) return false;
++    match->acked = true;
++    _active = ++_acked < _total;
++    return true;
++  }
++
++  bool finishIfExpired(uint32_t now) {
++    if (!_active || _round != MaxRounds || now - _last < RoundMs) return false;
++    _active = false;
++    return true;
++  }
++
++  // A user who switched to Turbo in the meantime keeps that choice.
++  bool restoreEco(uint32_t now, bool idle, bool turboEnabled) {
++    if (!_draining || ((_active || !idle) && now - _start < TurboMs)) return false;
++    _draining = false;
++    const bool restore = _forced && !turboEnabled;
++    _forced = false;
++    return restore;
++  }
++
++private:
++  struct Target {
++    uint8_t key[PUB_KEY_SIZE];
++    uint32_t acks[MaxRounds];
++    bool acked;
++  };
++  Target _targets[MaxTargets] = {};
++  uint32_t _start = 0, _last = 0;
++  uint8_t _total = 0, _acked = 0, _round = 0;
++  bool _active = false, _draining = false, _forced = false, _channel = false, _direct = false;
++};
+diff --git a/examples/companion_radio/ui-new/UITask.cpp b/examples/companion_radio/ui-new/UITask.cpp
+index 4502660f..8d81dad4 100644
+--- a/examples/companion_radio/ui-new/UITask.cpp
++++ b/examples/companion_radio/ui-new/UITask.cpp
+@@ -320,13 +320,7 @@ class HomeScreen : public UIScreen {
+     SUB_SOS_CFG        // Confirm: send SOS
+   };
+ 
+-  enum OutMsgState {
+-    OUT_IDLE = 0,
+-    OUT_WAIT_ACK,
+-    OUT_RETRY_TURBO,
+-    OUT_DELIVERED,
+-    OUT_NO_ACK
+-  };
++  using Delivery = ylgr::AckWindow;
+ 
+   UITask* _task;
+   mesh::RTCClock* _rtc;
+@@ -350,6 +344,9 @@ class HomeScreen : public UIScreen {
+   };
+   static const int kArchiveMax = 16;
+   ArchiveEntry archive[kArchiveMax];
++  // Optional v2 trailer. Keep the existing entry layout and oldest-first order.
++  static constexpr uint32_t kBindingMagic = 0x59424931UL;
++  ylgr::Binding archive_binding[kArchiveMax] = {};
+   int archive_count = 0;
+   int archive_head = kArchiveMax - 1;
+   int archive_offset = 0;
+@@ -358,26 +355,17 @@ class HomeScreen : public UIScreen {
+ 
+   // Quick message target & Outgoing ACK / Retry tracker
+   int quick_idx = 0;
+-  bool target_is_direct = false;
+-  uint8_t target_pub_prefix[6] = {0};
+-  uint8_t target_channel_idx = 0;
++  ylgr::ReplyTarget target;
+   char target_name[28] = "Контакт";
+ 
+-  OutMsgState out_state = OUT_IDLE;
+-  uint32_t out_expected_ack = 0;
+-  uint32_t out_prev_ack = 0;   // ACK of the first attempt, still valid after the retry replaced out_expected_ack
+-  unsigned long out_sent_ms = 0;
+-  unsigned long out_first_sent_ms = 0;
+-  uint32_t out_timeout_ms = 0;
+-  uint32_t out_rtt_ms = 0;
+-  unsigned long out_done_ms = 0;
+-  uint8_t out_pub_prefix[6] = {0};
++  Delivery outgoing;
++  uint8_t out_key[PUB_KEY_SIZE] = {};
+   char out_target_name[24] = {0};
+   char out_text[48] = {0};
+ 
+   // Contacts picker cache (up to 24 Favourites & recent contacts)
+   struct ContactItem {
+-    uint8_t pub_prefix[6];
++    uint8_t key[PUB_KEY_SIZE];
+     char name[28];
+     uint8_t type;
+     bool is_fav;
+@@ -424,9 +412,8 @@ class HomeScreen : public UIScreen {
+   uint16_t spec_pkts_per_min = 0;
+ 
+   // Hub (kHubPubPrefix) full 52-byte telemetry + Coverage Walk + LoRa Remote CLI
+-  uint32_t hub_req_tag = 0;
+-  unsigned long hub_req_time = 0;
+-  bool hub_waiting = false;
++  ylgr::HubRequest hub_status;
++  bool hub_timed_out = false;
+   bool hub_has_data = false;
+   bool hub_auto_walk = false;
+   unsigned long hub_last_auto_ms = 0;
+@@ -450,8 +437,8 @@ class HomeScreen : public UIScreen {
+ 
+   static const int kHubMenuItems = 9;
+   int hub_menu_idx = 0;
+-  bool hub_cli_waiting = false;
+-  unsigned long hub_cli_sent_ms = 0;
++  ylgr::HubRequest hub_cli;
++  uint32_t cli_sequence = 0;
+   char hub_cli_cmd[32] = {0};
+   char hub_cli_reply[160] = {0};
+   int hub_cli_page = 0;
+@@ -500,7 +487,7 @@ class HomeScreen : public UIScreen {
+       if (ci.type == ADV_TYPE_NONE || ci.name[0] == 0) continue;
+ 
+       ContactItem cand;
+-      memcpy(cand.pub_prefix, ci.id.pub_key, 6);
++      memcpy(cand.key, ci.id.pub_key, sizeof(cand.key));
+       StrHelper::strncpy(cand.name, ci.name, sizeof(cand.name));
+       cand.type = ci.type;
+       cand.is_fav = ci.isFav();
+@@ -551,24 +538,61 @@ class HomeScreen : public UIScreen {
+     }
+   }
+ 
+-  void startTrackedSend(const uint8_t* prefix, const char* name, const char* text) {
+-    uint32_t ack = 0, timeout_ms = 0;
+-    if (the_mesh.sendTrackedDirectMsg(prefix, text, 0, ack, timeout_ms)) {
+-      memcpy(out_pub_prefix, prefix, 6);
+-      StrHelper::strncpy(out_target_name, name, sizeof(out_target_name));
+-      StrHelper::strncpy(out_text, text, sizeof(out_text));
+-      out_expected_ack = ack;
+-      out_prev_ack = 0;
+-      out_sent_ms = millis();
+-      out_first_sent_ms = out_sent_ms;
+-      out_timeout_ms = (timeout_ms > 2500) ? timeout_ms : 6000;
+-      out_state = (ack != 0) ? OUT_WAIT_ACK : OUT_DELIVERED;
+-      out_rtt_ms = 0;
+-      _task->notify(UIEventType::ack);
+-      _task->showAlert("Отправлено -> жду ACK", 1000);
++  static ylgr::Binding channelBinding(const ChannelDetails& ch) {
++    ylgr::Binding binding{};
++    if (!ch.name[0]) return binding;
++    // A name alone or a slot number alone can be reused by the phone.
++    mesh::Utils::sha256(binding.id, sizeof(binding.id), ch.channel.secret, sizeof(ch.channel.secret),
++                        reinterpret_cast<const uint8_t*>(ch.name), strnlen(ch.name, sizeof(ch.name)));
++    return binding;
++  }
++
++  bool selectArchivedReply(int idx) {
++    const ArchiveEntry& e = archive[idx];
++    ylgr::Binding id = archive_binding[idx];
++    if (e.is_direct) {
++      // v1 and early v2 store only a prefix. Never pick the first of several matches.
++      ContactInfo* peer = id.present() ? the_mesh.resolvePeer(id.id, PUB_KEY_SIZE)
++                                       : the_mesh.resolvePeer(e.pub_prefix, sizeof(e.pub_prefix));
++      if (!peer || memcmp(peer->id.pub_key, e.pub_prefix, sizeof(e.pub_prefix))) return false;
++      memcpy(id.id, peer->id.pub_key, sizeof(id.id));
+     } else {
++      ChannelDetails ch;
++      if (!id.present() || !the_mesh.getChannel(e.channel_idx, ch) ||
++          !id.matches(channelBinding(ch).id)) return false;
++    }
++    target.select(e.is_direct, e.channel_idx, id);
++    StrHelper::strncpy(target_name, e.sender_label, sizeof(target_name));
++    return true;
++  }
++
++  void sendSelected(const char* text) {
++    if (!target.direct) {
++      ChannelDetails ch;
++      if (!the_mesh.getChannel(target.slot, ch) ||
++          !target.channelMatches(target.slot, channelBinding(ch))) {
++        _task->showAlert("Канал изменён", 1600);
++        return;
++      }
++      bool queued = the_mesh.sendQuickChannelMsg(target.slot, text);
++      _task->showAlert(queued ? "Канал: без ACK" : "Ошибка отправки", 1300);
++      return;
++    }
++    if (outgoing.busy() || the_mesh.isSosActive()) {
++      _task->showAlert("Идёт отправка", 1200);
++      return;
++    }
++    uint32_t ack = 0, timeout_ms = 0;
++    if (!target.binding.present() ||
++        !the_mesh.sendTrackedDirectMsg(target.binding.id, text, 0, ack, timeout_ms, PUB_KEY_SIZE)) {
+       _task->showAlert("Ошибка отправки", 1100);
++      return;
+     }
++    memcpy(out_key, target.binding.id, sizeof(out_key));
++    StrHelper::strncpy(out_target_name, target_name, sizeof(out_target_name));
++    StrHelper::strncpy(out_text, text, sizeof(out_text));
++    outgoing.begin(ack, millis(), timeout_ms);
++    _task->showAlert(ack ? "ЛС: жду ACK" : "ЛС: нет ACK", 1100);
+   }
+ 
+   void renderTopBar(DisplayDriver& display, const char* tab, const char* title, bool blink) {
+@@ -647,6 +671,13 @@ public:
+         if (bytes == 0 || f.read((uint8_t*)archive, bytes) == bytes) {
+           archive_count = hdr.count;
+           archive_head = (hdr.count > 0) ? (hdr.count - 1) : (kArchiveMax - 1);
++          uint32_t magic = 0;
++          size_t binding_bytes = archive_count * sizeof(archive_binding[0]);
++          if (binding_bytes && f.available() >= (int)(sizeof(magic) + binding_bytes) &&
++              f.read((uint8_t*)&magic, sizeof(magic)) == sizeof(magic) && magic == kBindingMagic &&
++              f.read((uint8_t*)archive_binding, binding_bytes) != binding_bytes) {
++            memset(archive_binding, 0, sizeof(archive_binding));
++          }
+         }
+       } else if (hdr.version == 1 && hdr.head >= 0 && hdr.head < kArchiveMax) {
+         if (f.read((uint8_t*)archive, sizeof(archive)) == sizeof(archive)) {
+@@ -679,8 +710,14 @@ public:
+         int idx = (oldest + i) % kArchiveMax;
+         n += f.write((const uint8_t*)&archive[idx], sizeof(ArchiveEntry));
+       }
++      const uint32_t magic = kBindingMagic;
++      n += f.write((const uint8_t*)&magic, sizeof(magic));
++      for (int i = 0; i < cnt; i++) {
++        const auto& id = archive_binding[(oldest + i) % kArchiveMax];
++        n += f.write((const uint8_t*)&id, sizeof(id));
++      }
+       f.close();
+-      if (n == sizeof(hdr) + (size_t)cnt * sizeof(ArchiveEntry)) {
++      if (n == sizeof(hdr) + sizeof(magic) + (size_t)cnt * (sizeof(ArchiveEntry) + sizeof(ylgr::Binding))) {
+         SPIFFS.remove("/wolf_inbox.bin");
+         SPIFFS.rename("/wolf_inbox.tmp", "/wolf_inbox.bin");
+       }
+@@ -689,54 +726,70 @@ public:
+   }
+ 
+   // The hub's contact name for screens: "Хаб" when it is not in contacts, a notice when the build sets no hub
++  ContactInfo* hubContact() {
++    return kHubSet ? the_mesh.resolvePeer(kHubPubPrefix, sizeof(kHubPubPrefix)) : nullptr;
++  }
++
+   const char* hubName() {
+     if (!kHubSet) return "Хаб не задан";
+-    ContactInfo* c = the_mesh.lookupContactByPubKey(kHubPubPrefix, 6);
++    ContactInfo* c = hubContact();
+     return (c && c->name[0]) ? c->name : "Хаб";
+   }
+ 
+-  void hubMissingAlert() { _task->showAlert(kHubSet ? "Хаб не в контактах" : "Хаб не задан", 1100); }
++  void hubMissingAlert() { _task->showAlert(kHubSet ? "Хаб недоступен" : "Хаб не задан", 1100); }
+ 
+   void sendHubRemoteCmd(const char* cmd, const char* title) {
++    ContactInfo* peer = hubContact();
++    if (!peer) { hubMissingAlert(); return; }
++    if (hub_cli.pending) { _task->showAlert("Жду ответ хаба", 1000); return; }
++    if (!cli_sequence) the_mesh.getRNG()->random((uint8_t*)&cli_sequence, sizeof(cli_sequence));
++    const uint16_t token = ylgr::cliToken(cli_sequence++);
++    char tagged[48];
++    int n = snprintf(tagged, sizeof(tagged), "%c%c|%s", token >> 8, token & 255, cmd);
++    if (n < 0 || (size_t)n >= sizeof(tagged) || !the_mesh.sendHubCliCommand(peer->id.pub_key, tagged)) {
++      _task->showAlert("Ошибка отправки", 1100);
++      return;
++    }
+     StrHelper::strncpy(hub_cli_cmd, title, sizeof(hub_cli_cmd));
+     hub_cli_reply[0] = 0;
+     hub_cli_page = 0;
+     hub_cli_total_pages = 1;
+-    if (kHubSet && the_mesh.sendHubCliCommand(kHubPubPrefix, cmd)) {
+-      const bool no_reply = (strcmp(cmd, "reboot") == 0);   // the hub restarts instead of answering
+-      hub_cli_waiting = !no_reply;
+-      hub_cli_sent_ms = millis();
+-      if (no_reply) StrHelper::strncpy(hub_cli_reply, "Ребут отправлен", sizeof(hub_cli_reply));
+-      _reply_return_sub = SUB_HUB_MENU;
+-      _sub = SUB_HUB_CLI;
++    if (strcmp(cmd, "reboot") == 0) {
++      StrHelper::strncpy(hub_cli_reply, "Ребут отправлен", sizeof(hub_cli_reply));
+     } else {
+-      hubMissingAlert();
++      hub_cli.start(peer->id.pub_key, token, millis());
+     }
++    _reply_return_sub = SUB_HUB_MENU;
++    _sub = SUB_HUB_CLI;
+   }
+ 
+-  void handleHubCliReply(const char* reply_text) {
+-    hub_cli_waiting = false;
+-    StrHelper::strncpy(hub_cli_reply, reply_text ? reply_text : "OK", sizeof(hub_cli_reply));
++  bool handleHubCliReply(const ContactInfo& from, const char* text) {
++    const uint16_t token = ylgr::replyToken(text);
++    const uint32_t now = millis();
++    if (!token || !hub_cli.owns(from.id.pub_key, token, now)) return false;
++    if (!hub_cli.accept(from.id.pub_key, token, now, 8000)) return true;
++    StrHelper::strncpy(hub_cli_reply, text + 3, sizeof(hub_cli_reply));
+     hub_cli_page = 0;
+     hub_cli_total_pages = 1;
+     _task->notify(UIEventType::ack);
++    return true;
+   }
+ 
+   bool sendHubPing() {
++    ContactInfo* peer = hubContact();
+     uint32_t tag = 0;
+-    if (kHubSet && the_mesh.requestRepeaterStatus(kHubPubPrefix, 6, tag)) {
+-      hub_req_tag = tag;
+-      hub_req_time = millis();
+-      hub_waiting = true;
+-      if (hub_auto_walk) walk_sent++;
+-      return true;
+-    }
+-    return false;
++    if (!peer || hub_status.pending ||
++        !the_mesh.requestRepeaterStatus(peer->id.pub_key, PUB_KEY_SIZE, tag)) return false;
++    hub_status.start(peer->id.pub_key, tag, millis());
++    hub_timed_out = false;
++    if (hub_auto_walk) walk_sent++;
++    return true;
+   }
+ 
+-  bool handleHubResponse(uint32_t tag, const uint8_t* data, uint8_t len) {
+-    if (!hub_waiting || tag != hub_req_tag || len < 52) return false;
+-    hub_waiting = false;
++  bool handleHubResponse(const ContactInfo& from, uint32_t tag, const uint8_t* data, uint8_t len) {
++    const uint32_t now = millis();
++    if (len < 52 || !hub_status.owns(from.id.pub_key, tag, now)) return false;
++    if (!hub_status.accept(from.id.pub_key, tag, now, 6000)) return true;
+     hub_has_data = true;
+     hub_rx_time = millis();
+     memcpy(&hub_batt_mv,   data + 0,  2);
+@@ -765,16 +818,28 @@ public:
+     return true;
+   }
+ 
+-  void addPersonalMsg(bool is_direct, const uint8_t* pub_prefix, uint8_t ch_idx,
+-                      uint8_t path_len, const char* sender_or_ch, const char* msg) {
++  void addPersonalMsg(bool is_direct, const uint8_t* peer_key, uint8_t ch_idx,
++                      uint8_t path_len, const char* sender_or_ch, const char* msg,
++                      const ChannelDetails* channel = nullptr) {
++    // Keep an open archive page on the same record as the head moves.
++    if (_sub == SUB_ARCHIVE || (_sub == SUB_QUICK_REPLY && _reply_return_sub == SUB_ARCHIVE)) {
++      if (++archive_offset >= kArchiveMax) {
++        archive_offset = archive_page = 0;
++        _sub = SUB_NONE;
++        _task->showAlert("Запись вытеснена", 1400);
++      }
++    }
+     archive_head = (archive_head + 1) % kArchiveMax;
+     if (archive_count < kArchiveMax) archive_count++;
+     auto e = &archive[archive_head];
+     e->timestamp = _rtc->getCurrentTime();
+     e->is_direct = is_direct;
+     e->channel_idx = ch_idx;
+-    if (pub_prefix) memcpy(e->pub_prefix, pub_prefix, 6);
+-    else memset(e->pub_prefix, 0, 6);
++    auto& binding = archive_binding[archive_head];
++    binding = channel ? channelBinding(*channel) : ylgr::Binding{};
++    if (is_direct && peer_key) memcpy(binding.id, peer_key, sizeof(binding.id));
++    if (is_direct) memcpy(e->pub_prefix, binding.id, sizeof(e->pub_prefix));
++    else memset(e->pub_prefix, 0, sizeof(e->pub_prefix));
+     StrHelper::strncpy(e->sender_label, sender_or_ch, sizeof(e->sender_label));
+ 
+     if (is_direct) {
+@@ -783,34 +848,20 @@ public:
+       } else {
+         snprintf(e->origin, sizeof(e->origin), "[ЛС %uх] %s", (unsigned)(path_len & 63), sender_or_ch);
+       }
+-      target_is_direct = true;
+-      if (pub_prefix) memcpy(target_pub_prefix, pub_prefix, 6);
+-      StrHelper::strncpy(target_name, sender_or_ch, sizeof(target_name));
+     } else {
+       snprintf(e->origin, sizeof(e->origin), "[@ %s]", sender_or_ch);
+-      target_is_direct = false;
+-      target_channel_idx = ch_idx;
+-      StrHelper::strncpy(target_name, sender_or_ch, sizeof(target_name));
+     }
+     StrHelper::strncpy(e->msg, msg, sizeof(e->msg));
+     saveArchiveToFlash();
+   }
+ 
+   bool handleAckReceived(uint32_t ack_crc) {
+-    if (ack_crc == 0 || (ack_crc != out_expected_ack && ack_crc != out_prev_ack)) return false;
+-    if (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) {
+-      out_state = OUT_DELIVERED;
+-      out_rtt_ms = millis() - out_first_sent_ms;
+-      out_done_ms = millis();
+-      out_expected_ack = 0;
+-      out_prev_ack = 0;
+-      _task->notify(UIEventType::ack);
+-      char msg[48];
+-      snprintf(msg, sizeof(msg), "Доставлено! (%luмс)", (unsigned long)out_rtt_ms);
+-      _task->showAlert(msg, 1400);
+-      return true;
+-    }
+-    return false;
++    if (!outgoing.receive(ack_crc, millis())) return false;
++    _task->notify(UIEventType::ack);
++    char msg[48];
++    snprintf(msg, sizeof(msg), "ACK узла: %luмс", (unsigned long)outgoing.rtt);
++    _task->showAlert(msg, 1400);
++    return true;
+   }
+ 
+   bool handleTraceReceived(mesh::Packet* pkt, uint32_t tag, uint8_t flags,
+@@ -890,42 +941,35 @@ public:
+     }
+     unsigned long now = millis();
+ 
+-    // Smart 2-attempt outgoing message ACK watchdog + automatic 28 dBm Flood retry
+-    if (out_state == OUT_WAIT_ACK && (now - out_sent_ms >= out_timeout_ms)) {
+-      uint32_t ack = 0, timeout_ms = 0;
+-      if (the_mesh.sendTrackedDirectMsg(out_pub_prefix, out_text, 1, ack, timeout_ms) && ack != 0) {
+-        out_prev_ack = out_expected_ack;
+-        out_expected_ack = ack;
+-        out_sent_ms = now;
+-        out_timeout_ms = (timeout_ms > 3000) ? timeout_ms : 7000;
+-        out_state = OUT_RETRY_TURBO;
++    if (outgoing.expired(now)) {
++      if (outgoing.state == Delivery::Waiting) {
++        uint32_t ack = 0, timeout_ms = 0;
++        const bool sent = the_mesh.sendTrackedDirectMsg(out_key, out_text, 1, ack, timeout_ms, PUB_KEY_SIZE);
++        outgoing.retried(sent ? ack : 0, now, timeout_ms);
+       } else {
+-        out_state = OUT_NO_ACK;
+-        out_done_ms = now;
+-        out_expected_ack = 0;
+-        out_prev_ack = 0;
++        outgoing.finish(now);
+       }
+-    } else if (out_state == OUT_RETRY_TURBO && (now - out_sent_ms >= out_timeout_ms)) {
+-      out_state = OUT_NO_ACK;
+-      out_done_ms = now;
+-      out_expected_ack = 0;
+-      out_prev_ack = 0;
+     }
+ 
+     if (trace_waiting && (now - trace_sent_ms > 7000UL)) {
+       trace_waiting = false;
+     }
+-    if (hub_cli_waiting && (now - hub_cli_sent_ms > 8000UL)) {
+-      hub_cli_waiting = false;
++    if (hub_cli.pending && (uint32_t)(now - hub_cli.started) >= 8000U) hub_cli.pending = false;
++    if (hub_status.pending && (uint32_t)(now - hub_status.started) >= 6000U) {
++      hub_status.pending = false;
++      hub_timed_out = true;
+     }
+ 
+     if (hub_auto_walk && (now - hub_walk_start_ms >= 1800000UL)) {
+       hub_auto_walk = false;
+       _task->showAlert("Тест покр.: авто-стоп", 1500);
+     }
+-    if (hub_auto_walk && _page == HomePage::HUB && _sub == SUB_NONE && !hub_waiting && (now - hub_last_auto_ms >= 15000UL)) {
++    if (hub_auto_walk && _page == HomePage::HUB && _sub == SUB_NONE && !hub_status.pending && (now - hub_last_auto_ms >= 15000UL)) {
+       hub_last_auto_ms = now;
+-      sendHubPing();
++      if (!sendHubPing()) {
++        hub_auto_walk = false;
++        hubMissingAlert();
++      }
+     }
+   }
+ 
+@@ -956,7 +1000,7 @@ public:
+       cyber::ListRow rows[kQuickTemplateCount];
+       for (int i = 0; i < kQuickTemplateCount; i++) rows[i] = { kQuickTemplates[i], nullptr };
+       cyber::list(display, rows, kQuickTemplateCount, quick_idx);
+-      cyber::footer(display, "1x:фраза Уд:слать");
++      cyber::footer(display, quick_idx == kQuickTemplateCount - 1 ? "Текст, не SOS-сеанс" : "1x:фраза Уд:слать");
+       return 3000;
+     }
+ 
+@@ -1084,9 +1128,9 @@ public:
+     if (_sub == SUB_HUB_CLI) {
+       renderTopBar(display, "ХАБ", hub_cli_cmd, blink);
+       cyber::on(display);
+-      if (hub_cli_waiting) {
++      if (hub_cli.pending) {
+         display.drawTextCentered(display.width() / 2, 26, "Команда по LoRa...");
+-        int sec = (int)((millis() - hub_cli_sent_ms) / 1000UL);
++        int sec = (int)((millis() - hub_cli.started) / 1000UL);
+         snprintf(tmp, sizeof(tmp), "Жду ответ (%dс)", sec);
+         display.drawTextCentered(display.width() / 2, 40, tmp);
+         return 500;
+@@ -1223,9 +1267,9 @@ public:
+       // Smart row: unread Personal/Tag -> outgoing ACK status -> RF noise/SNR
+       int dm_u = _task->getDmUnread();
+       int tg_u = _task->getTagUnread();
+-      bool show_out_status = (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) ||
+-                             ((out_state == OUT_DELIVERED || out_state == OUT_NO_ACK) &&
+-                              (millis() - out_done_ms < 45000UL));
++      bool show_out_status = outgoing.busy() ||
++                             ((outgoing.state == Delivery::Delivered || outgoing.state == Delivery::Missing) &&
++                              (millis() - outgoing.done < 45000UL));
+       if (dm_u > 0 || tg_u > 0) {
+         v.kind = 1;
+         if (dm_u > 0 && tg_u > 0) snprintf(v.line, sizeof(v.line), "ЛС:%d ТЕГ:%d", dm_u, tg_u);
+@@ -1233,15 +1277,15 @@ public:
+         else snprintf(v.line, sizeof(v.line), "НОВЫЙ @ТЕГ: %d", tg_u);
+         snprintf(v.hint, sizeof(v.hint), "Уд:чит");
+       } else if (show_out_status) {
+-        if (out_state == OUT_WAIT_ACK) {
++        if (outgoing.state == Delivery::Waiting || outgoing.state == Delivery::Late) {
+           v.kind = 2;
+           snprintf(v.line, sizeof(v.line), "Жду ACK: %s", out_target_name);
+-        } else if (out_state == OUT_RETRY_TURBO) {
++        } else if (outgoing.state == Delivery::Retry) {
+           v.kind = 2;
+-          snprintf(v.line, sizeof(v.line), "Повтор 28dB: %s", out_target_name);
+-        } else if (out_state == OUT_DELIVERED) {
++          snprintf(v.line, sizeof(v.line), "Повтор: %s", out_target_name);
++        } else if (outgoing.state == Delivery::Delivered) {
+           v.kind = 3;
+-          snprintf(v.line, sizeof(v.line), "ОК доставл. %luмс", (unsigned long)out_rtt_ms);
++          snprintf(v.line, sizeof(v.line), "ACK узла %luмс", (unsigned long)outgoing.rtt);
+         } else {
+           v.kind = 4;
+           snprintf(v.line, sizeof(v.line), "Нет ACK: %s", out_target_name);
+@@ -1276,7 +1320,7 @@ public:
+         snprintf(v.est, sizeof(v.est), "~%dч", est_hrs);
+       }
+       cyber::home(display, v);
+-      return (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) ? 800 : 3000;
++      return outgoing.busy() ? 800 : 3000;
+ 
+     } else if (_page == HomePage::INBOX) {
+       _task->clearPersonalUnread();
+@@ -1305,8 +1349,8 @@ public:
+         cyber::empty(display, "// КОНТАКТОВ НЕТ", "");
+         cyber::footer(display, "Удерж: маяк в сеть");
+       } else {
+-        bool status = (out_state == OUT_WAIT_ACK || out_state == OUT_RETRY_TURBO) ||
+-                      (out_state == OUT_DELIVERED && (millis() - out_done_ms < 60000UL));
++        bool status = outgoing.busy() ||
++                      (outgoing.state == Delivery::Delivered && (millis() - outgoing.done < 60000UL));
+         int n = status ? 2 : 3;
+         if (n > ui_contacts_count) n = ui_contacts_count;
+         static char texts[3][34];
+@@ -1324,7 +1368,7 @@ public:
+         cyber::list(display, rows, n, -1, n);
+         cyber::on(display);
+         if (status) {
+-          if (out_state == OUT_DELIVERED) snprintf(tmp, sizeof(tmp), "ОК: %s (%luмс)", out_target_name, (unsigned long)out_rtt_ms);
++          if (outgoing.state == Delivery::Delivered) snprintf(tmp, sizeof(tmp), "ОК: %s (%luмс)", out_target_name, (unsigned long)outgoing.rtt);
+           else snprintf(tmp, sizeof(tmp), "Жду ACK -> %s...", out_target_name);
+           display.drawTextEllipsized(0, 41, display.width(), tmp);
+         }
+@@ -1392,11 +1436,10 @@ public:
+       return 300;
+ 
+     } else if (_page == HomePage::HUB) {
+-      if (hub_waiting && (millis() - hub_req_time < 6000UL)) {
++      if (hub_status.pending) {
+         cyber::empty(display, hub_auto_walk ? "Хаб [АВТО 15с]" : hubName(), "Опрос по LoRa...");
+         return 500;
+-      } else if (hub_waiting) {
+-        hub_waiting = false;
++      } else if (hub_timed_out) {
+         cyber::empty(display, hubName(), "Нет ответа (6с)");
+         cyber::footer(display, "Удерж: повторить");
+       } else if (hub_has_data) {
+@@ -1580,11 +1623,10 @@ public:
+       }
+       if (c == KEY_ENTER) {
+         int idx = (archive_head - archive_offset + kArchiveMax) % kArchiveMax;
+-        auto& e = archive[idx];
+-        target_is_direct = e.is_direct;
+-        memcpy(target_pub_prefix, e.pub_prefix, 6);
+-        target_channel_idx = e.channel_idx;
+-        StrHelper::strncpy(target_name, e.sender_label, sizeof(target_name));
++        if (!selectArchivedReply(idx)) {
++          _task->showAlert("Проверь адресата", 1500);
++          return true;
++        }
+         quick_idx = 0;
+         _reply_return_sub = SUB_ARCHIVE;
+         _sub = SUB_QUICK_REPLY;
+@@ -1599,13 +1641,7 @@ public:
+         return true;
+       }
+       if (c == KEY_ENTER) {
+-        if (target_is_direct) {
+-          startTrackedSend(target_pub_prefix, target_name, kQuickTemplates[quick_idx]);
+-        } else {
+-          bool ok = the_mesh.sendQuickChannelMsg(target_channel_idx, kQuickTemplates[quick_idx]);
+-          _task->notify(UIEventType::ack);
+-          _task->showAlert(ok ? "Отправлено в канал!" : "Ошибка отправки", 1100);
+-        }
++        sendSelected(kQuickTemplates[quick_idx]);
+         _sub = SUB_NONE;
+         return true;
+       }
+@@ -1639,17 +1675,18 @@ public:
+       if (c == KEY_ENTER && contact_idx < ui_contacts_count) {
+         auto& ct = ui_contacts[contact_idx];
+         if (contact_act_idx == 0) {
+-          target_is_direct = true;
+-          memcpy(target_pub_prefix, ct.pub_prefix, 6);
++          ylgr::Binding id{};
++          memcpy(id.id, ct.key, sizeof(id.id));
++          target.select(true, 0, id);
+           StrHelper::strncpy(target_name, ct.name, sizeof(target_name));
+           quick_idx = 0;
+           _reply_return_sub = SUB_CONTACTS;
+           _sub = SUB_QUICK_REPLY;
+         } else if (contact_act_idx == 1) {
+           _reply_return_sub = SUB_CONTACTS;
+-          startTraceFor(ct.pub_prefix, 6, ct.name);
++          startTraceFor(ct.key, PUB_KEY_SIZE, ct.name);
+         } else if (contact_act_idx == 2) {
+-          if (the_mesh.resetContactPath(ct.pub_prefix, 6)) {
++          if (the_mesh.resetContactPath(ct.key, PUB_KEY_SIZE)) {
+             ct.out_path_len = OUT_PATH_UNKNOWN;
+             _task->showAlert("Маршрут сброшен!", 1000);
+           }
+@@ -1698,8 +1735,12 @@ public:
+             walk_max_rssi = -150;
+             hub_last_auto_ms = millis();
+             hub_walk_start_ms = hub_last_auto_ms;
+-            _task->showAlert("Тест покр.: 15с ВКЛ", 1000);
+-            sendHubPing();
++            if (sendHubPing()) {
++              _task->showAlert("Тест покр.: 15с ВКЛ", 1000);
++            } else {
++              hub_auto_walk = false;
++              hubMissingAlert();
++            }
+           }
+         } else if (hub_menu_idx == 2) {
+           _reply_return_sub = SUB_HUB_MENU;
+@@ -1859,12 +1900,21 @@ public:
+ 
+     if (_sub == SUB_SOS_CFG) {
+       if (c == KEY_ENTER) {
+-        // Show "queued" first: sendSos() may report a channel-only session (no favourites) synchronously
+-        // through onSosStatus(), and that more precise text must not be overwritten here.
+-        _task->showAlert("SOS в очереди", 1600);
+-        int n = the_mesh.sendSos();
+-        _task->notify(UIEventType::ack);
+-        if (n <= 0) _task->showAlert("Ошибка SOS", 1600);
++        const int n = the_mesh.sendSos();
++        const auto& sos = the_mesh.sosSession();
++        if (n < 0) {
++          _task->showAlert(sos.active() ? "SOS уже запущен" : "SOS завершается", 1600);
++        } else if (n == 0) {
++          _task->showAlert(sos.active() ? "SOS: повтор ЛС 30с" : "Ошибка SOS", 2500);
++        } else {
++          _task->notify(UIEventType::ack);
++          // A channel-only success was already reported by onSosStatus().
++          if (sos.active()) {
++            if (!sos.channelQueued()) _task->showAlert("SOS: ЛС без канала", 2500);
++            else if (!sos.directQueued()) _task->showAlert("SOS: канал, ЛС 30с", 2500);
++            else _task->showAlert("SOS в очереди", 1600);
++          }
++        }
+         _sub = SUB_NONE;
+         return true;
+       }
+@@ -2039,13 +2089,6 @@ void UITask::notify(UIEventType t) {
+ 
+ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t txt_type, uint32_t sender_timestamp, const char* text) {
+   (void)sender_timestamp;
+-  if (kHubSet && txt_type == TXT_TYPE_CLI_DATA && memcmp(from.id.pub_key, kHubPubPrefix, 6) == 0) {
+-    if (home) {
+-      ((HomeScreen *)home)->handleHubCliReply(text);
+-      _next_refresh = 0;
+-    }
+-    return;
+-  }
+   if (!(txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)) return;
+ 
+   uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+@@ -2077,11 +2120,12 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
+ 
+   uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+   int found_ch = the_mesh.findChannelIdx(channel_details.channel);
+-  uint8_t ch_idx = (found_ch >= 0) ? (uint8_t)found_ch : 0;
++  if (found_ch < 0) return;
++  uint8_t ch_idx = (uint8_t)found_ch;
+ 
+   _tag_unread++;
+   if (home) {
+-    ((HomeScreen *)home)->addPersonalMsg(false, nullptr, ch_idx, path_len, channel_details.name, text);
++    ((HomeScreen *)home)->addPersonalMsg(false, nullptr, ch_idx, path_len, channel_details.name, text, &channel_details);
+   }
+   wakeBleIfAutoSlept();
+ 
+@@ -2142,11 +2186,13 @@ void UITask::onSosStatus(uint8_t acked, uint8_t total, bool done) {
+     if (acked == 0) return;
+     snprintf(msg, sizeof(msg), "SOS: ACK %u/%u", (unsigned)acked, (unsigned)total);
+   } else if (total == 0) {
+-    snprintf(msg, sizeof(msg), "SOS: ушло в канал");
++    snprintf(msg, sizeof(msg), "SOS: канал в очереди");
++  } else if (!the_mesh.sosSession().directQueued()) {
++    snprintf(msg, sizeof(msg), "%s", the_mesh.sosSession().channelQueued() ? "SOS: сбой ЛС" : "Ошибка SOS");
+   } else if (acked == 0) {
+     snprintf(msg, sizeof(msg), "SOS: нет ACK");
+   } else {
+-    snprintf(msg, sizeof(msg), "SOS: ACK %u/%u", (unsigned)acked, (unsigned)total);
++    snprintf(msg, sizeof(msg), "SOS итог: ACK %u/%u", (unsigned)acked, (unsigned)total);
+   }
+   if (_display != NULL && !_display->isOn()) {
+     _display->turnOn();
+@@ -2167,9 +2213,14 @@ void UITask::onTraceRecv(mesh::Packet *pkt, uint32_t tag, uint32_t auth_code, ui
+   }
+ }
+ 
++bool UITask::consumeHubCli(const ContactInfo& from, const char* text) {
++  if (!home || !((HomeScreen *)home)->handleHubCliReply(from, text)) return false;
++  _next_refresh = 0;
++  return true;
++}
++
+ bool UITask::onUnhandledResponse(const ContactInfo &from, uint32_t tag, const uint8_t* data, uint8_t len) {
+-  (void)from;
+-  if (home && ((HomeScreen *)home)->handleHubResponse(tag, data, len)) {
++  if (home && ((HomeScreen *)home)->handleHubResponse(from, tag, data, len)) {
+     _next_refresh = 0;
+     return true;
+   }
+diff --git a/examples/companion_radio/ui-new/UITask.h b/examples/companion_radio/ui-new/UITask.h
+index 6edea9c7..478758d7 100644
+--- a/examples/companion_radio/ui-new/UITask.h
++++ b/examples/companion_radio/ui-new/UITask.h
+@@ -138,6 +138,7 @@ public:
+   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
+   void onContactPathUpdated(const ContactInfo &contact) override;
+   void onControlDataRecv(const mesh::Packet* pkt) override;
++  bool consumeHubCli(const ContactInfo& from, const char* text) override;
+   void onACKRecv(uint32_t ack_crc) override;
+   void onSosStatus(uint8_t acked, uint8_t total, bool done) override;
+   void onTraceRecv(mesh::Packet *pkt, uint32_t tag, uint32_t auth_code, uint8_t flags,
+diff --git a/src/helpers/BaseChatMesh.cpp b/src/helpers/BaseChatMesh.cpp
+index a4dcafea..cfb6c47f 100644
+--- a/src/helpers/BaseChatMesh.cpp
++++ b/src/helpers/BaseChatMesh.cpp
+@@ -481,6 +481,10 @@ mesh::Packet* BaseChatMesh::composeMsgPacket(const ContactInfo& recipient, uint3
+ int  BaseChatMesh::sendMessage(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, const char* text, uint32_t& expected_ack, uint32_t& est_timeout) {
+   mesh::Packet* pkt = composeMsgPacket(recipient, timestamp, attempt, text, expected_ack);
+   if (pkt == NULL) return MSG_SEND_FAILED;
++  if (!canTrackAck(expected_ack)) {
++    releasePacket(pkt);
++    return MSG_SEND_FAILED;
++  }
+ 
+   uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+ 
+diff --git a/src/helpers/BaseChatMesh.h b/src/helpers/BaseChatMesh.h
+index 835384b7..98e6a68b 100644
+--- a/src/helpers/BaseChatMesh.h
++++ b/src/helpers/BaseChatMesh.h
+@@ -110,6 +110,8 @@ protected:
+   virtual void onContactOverwrite(const uint8_t* pub_key) {};
+   virtual void onDiscoveredContact(ContactInfo& contact, bool is_new, uint8_t path_len, const uint8_t* path) = 0;
+   virtual ContactInfo* processAck(const uint8_t *data) = 0;
++  // A companion may have multiple local clients sharing the same ACK namespace.
++  virtual bool canTrackAck(uint32_t) const { return true; }
+   virtual void onContactPathUpdated(const ContactInfo& contact) = 0;
+   virtual bool onContactPathRecv(ContactInfo& from, uint8_t* in_path, uint8_t in_path_len, uint8_t* out_path, uint8_t out_path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len);
+   virtual void onMessageRecv(const ContactInfo& contact, mesh::Packet* pkt, uint32_t sender_timestamp, const char *text) = 0;
+diff --git a/test/test_empty_contact_slots/test_empty_contact_slots.cpp b/test/test_empty_contact_slots/test_empty_contact_slots.cpp
+index 81f9214a..74aa4e6d 100644
+--- a/test/test_empty_contact_slots/test_empty_contact_slots.cpp
++++ b/test/test_empty_contact_slots/test_empty_contact_slots.cpp
+@@ -131,6 +131,34 @@ struct MeshFixture {
+ 
+ }  // namespace
+ 
++TEST(CompanionDelivery, RefusedAckSlotReleasesPacketBeforeQueueing) {
++  struct Queue : DummyPacketManager {
++    mesh::Packet packet{};
++    int allocations = 0, releases = 0, queued = 0;
++    mesh::Packet* allocNew() override { ++allocations; return &packet; }
++    void free(mesh::Packet* p) override { EXPECT_EQ(p, &packet); ++releases; }
++    void queueOutbound(mesh::Packet*, uint8_t, uint32_t) override { ++queued; }
++  } queue;
++  struct Companion : TestChatMesh {
++    using TestChatMesh::TestChatMesh;
++    bool busy = true;
++    bool canTrackAck(uint32_t) const override { return !busy; }
++  };
++  MeshFixture fx;
++  Companion chat(fx.radio, fx.ms, fx.rng, fx.rtc, queue, fx.tables);
++  ContactInfo recipient{};
++  recipient.id.pub_key[0] = 9;
++  recipient.out_path_len = 0;
++  uint32_t ack = 0, timeout = 0;
++  EXPECT_EQ(MSG_SEND_FAILED, chat.sendMessage(recipient, 10, 0, "test", ack, timeout));
++  EXPECT_EQ(1, queue.allocations);
++  EXPECT_EQ(1, queue.releases);
++  EXPECT_EQ(0, queue.queued);
++  chat.busy = false;
++  EXPECT_EQ(MSG_SEND_SENT_DIRECT, chat.sendMessage(recipient, 11, 0, "test", ack, timeout));
++  EXPECT_EQ(1, queue.queued);
++}
++
+ TEST(EmptyContactSlots, ZeroPubKeyProducesAllZeroSharedSecretForAnyPrivateKey) {
+   ContactInfo empty_slot;
+   memset(&empty_slot, 0, sizeof(empty_slot));
+diff --git a/test/test_ylgr_delivery/test_delivery.cpp b/test/test_ylgr_delivery/test_delivery.cpp
+new file mode 100644
+index 00000000..badc4ae7
+--- /dev/null
++++ b/test/test_ylgr_delivery/test_delivery.cpp
+@@ -0,0 +1,151 @@
++#include <gtest/gtest.h>
++#include "../../examples/companion_radio/YlgrDelivery.h"
++#include "../../examples/companion_radio/YlgrPendingRequest.h"
++
++namespace {
++using ylgr::AckWindow;
++using ylgr::Binding;
++using ylgr::HubRequest;
++
++TEST(YlgrDelivery, IncomingRecordsDoNotOwnTheDraft) {
++  Binding slot = {{1,2,3,4,5,6,7}};
++  const Binding first = slot;
++  ylgr::ReplyTarget draft;
++  draft.select(true, 0, slot);
++  slot.id[6]++;  // ring slot reused, even with the same six-byte prefix
++  EXPECT_TRUE(draft.direct);
++  EXPECT_TRUE(draft.binding.matches(first.id));
++  EXPECT_FALSE(draft.binding.matches(slot.id));
++  EXPECT_FALSE(draft.channelMatches(0, first));
++}
++
++TEST(YlgrDelivery, SlotNumberAloneIsNotAChannelIdentity) {
++  Binding stamp = {{1,2,3,4}};
++  ylgr::ReplyTarget draft;
++  draft.select(false, 2, stamp);
++  EXPECT_TRUE(draft.channelMatches(2, stamp));
++  EXPECT_FALSE(draft.channelMatches(1, stamp));
++  stamp.id[31] ^= 1;
++  EXPECT_FALSE(draft.channelMatches(2, stamp));
++  draft.select(false, 0, Binding{});
++  EXPECT_FALSE(draft.channelMatches(0, Binding{}));
++}
++
++TEST(YlgrDelivery, ZeroAndUnrelatedTokensNeverConfirm) {
++  AckWindow tx;
++  ASSERT_TRUE(tx.begin(0, 100, 3500));
++  EXPECT_EQ(AckWindow::Missing, tx.state);
++  EXPECT_FALSE(tx.receive(0, 150));
++  ASSERT_TRUE(tx.begin(19, 200, 4000));
++  EXPECT_FALSE(tx.begin(20, 300, 4000));
++  EXPECT_FALSE(tx.receive(20, 400));
++  EXPECT_TRUE(tx.receive(19, 480));
++  EXPECT_EQ(280u, tx.rtt);
++  EXPECT_FALSE(tx.receive(19, 481));
++}
++
++TEST(YlgrDelivery, LateFirstOrSecondAckCompletesOnceAcrossWrap) {
++  for (auto ack : {11u, 22u}) {
++    AckWindow tx;
++    const uint32_t base = UINT32_MAX - 1000;
++    tx.begin(11, base, 3100);
++    EXPECT_FALSE(tx.expired(base + 3099));
++    ASSERT_TRUE(tx.expired(base + 3100));
++    tx.retried(22, base + 3100, 4000);
++    EXPECT_FALSE(tx.begin(33, base + 3200, 0));
++    EXPECT_TRUE(tx.receive(ack, base + 3700));
++    EXPECT_EQ(3700u, tx.rtt);
++    EXPECT_EQ(AckWindow::Delivered, tx.state);
++    EXPECT_FALSE(tx.receive(ack == 11 ? 22 : 11, base + 3800));
++  }
++}
++
++TEST(YlgrDelivery, FailedRetryKeepsOriginalUntilDeadline) {
++  AckWindow tx;
++  tx.begin(88, 0, 0);
++  ASSERT_TRUE(tx.expired(6000));
++  tx.retried(0, 6000, 0);
++  EXPECT_FALSE(tx.receive(0, 6200));
++  EXPECT_TRUE(tx.receive(88, 6300));
++  tx.begin(33, 6400, 0);
++  tx.retried(44, 12400, 0);
++  EXPECT_FALSE(tx.receive(33, 19400));
++  EXPECT_EQ(AckWindow::Missing, tx.state);
++  EXPECT_FALSE(tx.busy());
++}
++
++TEST(YlgrDelivery, LocalTrafficCannotEvictPhoneOrReuseItsContactSlot) {
++  ylgr::AckLedger<8> phone;
++  ylgr::AckLedger<12> pager;
++  Binding dest = {{0x12}};
++  uint32_t elapsed = 0;
++  phone.record(1, UINT32_MAX - 20, dest.id);
++  EXPECT_TRUE(phone.contains(1));
++  EXPECT_FALSE(pager.contains(1));
++  dest.id[0] = 0x34;
++  for (int i = 0; i < 18; ++i) pager.record(i + 10, i, dest.id);
++  EXPECT_FALSE(phone.take(0, 5, elapsed));
++  EXPECT_FALSE(phone.take(20, 5, elapsed));
++  EXPECT_FALSE(pager.take(1, 5, elapsed));
++  auto key = phone.take(1, 5, elapsed);
++  ASSERT_TRUE(key != nullptr);
++  EXPECT_EQ(0x12, key[0]);
++  EXPECT_EQ(26u, elapsed);
++  EXPECT_FALSE(phone.contains(1));
++  EXPECT_FALSE(phone.take(1, 6, elapsed));
++}
++
++TEST(YlgrDelivery, StatusInEitherOrderWithPhoneAndPager) {
++  using Request = YlgrPendingRequest;
++  Binding peer = {{1,2,3,4,5,6,7}}, other = peer;
++  other.id[31] = 1;
++  uint8_t bytes[56] = {};
++  for (bool phoneFirst : {true, false}) {
++    Request phone;
++    HubRequest screen;
++    phone.begin(Request::Status, peer.id, 100, 10, 6000);
++    screen.start(peer.id, 101, 10);
++    EXPECT_FALSE(screen.accept(other.id, 101, 15, 6000));
++    EXPECT_FALSE(screen.accept(peer.id, 100, 15, 6000));
++    for (uint32_t tag : {phoneFirst ? 100u : 101u, phoneFirst ? 101u : 100u}) {
++      auto matched = phone.take(peer.id, tag, bytes, sizeof(bytes), 50);
++      if (tag == 100) EXPECT_EQ(Request::Status, matched);
++      else {
++        EXPECT_EQ(Request::None, matched);
++        EXPECT_TRUE(screen.accept(peer.id, tag, 50, 6000));
++      }
++    }
++    EXPECT_FALSE(screen.pending);
++    EXPECT_FALSE(screen.accept(peer.id, 101, 80, 6000));
++  }
++}
++
++TEST(YlgrDelivery, OnlyTheCurrentCliReplyCanCompleteTheRequest) {
++  HubRequest command;
++  Binding peer = {{5}}, other = {{6}};
++  const uint32_t t = UINT32_MAX - 100;
++  const uint16_t token = ylgr::cliToken(117);
++  const char reply[] = {char(token >> 8), char(token), '|', 'O', 'K', 0};
++  command.start(peer.id, token, t);
++  for (auto text : {"", "X", "ZZ", "OK", "01|OK"}) {
++    EXPECT_FALSE(command.accept(peer.id, ylgr::replyToken(text), t + 5, 8000));
++  }
++  EXPECT_FALSE(command.accept(other.id, token, t + 10, 8000));
++  EXPECT_FALSE(command.accept(peer.id, ylgr::cliToken(116), t + 10, 8000));
++  EXPECT_TRUE(command.accept(peer.id, ylgr::replyToken(reply), t + 200, 8000));
++  EXPECT_FALSE(command.accept(peer.id, token, t + 201, 8000));
++  command.start(peer.id, token, t);
++  EXPECT_FALSE(command.accept(peer.id, token, t + 8000, 8000));
++  command.start(peer.id, token + 1, t + 8100);
++  EXPECT_TRUE(command.owns(peer.id, token, t + 8200));
++  EXPECT_FALSE(command.owns(other.id, token, t + 8200));
++  EXPECT_FALSE(command.owns(peer.id, token, t + 60000));
++  EXPECT_FALSE(command.accept(peer.id, token, t + 8200, 8000));
++  EXPECT_TRUE(command.accept(peer.id, token + 1, t + 8200, 8000));
++}
++} // namespace
++
++int main(int argc, char** argv) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/test/test_ylgr_requests/test_ylgr_requests.cpp b/test/test_ylgr_requests/test_ylgr_requests.cpp
+new file mode 100644
+index 00000000..01804946
+--- /dev/null
++++ b/test/test_ylgr_requests/test_ylgr_requests.cpp
+@@ -0,0 +1,92 @@
++#include <gtest/gtest.h>
++#include "../../examples/companion_radio/YlgrPendingRequest.h"
++
++namespace {
++using Pending = YlgrPendingRequest;
++const uint8_t hub[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 7};
++const uint8_t other[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 8};
++const uint8_t status[64] = {};
++
++class FrozenClock : public mesh::RTCClock {
++public:
++  uint32_t getCurrentTime() override { return 100; }
++  void setCurrentTime(uint32_t) override {}
++};
++
++TEST(YlgrRequests, ConcurrentStatusInOneRtcSecond) {
++  FrozenClock clock;
++  Pending pending;
++  const auto phone = clock.getCurrentTimeUnique();
++  const auto ui = clock.getCurrentTimeUnique();
++  ASSERT_NE(phone, ui);
++  pending.begin(Pending::Status, hub, phone, 0, 1000);
++  EXPECT_EQ(Pending::None, pending.take(hub, phone, status, 16, 50));  // late login
++  EXPECT_EQ(Pending::None, pending.take(hub, ui, status, sizeof(status), 100));
++  EXPECT_EQ(Pending::None, pending.take(other, phone, status, sizeof(status), 150));
++  EXPECT_EQ(Pending::None, pending.take(hub, phone, status, sizeof(status), 170, true));
++  EXPECT_EQ(Pending::Status, pending.take(hub, phone, status, sizeof(status), 200));
++  EXPECT_EQ(Pending::None, pending.take(hub, phone, status, sizeof(status), 300));
++  EXPECT_EQ(Pending::None, pending.take(hub, ui, status, sizeof(status), 400));
++}
++
++TEST(YlgrRequests, ReplacedExpiredAndWrappedRequests) {
++  Pending pending;
++  pending.begin(Pending::Status, hub, 9, 0, 500);
++  pending.begin(Pending::Status, hub, 10, 10, 500);
++  EXPECT_EQ(Pending::None, pending.take(hub, 9, status, sizeof(status), 20));
++  EXPECT_EQ(Pending::None, pending.take(hub, 10, status, sizeof(status), 510));
++  pending.begin(Pending::Status, hub, 11, UINT32_MAX - 5, 10);
++  EXPECT_EQ(Pending::Status, pending.take(hub, 11, status, sizeof(status), 3));
++}
++
++TEST(YlgrRequests, LoginUsesServerClockAndRejectsStatusAndProbe) {
++  Pending pending;
++  const uint8_t login[28] = {54, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 4, 1};
++  const uint8_t probe[16] = {0, 0, 0, 0, 1, 116};
++  const uint8_t legacy[6] = {0, 0, 0, 0, 'O', 'K'};
++  pending.begin(Pending::Login, hub, 0, 0, 500);
++  EXPECT_EQ(Pending::None, pending.take(other, 50, login, sizeof(login), 1));
++  EXPECT_EQ(Pending::None, pending.take(hub, 51, status, sizeof(status), 2));
++  EXPECT_EQ(Pending::None, pending.take(hub, 52, probe, sizeof(probe), 3));
++  EXPECT_EQ(Pending::None, pending.take(hub, 53, login, 7, 4));
++  EXPECT_EQ(Pending::Login, pending.take(hub, 54, login, sizeof(login), 5));
++  pending.begin(Pending::Login, hub, 0, 10, 500);
++  EXPECT_EQ(Pending::Login, pending.take(hub, 55, legacy, sizeof(legacy), 11));
++}
++
++TEST(YlgrRequests, RejectsInvalidLoginWithoutConsumingTheRequest) {
++  Pending pending;
++  uint8_t data[16] = {};
++  pending.begin(Pending::Login, hub, 0, 0, 500);
++  EXPECT_EQ(Pending::None, pending.take(hub, 1, data, 12, 1));
++  data[4] = 3;
++  EXPECT_EQ(Pending::None, pending.take(hub, 2, data, 16, 2));
++  data[4] = 0;
++  data[6] = 3;
++  EXPECT_EQ(Pending::None, pending.take(hub, 3, data, 16, 3));
++  data[6] = 1;
++  data[13] = 42;
++  EXPECT_EQ(Pending::None, pending.take(hub, 4, data, 16, 4));
++  data[13] = 0;
++  EXPECT_EQ(Pending::Login, pending.take(hub, 5, data, 16, 5));
++}
++
++TEST(YlgrRequests, ZeroTagIsNotAnIdleMatchAndDiscoveryRequiresPath) {
++  Pending pending;
++  EXPECT_EQ(Pending::None, pending.take(hub, 0, status, sizeof(status), 1));
++  for (auto kind : {Pending::Telemetry, Pending::Binary, Pending::Discovery}) {
++    bool path = kind == Pending::Discovery;
++    pending.begin(kind, hub, 0, 0, 500);
++    EXPECT_EQ(Pending::None, pending.take(hub, 1, status, sizeof(status), 2, path));
++    EXPECT_EQ(Pending::None, pending.take(other, 0, status, sizeof(status), 3, path));
++    EXPECT_EQ(Pending::None, pending.take(hub, 0, status, sizeof(status), 4, !path));
++    EXPECT_EQ(Pending::None, pending.take(hub, 0, status, 4, 5, path));
++    EXPECT_EQ(kind, pending.take(hub, 0, status, sizeof(status), 6, path));
++  }
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/test/test_ylgr_sos/test_main.cpp b/test/test_ylgr_sos/test_main.cpp
+new file mode 100644
+index 00000000..b3453e92
+--- /dev/null
++++ b/test/test_ylgr_sos/test_main.cpp
+@@ -0,0 +1,159 @@
++#include <gtest/gtest.h>
++#include <functional>
++#include "../../examples/companion_radio/YlgrSos.h"
++
++namespace {
++
++struct FakeQueue {
++  int calls = 0;
++  bool accept = true;
++  bool operator()(const uint8_t* key, uint8_t round, uint32_t& ack) {
++    ++calls;
++    ack = 100 * (round + 1) + key[PUB_KEY_SIZE - 1];
++    return accept;
++  }
++};
++
++TEST(YlgrSos, NoFavouritesNeedsAQueuedChannelPacket) {
++  YlgrSos sos;
++  ASSERT_TRUE(sos.prepare());
++  EXPECT_FALSE(sos.begin(0, false, false));
++  EXPECT_FALSE(sos.channelQueued());
++  EXPECT_FALSE(sos.busy());
++  ASSERT_TRUE(sos.prepare());
++  EXPECT_TRUE(sos.begin(10, true, false));
++  EXPECT_TRUE(sos.channelQueued());
++  EXPECT_FALSE(sos.active());
++  EXPECT_FALSE(sos.prepare());  // TX is still pending
++  EXPECT_FALSE(sos.restoreEco(11, false, false));
++  EXPECT_TRUE(sos.restoreEco(12, true, false));
++  EXPECT_FALSE(sos.restoreEco(13, true, false));
++  EXPECT_TRUE(sos.prepare());
++}
++
++TEST(YlgrSos, FullKeysLateAckAndOnlyUnconfirmedTargetsRetried) {
++  YlgrSos sos;
++  uint8_t key[PUB_KEY_SIZE] = {};
++  for (uint8_t i = 1; i <= 4; ++i) {
++    key[PUB_KEY_SIZE - 1] = i;
++    sos.addTarget(key);
++  }
++  ASSERT_EQ(3, sos.total());
++  ASSERT_TRUE(sos.begin(0, true, false));
++  FakeQueue queue;
++  EXPECT_EQ(3, sos.sendRound(0, std::ref(queue)));
++  EXPECT_TRUE(sos.takeAck(101, 100));
++  EXPECT_FALSE(sos.takeAck(101, 101));
++  EXPECT_FALSE(sos.prepare());
++  EXPECT_FALSE(sos.restoreEco(1000, true, false));
++  EXPECT_EQ(0, sos.sendRound(29999, std::ref(queue)));
++  EXPECT_EQ(2, sos.sendRound(30000, std::ref(queue)));
++  EXPECT_FALSE(sos.takeAck(201, 30000));
++  EXPECT_TRUE(sos.takeAck(102, 30000));
++  EXPECT_FALSE(sos.takeAck(202, 30000));
++  EXPECT_TRUE(sos.takeAck(203, 30000));
++  EXPECT_EQ(3, sos.acked());
++  EXPECT_FALSE(sos.active());
++  EXPECT_FALSE(sos.prepare());
++  EXPECT_TRUE(sos.restoreEco(30001, true, false));
++  EXPECT_FALSE(sos.takeAck(103, 30001));
++  EXPECT_FALSE(sos.finishIfExpired(90000));
++  EXPECT_EQ(5, queue.calls);
++}
++
++TEST(YlgrSos, FailedFirstQueueRetriesAcrossClockWrapAndTimesOutOnce) {
++  YlgrSos sos;
++  uint8_t key[PUB_KEY_SIZE] = {};
++  sos.addTarget(key);
++  const uint32_t start = UINT32_MAX - 10000;
++  ASSERT_TRUE(sos.begin(start, false, false));
++  FakeQueue queue;
++  queue.accept = false;
++  EXPECT_EQ(0, sos.sendRound(start, std::ref(queue)));
++  EXPECT_FALSE(sos.channelQueued());
++  EXPECT_FALSE(sos.directQueued());
++  EXPECT_TRUE(sos.active());
++  EXPECT_FALSE(sos.takeAck(100, start));
++  EXPECT_FALSE(sos.takeAck(0, start));
++  EXPECT_FALSE(sos.prepare());
++  queue.accept = true;
++  EXPECT_EQ(1, sos.sendRound(start + 30000, std::ref(queue)));
++  EXPECT_TRUE(sos.directQueued());
++  EXPECT_EQ(1, sos.sendRound(start + 60000, std::ref(queue)));
++  EXPECT_FALSE(sos.finishIfExpired(start + 89999));
++  EXPECT_FALSE(sos.takeAck(200, start + 90000));
++  EXPECT_TRUE(sos.finishIfExpired(start + 90000));
++  EXPECT_FALSE(sos.finishIfExpired(start + 90001));
++  EXPECT_FALSE(sos.takeAck(200, start + 90001));
++  EXPECT_FALSE(sos.restoreEco(start + 149999, false, false));
++  EXPECT_TRUE(sos.restoreEco(start + 150000, false, false));
++  EXPECT_FALSE(sos.busy());
++  EXPECT_EQ(3, queue.calls);
++}
++
++TEST(YlgrSos, EveryQueueAttemptFails) {
++  YlgrSos sos;
++  uint8_t key[PUB_KEY_SIZE] = {};
++  sos.addTarget(key);
++  ASSERT_TRUE(sos.begin(0, false, false));
++  FakeQueue queue;
++  queue.accept = false;
++  for (uint32_t t = 0; t <= 90000; t += 30000) EXPECT_EQ(0, sos.sendRound(t, std::ref(queue)));
++  EXPECT_EQ(3, queue.calls);
++  EXPECT_TRUE(sos.finishIfExpired(90000));
++  EXPECT_FALSE(sos.directQueued());
++  EXPECT_TRUE(sos.restoreEco(90000, true, false));
++}
++
++TEST(YlgrSos, ExistingAndNewTurboPreferenceSurviveImmediateAck) {
++  for (bool turbo : {false, true}) {
++    YlgrSos sos;
++    uint8_t key[PUB_KEY_SIZE] = {};
++    sos.addTarget(key);
++    EXPECT_EQ(!turbo, sos.begin(0, false, turbo));
++    EXPECT_EQ(1, sos.sendRound(0, FakeQueue()));
++    ASSERT_TRUE(sos.takeAck(100, 1));
++    EXPECT_FALSE(sos.restoreEco(1, true, true));
++    EXPECT_FALSE(sos.busy());
++    EXPECT_EQ(0, sos.sendRound(30000, FakeQueue()));
++    ASSERT_TRUE(sos.prepare());
++    EXPECT_EQ(0, sos.total());
++    EXPECT_EQ(0, sos.acked());
++    EXPECT_FALSE(sos.directQueued());
++  }
++}
++
++TEST(YlgrSos, ZeroAndAmbiguousAcksNeverConfirmDelivery) {
++  YlgrSos sos;
++  uint8_t key[PUB_KEY_SIZE] = {};
++  sos.addTarget(key);
++  key[0] = 1;
++  sos.addTarget(key);
++  sos.begin(0, true, true);
++  EXPECT_EQ(2, sos.sendRound(0, FakeQueue()));
++  EXPECT_FALSE(sos.takeAck(100, 1));
++  EXPECT_EQ(2, sos.sendRound(30000, [](const uint8_t*, uint8_t, uint32_t&) { return true; }));
++  EXPECT_FALSE(sos.takeAck(0, 30001));
++  EXPECT_EQ(0, sos.acked());
++}
++
++TEST(YlgrSos, ChannelOnlyTurboStillWaitsForTxAndReleasesAtTheBound) {
++  YlgrSos sos;
++  EXPECT_FALSE(sos.begin(0, true, true));
++  EXPECT_FALSE(sos.prepare());
++  EXPECT_FALSE(sos.restoreEco(100, false, true));
++  EXPECT_FALSE(sos.prepare());
++  EXPECT_FALSE(sos.restoreEco(101, true, true));
++  EXPECT_TRUE(sos.prepare());
++  ASSERT_TRUE(sos.begin(0, true, false));
++  EXPECT_FALSE(sos.restoreEco(149999, false, false));
++  EXPECT_TRUE(sos.restoreEco(150000, false, false));
++  EXPECT_TRUE(sos.prepare());
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/variants/heltec_v4/platformio.ini b/variants/heltec_v4/platformio.ini
+index eeaf7f62..c67155f6 100644
+--- a/variants/heltec_v4/platformio.ini
++++ b/variants/heltec_v4/platformio.ini
+@@ -30,7 +30,7 @@ build_flags =
+   -D RADIO_FEM_TXGAIN=1
+   -D AUTO_OFF_MILLIS=10000
+   -D UI_MSG_PREVIEW_SIZE=200
+-  -D FIRMWARE_VERSION='"Ylgr v8.4.5"'
++  -D FIRMWARE_VERSION='"Ylgr v8.4.6"'
+   -D LORA_TX_POWER=10 ;If it is configured as 10 here, the final output will be 22 dbm.
+   -D MAX_LORA_TX_POWER=22 ; Max SX1262 output
+   -D SX126X_REGISTER_PATCH=1       ; Patch register 0x8B5 for improved RX

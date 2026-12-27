@@ -481,6 +481,10 @@ mesh::Packet* BaseChatMesh::composeMsgPacket(const ContactInfo& recipient, uint3
 int  BaseChatMesh::sendMessage(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, const char* text, uint32_t& expected_ack, uint32_t& est_timeout) {
   mesh::Packet* pkt = composeMsgPacket(recipient, timestamp, attempt, text, expected_ack);
   if (pkt == NULL) return MSG_SEND_FAILED;
+  if (!canTrackAck(expected_ack)) {
+    releasePacket(pkt);
+    return MSG_SEND_FAILED;
+  }
 
   uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
 

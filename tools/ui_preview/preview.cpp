@@ -16,7 +16,9 @@ ColorVal UIColor::window_bkg = 0, UIColor::title_bkg = 0, UIColor::title_txt = 1
 #include <helpers/ui/CyrillicFont5x7.h>
 #include "glcdfont.c"
 #include "CyberUI.h"
-#include "MeshWolfIcon.h"
+#include "AirView.h"
+#include "EclipseState.h"
+#include "PagerModes.h"
 
 static const char* g_out = ".";
 
@@ -27,7 +29,11 @@ public:
   uint8_t col = 1;
   MockDisplay() : DisplayDriver(128, 64) { memset(fb, 0, sizeof(fb)); }
 
-  void pixel(int x, int y, uint8_t c) { if (x >= 0 && x < 128 && y >= 0 && y < 64) fb[y][x] = c; }
+  void pixel(int x, int y, uint8_t c) { if (x < 0 || x >= 128 || y < 0 || y >= 64) {
+      fprintf(stderr, "Out-of-bounds pixel %d,%d\n", x, y);
+      exit(2);
+    }
+    fb[y][x] = c; }
   bool isOn() override { return true; }
   void turnOn() override {}
   void turnOff() override {}
@@ -68,7 +74,7 @@ public:
       uint8_t ch = (uint8_t)s[i];
       if (ch == '\r') continue;
       if (ch == '\n') { cx = 0; cy += advY; continue; }
-      if (cx + 5 * ts > width()) { cx = 0; cy += advY; }
+      if (cx + 5 * ts > width()) { fprintf(stderr, "Implicit text wrap at %d,%d\n", cx, cy); exit(3); }
       if (cy >= height()) break;
       glyph(cx, cy, ch, ts);
       cx += advX;
@@ -144,177 +150,385 @@ public:
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.txt", g_out, name);
     FILE* f = fopen(path, "w");
-    if (!f) { fprintf(stderr, "cannot write %s\n", path); return; }
+    if (!f) { fprintf(stderr, "cannot write %s\n", path); exit(4); }
     for (int y = 0; y < 64; y++) {
       for (int x = 0; x < 128; x++) fputc(fb[y][x] ? '1' : '0', f);
       fputc('\n', f);
     }
-    fclose(f);
+    if (fclose(f)) exit(4);
   }
 };
 
-// ------------------------------------------------------------------ scenarios (sample data only; geometry comes from CyberUI.h)
-static void hdr(MockDisplay& d, const char* tab, const char* title, int pct, bool usb, int page, int pages, bool blink = false) {
-  cyber::HeaderInfo h{tab, title, pct, usb, blink, page, pages};
-  cyber::header(d, h);
+// Fixtures use synthetic data only. Coordinates, typography, animation and
+// overflow handling come from the firmware. Legacy aliases feed demo_sheet.py.
+using namespace cyber;
+static constexpr const char* version = "Ylgr v9.0.0";
+static const HomeView idle{"СВЯЗЬ",87,"RX 12с","5 пак/мин","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true};
+static const HomeView unread{"СВЯЗЬ",87,"ЛС 1  @0","СЕВЕР","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true};
+
+static void drawHome(MockDisplay& d, HomeView v, uint32_t elapsed = UINT32_MAX) {
+  d.startFrame();
+  v.elapsed = elapsed;
+  home(d,v);
 }
 
-static void scenHome(const char* name, int pct, bool usb, uint8_t ble, bool pa, bool mow, uint8_t kind, const char* line, bool blink) {
-  MockDisplay d; d.startFrame();
-  hdr(d, "ДОМ", "Lynx", pct, usb, 0, 7, blink);
-  cyber::HomeView v{};
-  strcpy(v.time, "21:47"); strcpy(v.date, "ЧТ 26.11"); v.ble = ble; strcpy(v.pin, "123456");
-  v.paTurbo = pa; v.mowOk = mow; v.kind = kind; strcpy(v.line, line);
-  if (kind == 1) strcpy(v.hint, "Уд:чит");
-  strcpy(v.volt, "4.12В"); strcpy(v.est, "~18ч"); v.blink = blink;
-  cyber::home(d, v);
-  d.dump(name);
+static void bootScene(MockDisplay& d, int ms, bool mismatch = false) {
+  d.startFrame();
+  if (ms < 0) boot(d, "> СБРОС: USB x3 z42", version);
+  else splash(d,version,mismatch ? "РАДИО! SF9" : "MOW  SF7","USB x3","КОНТ 12",ms);
+}
+
+static void animate(MockDisplay& d) {
+  char name[64];
+  bootScene(d,-1);
+  d.dump("anim_boot_00000");
+  for (int ms = 0; ms <= 2800; ms += 100) {
+    bootScene(d,ms);
+    snprintf(name,sizeof(name),"anim_boot_%05d",500+ms);
+    d.dump(name);
+  }
+  drawHome(d,idle);
+  d.dump("anim_boot_03300");
+  d.dump("anim_home_00000");
+  uint32_t ms = 0;
+  for (;;) {
+    drawHome(d,unread,ms);
+    const auto* bits = eclipse::frames[eclipse::pose(ms)];
+    for (int y=0; y<62; ++y) for (int x=0; x<58; ++x) {
+      if (d.fb[y+1][x+70] != !!(bits[y*8+x/8] & (128>>(x%8)))) {
+        fprintf(stderr,"Wolf or text crossing x=70 at %lu ms\n",(unsigned long)ms);
+        exit(5);
+      }
+    }
+    snprintf(name,sizeof(name),"anim_home_%05lu",(unsigned long)ms+1450);
+    d.dump(name);
+    uint32_t delay = eclipse::nextFrame(ms);
+    if (!delay) break;
+    ms += delay;
+  }
 }
 
 int main(int argc, char** argv) {
   if (argc > 1) g_out = argv[1];
-  char buf[64];
+  MockDisplay d;
+  animate(d);
+  auto save=[&](const char* name, const char* alias=nullptr){
+    d.dump(name);
+    if (alias) d.dump(alias);
+    d.startFrame();
+  };
+  bootScene(d,-1); save("01_01_power");
+  bootScene(d,250); save("01_02_reveal");
+  bootScene(d,950); save("01_03_radio");
+  bootScene(d,1600); save("01_04_diagnostics");
+  bootScene(d,2700); save("01_05_ready");
+  bootScene(d,2700,true); save("01_06_mismatch");
 
-  { MockDisplay d; d.startFrame(); cyber::boot(d, kMeshWolfIcon, kMeshWolfIconW, kMeshWolfIconH, "> ЗАГРУЗКА...", "> СБРОС: ПУСК x1 z0", "Ylgr v8.4.5"); d.dump("01_boot"); }
-  const uint32_t ts[] = { 150, 450, 900, 1500, 2400 };
-  for (int i = 0; i < 5; i++) {
-    MockDisplay d; d.startFrame();
-    cyber::SplashView s{kMeshWolfIcon, kMeshWolfIconW, kMeshWolfIconH, "Ylgr v8.4.5",
-                        "> MOW 868.731 SF7 OK", "> СБРОС: ПУСК x1", "> КОНТАКТОВ: 24", ts[i]};
-    cyber::splash(d, s);
-    snprintf(buf, sizeof(buf), "02_splash_%d", i); d.dump(buf);
-  }
+  drawHome(d,idle); save("02_01_idle","03_home_idle");
+  auto v=idle;
+  v.bottom="MOW --:--"; v.card="Нет RX"; v.detail="0 пак/мин";
+  drawHome(d,v); save("02_02_no_clock");
+  v=idle; v.ble="ПОИСК"; v.lower="PIN ******";
+  drawHome(d,v); save("02_03_search");
+  v=idle; v.ble="ВЫКЛ";
+  drawHome(d,v); save("02_04_off");
+  v.ble="СОН";
+  drawHome(d,v); save("02_05_sleep");
+  v.ble="ОКНО";v.lower="PIN ******";
+  drawHome(d,v); save("02_06_window");
+  v=idle;v.lower="USB";v.pct=100;
+  drawHome(d,v); save("02_07_usb");
+  v.lower="ЗАР";v.pct=61;
+  drawHome(d,v); save("02_08_charging");
+  v=idle;v.pct=8;v.lower="! 3.54В";v.bottom="MOW! 21:47";
+  drawHome(d,v); save("02_09_low");
+  drawHome(d,unread); save("02_10_direct","04_home_unread");
+  v=unread;v.card="ЛС 0  @1";v.sender=v.detail="#ЛЕС";v.mention=true;
+  drawHome(d,v,720); save("02_11_mention");
+  v=unread;v.card="ЛС 2  @1";v.detail="Северный патруль";v.lower="ACK узла";v.bottom="842 мс";
+  drawHome(d,v); save("02_12_mixed");
+  v=idle;v.lower="Жду ACK";v.bottom="Север";
+  drawHome(d,v); save("02_13_waiting");
+  v.lower="Повтор";drawHome(d,v); save("02_14_retry");
+  v.lower="ACK узла";v.bottom="842 мс";drawHome(d,v); save("02_15_delivered");
+  v.lower="Нет ACK";v.bottom="Ветер";drawHome(d,v); save("02_16_missing");
+  drawHome(d,unread,90); save("02_17_arrival");
+  drawHome(d,unread,720); save("02_18_alert");
+  drawHome(d,unread,1240); save("02_19_blink");
+  drawHome(d,unread,3360); save("02_20_return");
 
-  scenHome("03_home_idle",   87, false, 1, false, true,  0, "ШУМ -92  SNR +11.5", false);
-  scenHome("04_home_unread", 100, true, 2, false, true,  1, "НОВОЕ ЛС: 2", false);
-  scenHome("05_home_ack",    42, false, 0, true,  false, 2, "Жду ACK: Алиса К.", true);
-  scenHome("06_home_low",    8,  false, 0, false, true,  4, "Нет ACK: Алиса К.", true);
+  v=unread;v.sender="Северный патруль 12";drawHome(d,v,720);save("02_21_long_name");
+  v=idle;v.lower="+ Репитер";drawHome(d,v);save("02_22_no_hub");
+  v=idle;v.ble="ВЫКЛ";v.card="ЛС 0  @0";v.detail="RX 12с";v.lower="* Север";
+  drawHome(d,v);save("02_23_standalone");
+  v.detail="Нет RX";v.lower="Нет узлов";drawHome(d,v);save("02_24_no_contacts");
+  v.card="RX 12с";v.detail="-104 dBm";v.lower="SNR -12.5";v.bottom="Холм";
+  drawHome(d,v);save("02_25_coverage");
+  v.card="Нет RX";v.detail="RSSI --";v.lower="SNR --";v.bottom="+ Репитер";
+  drawHome(d,v);save("02_26_no_packets");
 
-  { // menu list
-    static const char* items[9] = { "PA: ЭКО -> ТУРБО", "Маяк в сеть", "Поиск репитеров", "Профиль МСК: OK",
-                                    "LED ЛС: НОЧЬ", "BLE: ВКЛ -> ВЫКЛ", "SOS в канал", "Выключить (Сон)", "< На Главную" };
-    cyber::ListRow rows[9];
-    for (int i = 0; i < 9; i++) rows[i] = { items[i], nullptr };
-    for (int s = 0; s < 2; s++) {
-      MockDisplay d; d.startFrame();
-      hdr(d, "МЕНЮ", "", 87, false, 0, 0);
-      cyber::list(d, rows, 9, s == 0 ? 3 : 8);
-      cyber::footer(d, "1x:вниз Удерж:выбор");
-      d.dump(s == 0 ? "07_menu_mid" : "08_menu_end");
-    }
+  auto tab=[&](ylgr::Page page,const char* name,const char* title,ylgr::Profile mode=ylgr::Phone){
+    header(d,name,title,ylgr::positionOf(mode,page));
+  };
+  auto inbox=[&](const char* title="Новых 1"){tab(ylgr::INBOX,"ЛС",title);};
+  inbox("Архив 0"); scene(d,"Нет личных","сообщений");footer(d,"Уд к контактам");save("03_01_empty");
+  inbox();message(d,"[ЛС 1х] Север","1м","Уже у моста. Ты далеко от вышки?",0,2);
+  footer(d,"Уд архив 12 и ответ");save("03_02_latest");
+  inbox();message(d,"[@ #Лес]","4м","Ветер: @Ёж, проверь связь на обратном пути.",0,2);
+  footer(d,"Уд архив 12 и ответ");save("03_03_mention");
+  const char* text="Поверни у сосны, затем по тропе вдоль реки. На развилке держись левее. Жду у смотровой вышки.";
+  for(int page=0;page<2;++page){
+    const int n=message(d,"[ЛС] Север","6м",text,page,3);
+    if(n!=2) return 6;
+    header(d,"АРХИВ",page ? "2/12  2/2":"2/12  1/2");
+    footer(d,page ? "1x след. Уд ответ":"1x лист  Уд ответ");
+    save(page ? "03_05_next":"03_04_archive",page ? nullptr:"17_archive");
   }
-  { // hub menu, last-but-one item
-    static const char* items[9] = { "Пинг / Сводка", "Тест покр. (15с)", "Трасса SNR (2x)", "Wi-Fi статус хаба", "Переподкл. Wi-Fi",
-                                    "LNA хаба: ВКЛ", "LNA хаба: ВЫКЛ", "Перезагрузить хаб", "< Назад" };
-    cyber::ListRow rows[9];
-    for (int i = 0; i < 9; i++) rows[i] = { items[i], nullptr };
-    MockDisplay d; d.startFrame();
-    hdr(d, "ХАБ", "пульт", 87, true, 0, 0);
-    cyber::list(d, rows, 9, 7);
-    cyber::footer(d, "1x:вниз Удерж:выбор");
-    d.dump("09_hub_menu");
+  header(d,"АРХИВ","16/16  1/1");
+  message(d,"[ЛС] Северный патруль 12","8м","Ёжик, как слышно? У меня всё хорошо.",0,3);
+  footer(d,"1x след. Уд ответ");save("03_06_long_name");
+  replies(d,"Север",1);save("03_07_templates_a");
+  replies(d,"Север",4);save("03_08_templates_b");
+  replies(d,"#Лес",7);save("03_09_templates_c");
+  replies(d,"#Лес",10);save("03_10_templates_d");
+  replies(d,"Северный патруль 12",13);save("03_11_templates_e");
+  replies(d,"#Лес",kQuickTemplateCount-1);save("03_12_sos_text");
+  inbox("Архив 0");scene(d,"Ошибка архива","Новые только в RAM");footer(d,"Уд к контактам");save("03_13_ram");
+  header(d,"АРХИВ","1/1  1/1");message(d,"[ЛС] Север","1м","Уже у моста.",0,3);
+  footer(d,"1x далее  Без ответа");save("03_14_no_reply");
+
+  auto nodes=[&](){tab(ylgr::CONTACTS,"УЗЛЫ","");};
+  nodes();scene(d,"Контактов","пока нет");footer(d,"Уд репитеры");save("04_01_empty");
+  const ListRow contacts[]={{"*Север","1х 1м"},{"*Ветер","0х 4м"},{"Туман","? 12м"}};
+  nodes();list(d,contacts,3,-1);footer(d,"Уд все контакты (12)");save("04_02_overview");
+  const ListRow all[]={{"*Север","1х"},{"*Ветер","0х"},{"Туман","?"},{"Северный патруль 12","12х"}};
+  header(d,"КОНТ","02/04");list(d,all,4,1);footer(d,"1x:след Уд:действие");save("04_03_list","10_contacts");
+  actions(d,"Ветер",0);save("04_04_actions");
+  actions(d,"Северный патруль 12",3);save("04_05_back");
+  int8_t snr[]={26,-4,12};uint8_t hashes[]={0xa2,0xc4,0x6e};
+  auto path=[&](bool wait,bool ok,bool direct,int hops){
+    trace(d,"Север",wait,ok,direct,wait?3020:842,hops,snr,hashes,16);
+  };
+  path(true,false,false,0);save("04_06_waiting");
+  path(false,true,true,1);save("04_07_direct");
+  path(false,true,true,2);save("04_08_relay");
+  path(false,true,false,3);save("04_09_found");
+  path(false,true,false,0);save("04_10_nearby");
+  path(false,false,false,0);save("04_11_timeout");
+  nodes();list(d,contacts,2,-1,2);
+  fit(d,0,41,128,"Жду ACK -> Север...");footer(d,"Уд все контакты (12)");save("04_12_ack");
+  header(d,"КОНТ","00/00");scene(d,"Список","пуст");footer(d,"1x:след Уд:действие");save("04_13_empty_list");
+
+  for(int mode=0;mode<2;++mode){
+    tab(ylgr::AIR,"ЭФИР","868.731",mode ? ylgr::Coverage : ylgr::Phone);
+    int8_t samples[60];
+    for(int i=0;i<60;i++)samples[i]=mode?-121:-113+int(51*pow(fabs(sin(i*.23)),12)+9*sin(i*1.6));
+    pair(d,14,mode?"-121 dBm":"-104 dBm",mode?"0 пак/м":"9 пак/м");
+    spectrum(d,samples,60,0);
+    if(!mode){
+      pair(d,43,"ADV FLOOD","20 с");
+    } else center(d,43,"Пока нет пакетов");
+    pair(d,54,mode?"SNR --":"SNR +4.5","Уд скан");
+    save(mode?"05_02_silent":"05_01_spectrum",mode?nullptr:"16_air");
   }
-  { // contacts list with right-aligned hops
-    cyber::ListRow rows[5] = { {"*Алиса К.", "1х 2м"}, {"*Demo Hub", "0х 5с"}, {"MSK-Repeater-4", "3х 1ч"}, {"Боб", "? 2д"}, {"Test", "2х 9м"} };
-    MockDisplay d; d.startFrame();
-    hdr(d, "КОНТ", "(5)", 87, false, 0, 0);
-    cyber::list(d, rows, 5, 1);
-    cyber::footer(d, "1x:след Уд:действие");
-    d.dump("10_contacts");
+  auto scan=[&](){header(d,"СКАН","репитеры");footer(d,"1x:скан Уд:трасса");};
+  scan();scene(d,"Слушаю","эфир...");save("05_03_scan");
+  scan();note(d,"ТИШИНА","Никого не найдено");save("05_04_none");
+  scan();pair(d,16,"Холм","+6/+4");pair(d,28,"Лесной перевал","+4/+3");pair(d,40,"Мост","-1/+2");save("05_05_results");
+  YlgrAir air;
+  YlgrAir::Cursor cursor;
+  const uint32_t now=7200000;
+  heard(d,air,cursor,now);save("05_06_empty");
+  const uint8_t flood[]={0x11,0x42,0,0,0,0,0}; // ADV, two 2-byte hops
+  const uint8_t direct[]={0x0e,0,0}; // ACK
+  for(int i=0;i<YlgrAir::Capacity;++i)
+    if(!air.push(flood,sizeof(flood),-12.5f,-104,now-(i==YlgrAir::Capacity-1 ? 20000 : 3700000)))return 8;
+  cursor.open(air);
+  if(!air.push(direct,sizeof(direct),4.25f,-91,now-3000) || cursor.index(air)!=1)return 8;
+  heard(d,air,cursor,now);save("05_07_packets");
+  cursor.enter(air);
+  heard(d,air,cursor,now);save("05_08_flood");
+  cursor.enter(air);
+  for(int i=2;i<YlgrAir::Capacity;++i)cursor.next(air);
+  heard(d,air,cursor,now);save("05_09_last");
+  cursor.next(air);cursor.enter(air);
+  heard(d,air,cursor,now);save("05_10_direct");
+
+  auto hub=[&](const char* title,const char* hint){
+    tab(ylgr::HUB,"ХАБ",title);if(hint)footer(d,hint);
+  };
+  hub("","Уд выбрать");note(d,"НЕ ВЫБРАН","Закрепи репитер");save("06_01_unset");
+  hub("Холм","Уд пульт");scene(d,"Мой хаб","Управление");save("06_02_ready");
+  hub("Холм",nullptr);scene(d,"Опрос...","По LoRa");save("06_03_waiting");
+  hub("Холм","Уд пульт");scene(d,"Нет ответа","за 6 с");save("06_04_timeout");
+  const KvRow stats[]={{"АПТАЙМ","12д05ч Ош:1.2k",0},{"RSSI","-101 SNR-12.5",0},
+                       {"ШУМ/ПИТ","-110 4.15В",0},{"RX/TX","69.3k/20.4k",0}};
+  hub("Холм 12с","Уд пульт");kv(d,stats,4);save("06_05_stats","18_hub");
+  auto walk=[&](bool active,const char* counts,const char* range,const char* age,const char* result){
+    hub("Холм",active?"Уд стоп  2x домой":"Уд пульт");
+    const KvRow rows[]={{"Ответы",counts,0},{"RX dBm",range,0},{"Ответ",age,0},
+                        {active?"Тест 15с":"Итог",result,0}};
+    kv(d,rows,4);
+  };
+  walk(true,"0/1","--","--","Нет ответа");save("06_06_walking");
+  walk(true,"8/9","-105..-84","3 с","-88 dBm");save("06_07_range");
+  remote(d,1,false);save("06_08_remote_a");
+  remote(d,4,false);save("06_09_remote_b");
+  remote(d,7,true);save("06_10_remote_c");
+  auto cliHeader=[&](){header(d,"ХАБ","Wi-Fi Хаба");};
+  cliHeader();note(d,"ЗАПРОС","Жду ответ 3 с");footer(d,"2x назад");save("06_11_cli_wait");
+  cliHeader();note(d,"НЕТ ОТВЕТА","Прошло 8 с");footer(d,"2x назад");save("06_12_cli_timeout");
+  for(int page=0;page<2;page++){
+    cliHeader();
+    if(cliReply(d,"Wi-Fi: connected\nRSSI: -69 dBm\nChannel: 6\nMode: STA\nReconnects: 0\nPower save: off",page)!=2)return 7;
+    save(page?"06_14_cli_next":"06_13_cli_reply");
   }
-  { // SYS diagnostics + MOW check
-    cyber::KvRow a[4] = { {"СБРОС", "BROWN x3", 2}, {"ПРЕД.", "DSLEEP PANIC", 0}, {"UP", "3ч12м (был 14м)", 0}, {"ПИТ.", "USB 4.19В 182K", 0} };
-    MockDisplay d; d.startFrame();
-    hdr(d, "СИС", "диагн.", 100, true, 5, 7);
-    cyber::kv(d, a, 4);
-    cyber::footer(d, "Удерж:вид  1x:далее");
-    d.dump("11_sys_diag");
-    cyber::KvRow b[4] = { {"ЧАСТОТА", "868.731", 1}, {"BW SF CR", "62.5 7 7", 1}, {"ХЕШ ПУТИ", "1 байт", 2}, {"ПОЯС", "UTC+3", 1} };
-    MockDisplay e; e.startFrame();
-    hdr(e, "СИС", "МСК", 87, false, 5, 7);
-    cyber::kv(e, b, 4);
-    cyber::footer(e, "Удерж:применить МСК");
-    e.dump("12_sys_mow");
+  header(d,"ХАБ","Ребут Хаба");cliReply(d,"Ребут отправлен",0);save("06_15_reboot_sent");
+
+  remote(d,1,true);save("06_16_stop");
+  walk(true,"0/1","--","--","Жду...");save("06_17_test_wait");
+  walk(false,"8/9","-105..-84","8 с","-88 dBm");save("06_18_result");
+  walk(false,"8/9","-105..-84","8 с","Прервано");save("06_19_interrupted");
+  hub("","Уд выбрать");note(d,"НЕТ УЗЛА","Проверь контакты");save("06_20_missing");
+  hub("Мост","Уд пробы");scene(d,"Репитер","Гость");save("06_21_guest");
+  hub("Мост 12с","Уд пробы");kv(d,stats,4);save("06_22_guest_stats");
+  hub("Лес","Уд пробы");scene(d,"Репитер","Без пульта");save("06_23_unknown");
+  const KvRow probe[]={{"Ответ","Получен",0},{"RX здесь","-93 dBm",0},{"Доступ","Проба",0}};
+  hub("Лес 12с","Уд пробы");kv(d,probe,3);save("06_24_probe");
+  remote(d,0,false,false);save("06_25_probes");
+  remote(d,2,true,false);save("06_26_guest_trace");
+  const ListRow pins[]={{"*Холм","AABB11"},{"Лесной перевал","CCDD22"},{"Мост","EEFF33"},
+                        {"Снять закреп",nullptr},{"Вернуть исходный",nullptr},{"< Назад",nullptr}};
+  header(d,"РЕПИТЕР","2/6");list(d,pins,6,1);footer(d,"1x вниз  Уд выбор");save("06_27_pinned");
+  header(d,"РЕПИТЕР","5/6");list(d,pins,6,4);footer(d,"1x вниз  Уд выбор");save("06_28_restore");
+  header(d,"РЕПИТЕР","1/3");list(d,pins+3,3,0);footer(d,"Нет репитеров");save("06_29_empty");
+
+  auto systemPage=[&](const char* title,const KvRow* r,const char* hint="Удерж:вид  1x:далее"){
+    tab(ylgr::SYS,"СИС",title);kv(d,r,4);footer(d,hint);
+  };
+  for(int bad=0;bad<=1;bad++){
+    const KvRow r[]={{"СБРОС",bad?"INT_WDT x4":"USB x3",uint8_t(1+bad)},
+      {"ПРЕД.",bad?"PANIC USB":"POWER",0},{"UP","3ч (был 1ч)",0},{"ПИТ.","БАТ 4.08В 182K",0}};
+    systemPage("диагн.",r);
+    save(bad?"07_02_reset":"07_01_diag",bad?nullptr:"11_sys_diag");
   }
-  { MockDisplay d; d.startFrame();   // top-level MENU summary page
-    hdr(d, "МЕНЮ", "YLGR v8.4.5", 87, false, 6, 7);
-    cyber::KvRow r[4] = { {"PA / TX", "ЭКО 16dBm", 0}, {"LED ЛС", "НОЧЬ", 0}, {"BLE", "ВКЛ", 0}, {"СОФТ", "Ylgr by RudyWolf", 0} };
-    cyber::kv(d, r, 4);
-    cyber::footer(d, "Удерж: открыть меню");
-    d.dump("19_menu_page"); }
-  { MockDisplay d; d.startFrame();   // SYS about page (_sys_view == 3)
-    hdr(d, "СИС", "о софте", 100, true, 5, 7);
-    cyber::KvRow r[4] = { {"СОФТ", "Ylgr v8.4.5", 0}, {"АВТОР", "by RudyWolf", 0}, {"БАЗА", "MeshCore 1.18.0+", 0}, {"ПЛАТА", "Heltec V4.2 PA", 0} };
-    cyber::kv(d, r, 4);
-    cyber::footer(d, "Удерж:вид  1x:далее");
-    d.dump("21_sys_about"); }
-  { MockDisplay d; d.startFrame();   // SYS battery page (_sys_view == 4): measured discharge
-    hdr(d, "СИС", "батарея", 71, false, 5, 7);
-    cyber::KvRow r[4] = { {"ПИТАНИЕ", "БАТАРЕЯ", 0}, {"НА БАТАРЕЕ", "5ч12м", 0}, {"ЗАРЯД", "87% > 71%", 0}, {"РАСХОД", "3.1%/ч 23ч", 0} };
-    cyber::kv(d, r, 4);
-    cyber::footer(d, "Удерж:вид  1x:далее");
-    d.dump("22_sys_batt"); }
-  { MockDisplay d; d.startFrame();   // SYS battery page right after unplugging / on a charger
-    hdr(d, "СИС", "батарея", 100, true, 5, 7);
-    cyber::KvRow r[4] = { {"ПИТАНИЕ", "ЗАРЯДКА", 0}, {"НА БАТАРЕЕ", "--", 0}, {"ЗАРЯД", "100%", 0}, {"РАСХОД", "--", 0} };
-    cyber::kv(d, r, 4);
-    cyber::footer(d, "Удерж:вид  1x:далее");
-    d.dump("23_sys_batt_chg"); }
-  { MockDisplay d; d.startFrame();
-    hdr(d, "МЕНЮ", "выкл.", 87, false, 0, 0);
-    cyber::confirm(d, "ВЫКЛЮЧИТЬ?", "Пейджер уйдёт в сон", "Разбудит кнопка", "Удерж:ДА  1x:отмена");
-    d.dump("20_confirm_off"); }
-  { MockDisplay d; d.startFrame();
-    hdr(d, "СИС", "МСК", 87, false, 0, 0);
-    cyber::confirm(d, "ПРОФИЛЬ МСК?", "868.731  SF7  CR7", "BW62.5 хеш2Б UTC+3", "Удерж:ДА  1x:отмена");
-    d.dump("13_confirm_mow"); }
-  { MockDisplay d; d.startFrame();
-    hdr(d, "МЕНЮ", "профиль МСК", 87, false, 0, 0);
-    cyber::confirm(d, "ПРОФИЛЬ МСК?", "868.731  SF7  CR7", "BW62.5 хеш2Б UTC+3", "Удерж:ДА  1x:отмена");
-    d.dump("13_confirm_mow"); }
-  { MockDisplay d; d.startFrame();
-    hdr(d, "МЕНЮ", "SOS", 87, false, 0, 0);
-    cyber::confirm(d, "ОТПРАВИТЬ SOS?", "Канал0 + избранные", "ТУРБО, до 3 попыток", "Удерж:SOS  1x:отмена");
-    d.dump("14_confirm_sos"); }
-  { MockDisplay d; d.startFrame();
-    hdr(d, "ЛС", "личные+@", 87, false, 1, 7);
-    cyber::empty(d, "// НЕТ СООБЩЕНИЙ", "(каналы скрыты)");
-    cyber::footer(d, "Удерж: написать конт.");
-    d.dump("15_inbox_empty"); }
-  { // air page: text + spectrum + recents (composition mirrors UITask AIR page)
-    int8_t ring[60];
-    for (int i = 0; i < 60; i++) ring[i] = (int8_t)(-108 + (int)(14 * sin(i * 0.35)) + ((i % 11 == 0) ? 22 : 0));
-    MockDisplay d; d.startFrame();
-    hdr(d, "ЭФИР", "868.731", 87, false, 3, 7);
-    d.setCursor(0, 17); d.print("Шум:-107 Пак/м:14");
-    cyber::spectrum(d, ring, 60, 0);
-    d.setCursor(0, 44); d.print("0х Demo Hub        5с");
-    d.setCursor(0, 54); d.print("2х MSK-Repeater-4  1м");
-    d.dump("16_air"); }
-  { MockDisplay d; d.startFrame();
-    hdr(d, "ЛС", "2/7 | 3м", 87, false, 0, 0);
-    d.drawTextEllipsized(0, 15, 128, "[ЛС 1х] Алиса К.");
-    d.setCursor(0, 25);
-    d.printWordWrapPaged("Привет! Буду через 15 минут, выхожу из дома сейчас. Встретимся у входа, ок?", 128, 0, 3);
-    cyber::footer(d, "1x:лист Уд:ответ");
-    d.dump("17_archive"); }
-  { MockDisplay d; d.startFrame();
-    hdr(d, "ХАБ", "Demo 12с", 87, false, 4, 7);
-    cyber::KvRow r[4] = { {"АПТАЙМ", "3ч12м Ош:0", 0}, {"RSSI", "-35 SNR+12.5", 0}, {"ШУМ/ПИТ", "-86 4.15В", 0}, {"RX/TX", "235/51", 0} };
-    cyber::kv(d, r, 4);
-    cyber::footer(d, "Удерж: пульт хаба");
-    d.dump("18_hub"); }
-  { MockDisplay d; d.startFrame();   // worst case: long uptime and compact 5-digit/6-digit counters
-    hdr(d, "ХАБ", "Demo 12с", 87, false, 4, 7);
-    cyber::KvRow r[4] = { {"АПТАЙМ", "12д05ч Ош:1.2k", 0}, {"RSSI", "-101 SNR-12.5", 0}, {"ШУМ/ПИТ", "-110 4.15В", 0}, {"RX/TX", "1.2M/456k", 0} };
-    cyber::kv(d, r, 4);
-    cyber::footer(d, "Удерж: пульт хаба");
-    d.dump("18b_hub_big"); }
-  { MockDisplay d; d.startFrame();   // coverage walk before the first reply
-    hdr(d, "ХАБ", "Demo 12с", 87, false, 4, 7);
-    cyber::KvRow r[4] = { {"АВТО", "0/1 --", 0}, {"RSSI", "--", 0}, {"ШУМ/ПИТ", "--", 0}, {"RX/TX", "--", 0} };
-    cyber::kv(d, r, 4);
-    cyber::footer(d, "Удерж: пульт / стоп");
-    d.dump("18c_hub_walk"); }
+  for(int bad=0;bad<=1;bad++){
+    const KvRow r[]={{"ЧАСТОТА","868.731",1},{"BW SF CR","62.5 7 7",1},
+      {"ХЕШ ПУТИ",bad?"1Б":"2Б",uint8_t(1+bad)},{"ПОЯС","UTC+3",1}};
+    systemPage("МСК",r,bad?"Удерж:применить МСК":"Удерж:вид  1x:далее");
+    save(bad?"07_04_mismatch":"07_03_mow");
+  }
+  for(int bad=0;bad<=1;bad++){
+    const KvRow r[]={{"СОН","312 / 42",0},{"ISR пред",bad?"260017":"1336",uint8_t(bad*2)},
+     {"DIO1",bad?"4 / 1":"1 / 1",uint8_t(1+bad)},{"КУЧА","182K",0}};
+    systemPage("сон/ISR",r,"сейчас / прошлый");save(bad?"07_06_irq":"07_05_sleep");
+  }
+  const KvRow about[]={{"СОФТ",version,0},{"АВТОР","by RudyWolf",0},{"БАЗА","MeshCore 1.18.0+",0},{"ПЛАТА","Heltec V4.2 PA",0}};
+  systemPage("о софте",about);save("07_07_about");
+  auto battery=[&](const char* supply,const char* dur,const char* pct,const char* rate,const char* name){
+    const KvRow r[]={{"ПИТАНИЕ",supply,0},{"НА БАТАРЕЕ",dur,0},{"ЗАРЯД",pct,0},{"РАСХОД",rate,0}};
+    systemPage("батарея",r);save(name);
+  };
+  battery("БАТАРЕЯ","4ч","95% > 87%","2.0%/ч 43ч","07_08_battery");
+  battery("БАТАРЕЯ","--","87%","жду 2 мин","07_09_sampling");
+  battery("БАТАРЕЯ","6м","87% > 87%","мало данных","07_10_small");
+  battery("USB","--","87%","--","07_11_usb");
+  battery("ЗАРЯДКА","--","87%","--","07_12_charge");
+
+  tab(ylgr::MENU,"МЕНЮ",shortVerTag(version));
+  const KvRow overview[]={{"PA / TX","ЭКО 16dBm",0},{"LED ЛС","НОЧЬ",0},{"BLE","СВЯЗЬ",0},{"Режим",profileName(ylgr::Phone),0}};
+  kv(d,overview,4);footer(d,"Удерж: открыть меню");save("08_01_overview");
+  menu(d,1,false,true,1,true,30,false,true);save("08_02_radio");
+  menu(d,4,false,true,1,true,30,false,true);save("08_03_led","07_menu_mid");
+  menu(d,7,false,true,1,true,30,false,true);save("08_04_screen");
+  menu(d,10,false,true,1,true,30,false,true);save("08_05_window");
+
+  menu(d,0,true,false,0,false,300,true,false);save("08_06_turbo");
+  menu(d,5,true,false,2,false,300,true,false);save("08_07_disabled");
+  menu(d,9,true,false,2,false,300,true,false);save("08_08_always");
+  menu(d,11,false,true,1,true,30,false,true);save("08_09_system");
+  menu(d,12,false,true,1,true,30,false,true);save("08_10_mode");
+  profiles(d,ylgr::Standalone,ylgr::Phone);save("08_11_phone");
+  profiles(d,ylgr::Phone,ylgr::Standalone);save("08_12_standalone");
+  profiles(d,ylgr::Coverage,ylgr::Coverage);save("08_13_coverage");
+
+  dialog(d,Dialog::Mow);save("09_01_mow");
+  dialog(d,Dialog::Reboot);save("09_02_reboot");
+  dialog(d,Dialog::Sos);save("09_03_sos");
+  dialog(d,Dialog::Power);save("09_04_power");
+  powerDown(d);save("09_05_release");
+  flatBattery(d);save("09_06_low");
+  save("09_07_dark");
+
+  auto banner=[&](const char* text,const char* file){drawHome(d,idle);alert(d,text);save(file);};
+  banner("SOS в очереди","10_01_queued");
+  banner("SOS: повтор ЛС 30с","10_02_retry");
+  banner("SOS: канал в очереди","10_03_channel");
+  banner("SOS: ACK 1/3","10_04_partial");
+  banner("SOS итог: ACK 3/3","10_05_all");
+  banner("SOS: нет ACK","10_06_missing");
+  banner("Ошибка SOS","10_07_failed");
+  banner("SOS уже запущен","10_08_busy");
+  banner("SOS: ЛС без канала","10_09_dm_only");
+  banner("SOS: канал, ЛС 30с","10_10_channel_retry");
+  banner("SOS: сбой ЛС","10_11_direct_error");
+  banner("SOS завершается","10_12_finishing");
+  banner("SOS итог: ACK 1/3","10_13_result_partial");
+
+  // Off the home screen these use a popup, not the C3/C4 reaction.
+  auto notice=[&](const char* text,const char* file){
+    nodes();list(d,contacts,3,-1);footer(d,"Уд все контакты (12)");alert(d,text);save(file);
+  };
+  notice("[ЛС] Север","11_01_message");
+  notice("[@ТЕГ] #Лес","11_02_mention");
+  notice("[ЛС] Северный патруль Уральских гор","11_03_long_name");
+  banner("Маяк ушёл в сеть!","11_04_success");
+  banner("Ошибка отправки","11_05_failure");
+  banner("Идёт отправка","11_06_busy");
+  banner("Канал изменён","11_07_changed");
+  banner("ACK узла: 842мс","11_08_ack");
+  notice("Проверь адресата","11_09_recipient");
+  notice("Запись вытеснена","11_10_evicted");
+  notice("Маршрут сброшен!","11_11_reset");
+  notice("Ошибка трассы","11_12_trace_error");
+  notice("Канал: без ACK","11_13_channel");
+  auto hubNotice=[&](const char* text,const char* file){remote(d,0,false);alert(d,text);save(file);};
+  auto setting=[&](const char* text,const char* file){menu(d,4,false,true,1,true,120,false,true);alert(d,text);save(file);};
+  hubNotice("Запрос недоступен","11_14_hub_unavailable");
+  hubNotice("Автостоп: 30 мин","11_15_stop");
+  setting("МСК применён","11_16_mow");
+  setting("Экран: 120 сек","11_17_screen");
+  setting("LED ЛС: тихо 23-08","11_18_led");
+  setting("BLE окно: ВКЛ","11_19_window");
+  setting("PA: ТУРБО (28dBm)","11_20_turbo");
+
+  tab(ylgr::CHANNELS,"КАНАЛЫ","0");scene(d,"Нет каналов","в памяти");footer(d,"1x далее");save("12_01_empty");
+  const ListRow channels[]={{"00 Public",nullptr},{"03 #Лес","+2"},{"12 #Северный патруль","+1"}};
+  tab(ylgr::CHANNELS,"КАНАЛЫ","3");list(d,channels,3,-1);footer(d,"Уд список каналов");save("12_02_overview");
+  header(d,"КАНАЛЫ","2/3");list(d,channels,3,1);footer(d,"1x вниз  Уд выбор");save("12_03_picker");
+  header(d,"КАНАЛ","Public");scene(d,"Сообщений","пока нет");footer(d,"Уд писать  2x назад");save("12_04_no_posts");
+  for(int page=0;page<2;++page){
+    if(message(d,"#Лес","6м",text,page,3)!=2)return 9;
+    header(d,"КАНАЛ",page?"1/3  2/2":"1/3  1/2");
+    footer(d,page?"1x след. Уд писать":"1x лист  Уд писать");
+    save(page?"12_06_next":"12_05_post");
+  }
+  message(d,"Я > #Лес","8м",kQuickTemplates[2],0,3);
+  header(d,"КАНАЛ","2/3  1/1");footer(d,"1x след. Уд писать");save("12_07_mine");
+  header(d,"КАНАЛ","");scene(d,"Канал изменён","Выбери заново");footer(d,"2x к каналам");save("12_08_changed");
+
+  for(int bad=0;bad<=1;++bad){
+    tab(ylgr::TOOLS,"СЕРВИС",bad?"MOW!":"MOW",bad?ylgr::Coverage:ylgr::Phone);
+    const KvRow rows[]={{"Узел",bad?"Не выбран":"Холм",0},{"Ответ",bad?"--":"12с",0},
+                        {"Профиль",bad?"Проверить":"MOW OK",uint8_t(bad*2)}};
+    kv(d,rows,3);footer(d,"Уд инструменты");save(bad?"13_02_mismatch":"13_01_overview");
+  }
+  tools(d,1,false);save("13_03_pin");
+  tools(d,2,true);save("13_04_stop");
+  tools(d,4,false);save("13_05_packets");
+  tools(d,7,false);save("13_06_mow");
+  mowInfo(d,false,true);save("13_07_preset");
+  mowInfo(d,false,false);save("13_08_check");
+  mowInfo(d,true,true);save("13_09_routes");
   return 0;
 }

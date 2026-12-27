@@ -131,6 +131,34 @@ struct MeshFixture {
 
 }  // namespace
 
+TEST(CompanionDelivery, RefusedAckSlotReleasesPacketBeforeQueueing) {
+  struct Queue : DummyPacketManager {
+    mesh::Packet packet{};
+    int allocations = 0, releases = 0, queued = 0;
+    mesh::Packet* allocNew() override { ++allocations; return &packet; }
+    void free(mesh::Packet* p) override { EXPECT_EQ(p, &packet); ++releases; }
+    void queueOutbound(mesh::Packet*, uint8_t, uint32_t) override { ++queued; }
+  } queue;
+  struct Companion : TestChatMesh {
+    using TestChatMesh::TestChatMesh;
+    bool busy = true;
+    bool canTrackAck(uint32_t) const override { return !busy; }
+  };
+  MeshFixture fx;
+  Companion chat(fx.radio, fx.ms, fx.rng, fx.rtc, queue, fx.tables);
+  ContactInfo recipient{};
+  recipient.id.pub_key[0] = 9;
+  recipient.out_path_len = 0;
+  uint32_t ack = 0, timeout = 0;
+  EXPECT_EQ(MSG_SEND_FAILED, chat.sendMessage(recipient, 10, 0, "test", ack, timeout));
+  EXPECT_EQ(1, queue.allocations);
+  EXPECT_EQ(1, queue.releases);
+  EXPECT_EQ(0, queue.queued);
+  chat.busy = false;
+  EXPECT_EQ(MSG_SEND_SENT_DIRECT, chat.sendMessage(recipient, 11, 0, "test", ack, timeout));
+  EXPECT_EQ(1, queue.queued);
+}
+
 TEST(EmptyContactSlots, ZeroPubKeyProducesAllZeroSharedSecretForAnyPrivateKey) {
   ContactInfo empty_slot;
   memset(&empty_slot, 0, sizeof(empty_slot));

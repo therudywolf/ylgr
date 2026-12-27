@@ -1,0 +1,1193 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#090e18">
+<title>YLGR · Пейджер / Затмение</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--white:#f0f5ff;--muted:#a3b2c7;--ice:#91e7e4;--hot:#ff8968;--edge:#ffffff21;--thin:1px solid var(--edge);--mono:Consolas,'Courier New',monospace;font:16px/1.44 'Segoe UI',system-ui,sans-serif}
+body{margin:0;background:#080e17;color:var(--white);min-height:100vh}
+button,select{font:inherit;color:inherit;cursor:pointer}
+button{border:none;background:none;padding:0;touch-action:manipulation}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--ice);outline-offset:3px}
+svg{display:block;flex:none}
+button svg{width:19px;height:19px}
+#forest{position:fixed;inset:0;z-index:-1;width:100%;height:100%;pointer-events:none}
+.wrap{max-width:1220px;margin:0 auto;padding:0 40px}
+header,footer,.row,.tag,.reset,.label,.brand,.signal,.keyinfo,.step{display:flex;align-items:center}
+header,footer,.row{justify-content:space-between;gap:14px}
+header{height:88px;border-bottom:var(--thin)}
+.brand{gap:15px}.brand strong{font:bold 27px/1 var(--mono);letter-spacing:.13em}.brand small{padding-left:17px;border-left:var(--thin);font-size:15px;color:#c1cee0}
+.brand canvas{width:42px;height:45px;image-rendering:pixelated}
+.tag{color:var(--ice);gap:8px;font:12px var(--mono);text-transform:uppercase;letter-spacing:.1em}
+.tag:before{content:'';background:currentColor;border-radius:50%;width:7px;height:7px;box-shadow:0 0 11px #8ce2de8a}
+.reset{gap:7px;color:var(--muted);font-size:14px}.reset:hover{color:white}
+main{display:grid;grid-template-columns:minmax(0,1.72fr) minmax(320px,1fr);align-items:start;gap:clamp(28px,5vw,80px);margin:clamp(30px,5.6vh,74px) 0 38px}
+.station{max-width:650px;margin:auto 0;width:100%}
+.eyebrow{font:12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ice)}
+.step{gap:6px}.step i{height:4px;width:13px;border-radius:3px;background:#62729088}.step i.on{background:var(--ice);box-shadow:0 0 10px #87dbde52}
+.label{gap:12px;font-size:15px;color:#cdd7e8}
+.label b{font-weight:600;color:white}
+.meta{margin:0 4px 18px}
+.device{position:relative;isolation:isolate;border-radius:9% / 12%;padding:6.5% 7.3% 3.8%;background:linear-gradient(124deg,#434b58 0%,#282e3a 33%,#1d222b 65%,#323a45);box-shadow:inset 0 2px 2px #cbd6ef69,inset 2px 0 3px #98a8bf40,inset -2px -2px 2px #13171f,0 1px 0 2px #080c12,0 7px 0 1px #171e26,0 10px 0 1px #090e14,0 28px 42px -10px #000b}
+.device:before{content:'';position:absolute;inset:1.55%;z-index:-1;border:1px solid #0006;box-shadow:inset 0 1px 0 #fff2,0 1px 0 #fff1;border-radius:8% / 11%}
+.screw{position:absolute;background:linear-gradient(145deg,#191d28,#3a404a);width:2.1%;aspect-ratio:1;border-radius:50%;box-shadow:inset 1px 2px 3px #0009,0 1px 1px #ffffff57}
+.screw:before{position:absolute;content:'';inset:25%;background:#090d14;clip-path:polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%)}
+.tl{top:5%;left:4%}.tr{top:5%;right:4%}.bl{bottom:5%;left:4%}.br{bottom:5%;right:4%}
+.glass{background:linear-gradient(155deg,#10161b,#000 52%);padding:4.6% 4.1%;border-radius:5% / 9%;box-shadow:0 2px 2px #fff3,0 -2px 1px 1px #0e1015,inset 0 0 0 3px #06090d,inset 0 2px 5px 3px black}
+#oled{width:100%;height:auto;aspect-ratio:2;display:block;image-rendering:pixelated;filter:drop-shadow(0 0 3px #abeaff24);background:black}
+.console{display:flex;align-items:center;justify-content:space-between;padding:4% 2.5% 0 3%;gap:5%}
+.stamp{display:flex;align-items:center;gap:9px;color:#bdc8d6;letter-spacing:.17em;font:bold clamp(14px,2.1vw,25px) var(--mono);text-shadow:1px 1px 0 #000}
+.slashes{transform:skewX(-22deg);width:1em;height:.75em;background:repeating-linear-gradient(90deg,currentColor 0 19%,transparent 19% 35%);color:var(--hot)}
+.grill{display:flex;align-items:center;justify-content:center;gap:6%;width:22%;margin-right:5%}
+.grill i{width:6%;aspect-ratio:1/5;box-shadow:0 1px 1px #fff3,inset 2px 2px 2px #000;border-radius:50px;background:#141a21}
+.grill i:nth-child(1),.grill i:last-child{aspect-ratio:1/2.5}.grill i:nth-child(2),.grill i:nth-child(6){aspect-ratio:1/4}
+#key{display:grid;place-items:center;position:relative;isolation:isolate;width:18%;min-width:50px;aspect-ratio:1;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;outline-offset:6px;border-radius:50%;background:conic-gradient(var(--ice) var(--fill,0%),#11161e 0);box-shadow:0 -1px 3px #000,0 2px 2px #fff3,0 0 0 4px #181d25; -webkit-tap-highlight-color:transparent}
+#key:before{content:'';position:absolute;inset:8%;background:radial-gradient(ellipse at 42% 25%,#ffa17b,#ff7851 66%,#e56141);box-shadow:0 -2px 0 #ffccad,inset 0 -3px 4px #b34328,0 4px 0 #80321f,0 7px 6px #000a;border-radius:50%;transform:translateY(-3%);transition:transform 55ms}
+#key:after{content:'';position:absolute;border:2px solid #7e331d96;inset:37%;border-radius:50%;box-shadow:0 1px 0 #ffbc9466;transform:translateY(-6%)}
+#key:hover:before{filter:brightness(1.09)}
+#key.pressed:before{transform:translateY(3%) scale(.975);box-shadow:inset 0 2px 4px #8e3724,0 1px 0 #7d3321}
+#key.pressed:after{transform:translateY(12%)}
+#key.done{box-shadow:0 0 15px #8ef0e788,0 0 0 3px var(--ice)}
+.keys{display:grid;grid-template-columns:repeat(3,1fr);margin:36px 0 14px}
+.keys>div{display:grid;gap:5px;border-right:var(--thin);padding:0 10px;text-align:center}
+.keys>div:last-child{border:0}.keys b{font-size:15px;font-weight:600}.keys small{font-size:13px;color:var(--muted)}
+.keyinfo{gap:8px;font-size:13px;color:#becbdd;justify-content:center;text-align:center;margin-top:22px}
+kbd{font:12px var(--mono);padding:3px 10px;border:1px solid #ffffff3b;background:#162030;border-radius:5px;box-shadow:0 2px 0 #0006}
+aside{background:linear-gradient(145deg,#152031f2,#0e1624fa);border:var(--thin);border-radius:22px;box-shadow:0 15px 65px #03071542;padding:24px;min-width:0}
+.tabs{display:flex;gap:24px;border-bottom:var(--thin);margin-bottom:20px}
+.tabs button{font-weight:600;color:var(--muted);padding:0 0 13px;border-bottom:2px solid transparent;font-size:17px}
+.tabs button[aria-pressed=true]{color:white;border-color:var(--ice)}
+#send{background:#a3ebe5;display:flex;align-items:center;gap:12px;border-radius:13px;color:#0c3237;text-align:left;width:100%;padding:15px;transition:background .15s}
+#send:hover{background:#c9fff9}#send:active{transform:translateY(1px)}
+#send>svg:first-child{width:26px;height:26px}#send>svg:last-child{margin-left:auto}
+#send b,#send small{display:block}#send b{font-size:16px;font-weight:650}#send small{font-size:13px;margin-top:2px;color:#225157}
+.events{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:12px 0 19px}
+.events button{display:flex;align-items:center;gap:10px;text-align:left;background:#ffffff06;padding:12px;border:var(--thin);border-radius:11px;font-size:14px}
+.events button:hover,.jump:hover{background:#a5cbf01b;border-color:#94b1c555}
+.events svg,.jump svg{color:#aeccd9}
+button:disabled,select:disabled{opacity:.48;cursor:default}
+.options{display:grid;gap:9px;border-top:var(--thin);padding-top:16px}
+.options label{display:flex;gap:10px;justify-content:space-between;align-items:center;color:#c6d3e2;font-size:14px}
+select{appearance:none;min-width:0;background:#111b2b;border:var(--thin);border-radius:9px;padding:8px 26px 8px 11px;width:56%;background-image:linear-gradient(45deg,transparent 50%,#a5b8cc 50%),linear-gradient(135deg,#a5b8cc 50%,transparent 50%);background-position:calc(100% - 14px) 51%,calc(100% - 10px) 51%;background-size:4px 4px;background-repeat:no-repeat}
+select:hover{border-color:#9bb6cb77}
+#log{font-size:14px;color:#cad6e5;min-height:3em;line-height:1.45;margin:18px 0 0}
+#log:before{content:'› ';color:var(--ice);font-weight:bold}
+#gallery{max-height:490px;overflow:auto;scrollbar-color:#405472 transparent;scrollbar-width:thin;padding-right:6px}
+.jump{display:flex;align-items:center;gap:13px;text-align:left;width:100%;font-size:15px;padding:10px 8px;border-radius:8px}
+.jump em{font:12px var(--mono);color:var(--muted);min-width:22px}
+.jump.active{color:var(--ice);background:#82efe410}
+#gallery h3{margin:15px 6px 6px;color:var(--muted);font:12px var(--mono);letter-spacing:.1em;text-transform:uppercase}
+#gallery h3:first-child{margin-top:0}
+footer{border-top:var(--thin);padding:18px 0 26px;color:var(--muted);font-size:13px}
+footer span:last-child{font:12px var(--mono);letter-spacing:.07em}
+[hidden]{display:none!important}
+@media(min-width:941px) and (max-height:820px){header{height:64px}main{margin:24px 0;gap:5%}.station{max-width:575px;margin:auto}.keys{margin-top:29px}.keyinfo{margin-top:15px}aside{padding:18px}.events button{padding:10px}#log{margin-top:13px}}
+@media(max-width:940px){.wrap{max-width:690px;padding:0 22px}main{display:flex;flex-direction:column;gap:26px;margin:25px 0}header{height:72px}aside{width:100%}.station{margin:0}footer{flex-wrap:wrap}.keyinfo{margin-top:14px}.keys{margin-top:29px}.brand small{display:none}}
+@media(max-width:520px){.wrap{padding:0 14px}header{height:60px}.brand{gap:6px}.brand canvas{width:29px;height:31px}.brand strong{font-size:21px}.tag{font-size:10px;letter-spacing:.03em}.reset{font-size:0;gap:0;padding:7px}.meta{margin-bottom:13px}.label{font-size:13px}.eyebrow{font-size:10px}.step{gap:3px}.step i{width:9px}.keys small{font-size:11px}.keys b{font-size:13px}.keys>div{padding:0 4px}.keys{margin-bottom:10px}.keyinfo{font-size:12px}aside{padding:16px}.events button{font-size:13px;padding:11px 8px;gap:7px}footer{gap:8px}.options label{font-size:13px}.options select{width:57%}main{gap:19px;margin-top:18px}.tabs button{font-size:16px}.device{padding-bottom:4.8%}}
+
+/* Scenario selection stays outside the one-button device. */
+.profiles{display:flex;gap:6px;padding:5px;border:var(--thin);border-radius:14px;background:#080e18c9;margin:0 0 20px}
+.profiles button{flex:1;font-size:14px;min-height:44px;border-radius:10px;display:flex;justify-content:center;align-items:center;gap:8px;color:#c6d3e2}
+.profiles button:hover{background:#ffffff0b}
+.profiles button[aria-pressed=true]{color:var(--ice);background:#19353f;box-shadow:inset 0 0 0 1px #91e7e438}
+#scenario{font-size:14px;color:#c6d3e2;margin:0 0 15px}
+#pinBar{display:flex;align-items:center;gap:8px;justify-content:space-between;padding:11px 1px;border-bottom:var(--thin);margin-bottom:13px;font-size:14px}
+#pinBar button{color:var(--ice);font-weight:600;display:flex;gap:7px;align-items:center}
+#pinBar button:hover{text-decoration:underline}
+#pinBar span{color:var(--muted)}
+#pinBar button svg{width:15px}
+#mowBadge{color:var(--ice);font:13px var(--mono);letter-spacing:.04em}
+#network{color:#c6d3e2;font-size:14px}
+#network h3{margin:8px 0;color:var(--white);font-size:16px}
+#network p{margin:7px 0 14px}
+.metrics{border-top:var(--thin);margin:14px 0 16px}
+.metrics div{display:flex;justify-content:space-between;border-bottom:var(--thin);padding:9px 0}
+.metrics b{font:14px var(--mono);color:var(--ice)}
+#network button,.plain{padding:9px 12px;border-radius:10px;background:#1a303d;color:var(--ice);font-size:14px}
+.pinForm{display:flex;gap:6px;margin:9px 0 6px}
+.pinForm input{flex:1;min-width:0;font:inherit;border:var(--thin);border-radius:10px;padding:9px;background:#0f1724}
+#network small{display:block;color:var(--muted);font-size:12px}
+#network .pairButtons{display:flex;gap:6px;flex-wrap:wrap}
+#log{margin-top:12px}
+#log:empty{display:none}
+.events{gap:7px;margin:10px 0 14px}
+.events button{padding:10px 9px}
+.tabs{gap:18px;margin-bottom:12px}
+.tabs button{font-size:16px}
+aside{padding:21px}
+main{margin-top:30px}
+#gallery{max-height:588px}
+@media(min-width:941px) and (max-height:850px){
+ main{margin-top:19px;gap:4%}.profiles{margin-bottom:13px}.profiles button{min-height:34px}
+ aside{padding:16px 19px}#scenario{margin-bottom:10px}.tabs button{padding-bottom:10px}
+ #pinBar{padding:8px 0;margin-bottom:11px}#send{padding:11px}.events button{padding:8px}
+ .options{gap:6px;padding-top:12px}#log{margin-top:10px;font-size:13px}#gallery{max-height:502px}
+}
+@media(max-width:940px){main{margin-top:20px}.profiles{margin-bottom:14px}}
+@media(max-width:520px){.profiles button{gap:3px;font-size:12px;min-height:39px}.profiles svg{display:none}.profiles{gap:3px;padding:3px}.tabs{gap:14px}.tabs button{font-size:14px}aside{padding:15px}.events button{font-size:13px}#pinBar{font-size:13px}#scenario{font-size:13px}}
+</style></head>
+<body>
+<canvas id="forest" aria-hidden="true"></canvas>
+<div class="wrap">
+<header><div class="brand"><canvas id="logo" width="58" height="62" aria-hidden="true"></canvas><strong>YLGR</strong><small>Симулятор пейджера</small></div>
+<div class="row"><span class="tag">Демо · офлайн</span><button class="reset" id="reset" aria-label="Сбросить макет" title="Сбросить макет"><i data-icon="reset"></i>Сбросить</button></div></header>
+<main>
+<section class="station" aria-label="Пейджер Ylgr">
+<nav class="profiles" aria-label="Сценарий использования">
+<button data-profile="phone" aria-pressed="true"><i data-icon="phone"></i>С телефоном</button>
+<button data-profile="solo" aria-pressed="false"><i data-icon="pager"></i>Автономно</button>
+<button data-profile="walk" aria-pressed="false"><i data-icon="trail"></i>Покрытие</button>
+</nav>
+<div class="row meta"><div class="label"><div id="step" class="step" aria-hidden="true"></div><b id="page">Дом</b></div><span id="gesture" class="eyebrow">MOW · 128×64</span></div>
+<div class="device">
+<i class="screw tl"></i><i class="screw tr"></i><i class="screw bl"></i><i class="screw br"></i>
+<div class="glass"><canvas id="oled" width="128" height="64" role="img" aria-label="Экран пейджера"></canvas></div>
+<div class="console"><div class="stamp"><span class="slashes"></span>YLGR</div><div class="grill" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+<button id="key" aria-label="Кнопка пейджера" aria-describedby="hints"></button></div>
+</div>
+<div class="keys" id="hints"><div><small>Одно нажатие</small><b id="short"></b></div><div><small>Удержание 1 с</small><b id="long"></b></div><div><small>Два нажатия</small><b id="back"></b></div></div>
+<div class="keyinfo"><kbd>Пробел</kbd> или оранжевая кнопка на корпусе</div>
+</section>
+<aside aria-label="Управление демонстрацией">
+<nav class="tabs"><button id="tabEvents" aria-pressed="true" aria-controls="events">События</button><button id="tabMow" aria-controls="network" aria-pressed="false">MOW</button><button id="tabScreens" aria-pressed="false" aria-controls="gallery">Все экраны</button></nav>
+<section id="events">
+<p id="scenario"></p>
+<div id="pinBar"><span>Мой репитер</span><button id="pinPicker"><i data-icon="pin"></i><b id="pinLabel"></b> ›</button></div>
+<button id="send" data-event="message"><i data-icon="mail"></i><span><b>Получить сообщение</b><small>Север · Личное сообщение</small></span><i data-icon="arrow"></i></button>
+<div class="events">
+<button data-event="tag"><i data-icon="tag"></i>Упоминание</button>
+<button data-event="channel"><i data-icon="hash"></i>В канал</button>
+<button data-event="packet"><i data-icon="pulse"></i>Пакет LoRa</button>
+<button data-event="boot"><i data-icon="reset"></i>Загрузка</button>
+<button data-event="sleep"><i data-icon="moon"></i>Погасить</button>
+<button data-event="sos"><i data-icon="alert"></i>Тест SOS</button>
+</div>
+<div class="options">
+<label>Телефон<select id="ble"><option value="link">Подключён</option><option value="search">Поиск</option><option value="sleep">Автосон BLE</option><option value="window">Окно 30 с</option><option value="off">BLE выключен</option></select></label>
+<label>Питание<select id="power"><option value="battery">Батарея 87%</option><option value="usb">USB</option><option value="charge">Зарядка</option><option value="low">Осталось 8%</option><option value="empty">Разряд</option></select></label>
+<label>Радиосвязь<select id="radio"><option value="ok">Хорошая</option><option value="retry">После повтора</option><option value="lost">Нет ответа</option><option value="error">Ошибка отправки</option></select></label>
+<label>Гашение экрана<select id="timeout"><option value="0">Отключено</option><option>15 с</option><option>30 с</option><option>60 с</option><option>120 с</option><option>300 с</option></select></label>
+</div>
+</section>
+<section id="network" hidden>
+<h3>MeshCoreTel · Москва</h3>
+<p>Профиль MOW по данным наблюдателей. Значения зафиксированы для макета. Совпадение настроек не гарантирует связь.</p>
+<div class="metrics">
+<div><span>Частота</span><b>868,731 МГц</b></div>
+<div><span>Полоса</span><b>62,5 кГц</b></div>
+<div><span>Модуляция</span><b>SF7 · CR 4/7</b></div>
+<div><span>Хеш пути</span><b>2 байта</b></div>
+</div>
+<div class="pairButtons"><button id="radioProfile">Проверить профиль</button><button id="routeDemo">Пути пакетов</button></div>
+<h3>Закреп репитера</h3>
+<p id="pinDescription"></p>
+<div class="pairButtons"><button id="pinList">Выбрать на пейджере</button><button id="forgetPin">Снять закреп</button></div>
+<form class="pinForm" id="addRelay"><input id="alias" aria-label="Имя своего деморепитера" maxlength="16" required placeholder="Имя деморепитера"><button>Закрепить</button></form>
+<small>Только локальная метка. Не вводи ключи. Выбор сохраняется в этом браузере, если доступно хранилище. «Сбросить» вернёт исходный закреп.</small>
+</section>
+<section id="gallery" aria-label="Перейти к экрану" hidden></section>
+<p id="log" role="status">Нажми «Получить сообщение», чтобы увидеть реакцию волка.</p>
+</aside>
+</main>
+<footer><span>Данные смоделированы. Эфир, команды и SOS не выходят за пределы макета.</span><span>HELTEC V4.2 &nbsp; / &nbsp; YLGR UX · MOW</span></footer>
+</div>
+<noscript>Для работы макета включи JavaScript в браузере.</noscript>
+<script>
+'use strict';
+
+/* Classic Adafruit_GFX 5x7 from ../ui_preview/glcdfont.c.
+Software License Agreement (BSD License)
+
+Copyright (c) 2012 Adafruit Industries.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+- Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+- Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+Cyrillic columns from scripts/gen_cyrillic_font.py, CP1251 0xA0-FF.
+*/
+const unpack=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0));
+const f=unpack('AAAAAAA+W09bPj5rT2s+HD58PhwYPH48GBxXfVccHF5/XhwAGDwYAP/nw+f/ABgkGAD/59vn/zBIOgYOJil5KSZAfwUFB0B/BSU/WjznPFp/PhwcCAgcHD5/FCJ/IhRfXwBfXwYJfwF/AGaJlWpgYGBgYJSi/6KUCAR+BAgQIH4gEAgIKhwICBwqCAgeEBAQEAweDB4MMDg+ODAGDj4OBgAAAAAAAABfAAAABwAHABR/FH8UJCp/KhIjEwhkYjZJViBQAAgHAwAAHCJBAABBIhwAKhx/HCoICD4ICACAcDAACAgICAgAAGBgACAQCAQCPlFJRT4AQn9AAHJJSUlGIUFJTTMYFBJ/ECdFRUU5PEpJSTFBIREJBzZJSUk2RklJKR4AABQAAABANAAAAAgUIkEUFBQUFABBIhQIAgFZCQY+QV1ZTnwSERJ8f0lJSTY+QUFBIn9BQUE+f0lJSUF/CQkJAT5BQVFzfwgICH8AQX9BACBAQT8BfwgUIkF/QEBAQH8CHAJ/fwQIEH8+QUFBPn8JCQkGPkFRIV5/CRkpRiZJSUkyAwF/AQM/QEBAPx8gQCAfP0A4QD9jFAgUYwMEeAQDYVlJTUMAf0FBQQIECBAgAEFBQX8EAgECBEBAQEBAAAMHCAAgVFR4QH8oREQ4OERERCg4REQofzhUVFQYAAh+CQIYpKSceH8IBAR4AER9QAAgQEA9AH8QKEQAAEF/QAB8BHgEeHwIBAR4OERERDj8GCQkGBgkJBj8fAgEBAhIVFRUJAQEP0QkPEBAIHwcIEAgHDxAMEA8RCgQKERMkJCQfERkVExEAAg2QQAAAHcAAABBNggAAgECBAI8JiMmPA==');
+const c=unpack('AABfAAAAAF8AAAAAXwAAAABfAAAAAF8AAAAAXwAAAABfAAAAAF8AAHxVVFVEAABfAAAAAF8AAAgUKhQiAABfAAAAAF8AAAAAXwAAAABfAAAGCQkGAAAAXwAAAABfAAAAAF8AAAAAXwAAAABfAAAAAF8AAAAAXwAAOFVUVVh/AgVeUAAAXwAAIhQqFAgAAF8AAAAAXwAAAABfAAAAAF8AAH4JCQl+f0lJSTF/SUlJNn8BAQEB4D4hIf5/SUlJQWMUfxRjIkFJSTZ/EAgEf3whEQl8fwgUIkFAPgEBf38CDAJ/fwgICH8+QUFBPn8BAQF/fwkJCQY+QUFBIgEBfwEBJ0hISD8MEn8SDGMUCBRjPyAgf8AHCAgIf39Af0B/PyA/IP8Bf0hIMH9IeAB/f0hISDAiQUlJPn8IPkE+RikZCX8gVFRUeDxKSkoyfFRUVCh8BAQEAOA4JCT4OFRUVFhEKHwoRABEVFQofCAQCHx8IREJfHwQKEQAQDgEBHx8CBAIfHwQEBB8OERERDh8BAQEfPwkJCQYOERERAAEBHwEBAxQUFA8GCT+JBhEKBAoRDwgIHzADBAQEHx8QHxAfDwgPCD8BHxQUCB8UHAAfHxQUFAgAERUVDh8EDhEOEg0FBR8');
+const errs=[];
+function canvas(w=128,h=64,bg=0){let a=Array.from({length:h},()=>Array(w).fill(bg))
+function p(x,y,v=1){x=Math.round(x);y=Math.round(y);if(x>=0&&x<w&&y>=0&&y<h)a[y][x]=v}
+function box(x,y,W,H,v=1){for(let j=y;j<y+H;j++)for(let i=x;i<x+W;i++)p(i,j,v)}
+function line(x,y,X,Y,v=1){let l=Math.max(1,Math.abs(X-x),Math.abs(Y-y));for(let i=0;i<=l;i++)p(x+(X-x)*i/l,y+(Y-y)*i/l,v)}
+function str(x,y,s,k=1,v=1){if([...s].some(z=>z.charCodeAt(0)>127&&!/[А-Яа-яёЁ]/.test(z)))errs.push(['glyph',s]);if(x<0||x+(s.length*6-1)*k>w||y+7*k>h)errs.push([x,y,s]);for(let ch of s){let code=ch.charCodeAt(0),cy=code>=1040||code===1025,off=(cy?(code===1105?24:code===1025?8:code-1040+32):code)*5;for(let i=0;i<5;i++){let bits=(cy?c:f)[off+i];for(let j=0;j<8;j++)if(bits&(1<<j))box(x+i*k,y+j*k,k,k,v)}x+=6*k}}
+function disk(x,y,r,v=1){for(let i=-r;i<=r;i++)for(let j=-r;j<=r;j++)if(i*i+j*j<=r*r+r*.35)p(x+i,y+j,v)}
+return {a,w,h,p,box,line,str,disk}}
+
+function wood(d,x,y,w,h){let{p,line}=d;for(let i=0;i<w;i++){let b=Math.round(3+Math.sin(i/6)*1.5+Math.cos(i/3));for(let j=0;j<b;j++)if((i+j)%3===0)p(x+i,y-j)}
+function tree(u,t){let v=y-t;line(u,v,u,y);for(let z=2;z<t-1;z++){let b=Math.round(Math.max(0,0.27*z+0.52*(z%3-1)));line(u-b,v+z,u+b,v+z);if(z%3===0&&b>1){p(u-1,v+z,0)}}}
+tree(x+4,Math.min(h,10));tree(x+13,Math.min(h+2,13));tree(x+22,8);tree(x+29,6);tree(x+w-4,9)}
+function mast(d,x,y){let {p,line,box}=d;box(x-5,y-14,11,15,0);line(x,y-23,x,y-16);box(x-1,y-24,3,3);for(let k of [-1,1]){for(let r of [3,6]){let t=r==6?3:2;line(x+k*r,y-23-t+1,x+k*r,y-23+t-1);p(x+k*(r-1),y-23-t);p(x+k*(r-1),y-23+t)}line(x+k*3,y-12,x+k*6,y);line(x+k*3,y-11,x-k*5,y-3)}box(x-6,y-13,13,1);box(x-4,y-17,9,4);box(x-3,y-16,3,2,0);box(x+1,y-16,3,2,0)}
+
+function mail(d,x,y,v=1){let{line,box}=d;box(x,y,11,8,v);box(x+1,y+1,9,6,1-v);line(x,y,x+5,y+4,v);line(x+5,y+4,x+10,y,v)}
+
+function clock(d,x,y){let{box,line,p}=d;let glyphs={'2':['011110','110011','000011','000110','001100','011000','110000','110000','111111'],'1':['001100','011100','101100','001100','001100','001100','001100','001100','111111'],'4':['000110','001110','011110','110110','110110','110110','111111','000110','000110'],'7':['111111','000011','000011','000110','000110','001100','001100','011000','011000']};for(let ch of '21:47'){if(ch==':'){box(x,y+4,3,3);box(x,y+12,3,3);x+=6;continue}glyphs[ch].forEach((row,j)=>[...row].forEach((v,i)=>{if(v=='1')box(x+2*i,y+2*j,2,2)}));x+=15}}
+
+function newD(){let d=canvas();let {p,str,box,line,disk,pix}=d;
+function w(t,k=1){return (t.length*6-1)*k}
+function right(r,y,t,k=1,v=1){str(r-w(t,k),y,t,k,v)}
+function mid(y,t,k=1,v=1){str(Math.floor((128-w(t,k))/2),y,t,k,v)}
+function band(x,y,W,h=12,v=1){box(x,y+1,W,h-2,v);box(x+1,y,W-2,h,v)}
+function flash(x,y,n=3){for(let i=0;i<n;i++)line(x+i*4,y+6,x+2+i*4,y)}
+function pine(x,y,h){for(let i=0;i<h;i++){let b=Math.round(i*.24+((i%3)-1)*.52);if(i>h-3)b=0;line(x-b,y-h+i,x+b,y-h+i)}}
+function moon(x,y,r){disk(x,y,r);disk(x-Math.ceil(r*.4),y-Math.ceil(r*.28),r-1,0)}
+function stars(x,y){for(let[i,j] of [[2,6],[12,2],[24,3],[41,7],[47,3],[51,10],[55,2],[8,17],[54,21],[4,25]])p(x+i,y+j);line(x+3,y+11,x+7,y+11);line(x+5,y+9,x+5,y+13)}
+function bat(x,y,l=4,v=1){box(x,y,13,7,v);box(x+1,y+1,11,5,1-v);box(x+13,y+2,1,3,v);if(l>0)box(x+2,y+2,l*2+1,3,v);else line(x+6,y+2,x+6,y+4,v)}
+function header(t,r='',i=-1){let bw=w(t)+7;band(0,0,bw,11);str(3,2,t,1,0);if(i>=0&&nav().includes(i)){i=nav().indexOf(i);for(let j=0;j<7;j++){let sx=bw+5+j*4;if(j==i)box(sx,3,2,5);else box(sx,5,2,1)}if(bw+34>126-w(r))errs.push(['head',t,r])}else if(bw+15<126-w(r))flash(bw+4,2,2);
+if(r)right(126,2,r)}
+function foot(t){if(!t)return;line(1,52,126,52);mid(55,t)}
+function pair(y,l,r='',v=1,x=2){if(r&&x+w(l)+3>126-w(r))errs.push(['pair',l,r]);str(x,y,l,1,v);if(r)right(126,y,r,1,v)}
+function info(t,r,rows,hint='',i=-1){header(t,r,i);let h=rows.length===4?10:12;rows.forEach((v,j)=>{if(typeof v=='string')v=v.split('|');pair((h==10?13:16)+j*h,...v)});foot(hint);return d}
+function list(t,r,rows,sel=0,hint='1x:вниз  Удерж:выбор'){header(t,r);rows.forEach((v,j)=>{let b=j==sel,y=16+j*12;if(b)band(0,y-2,128,11);if(typeof v=='string')v=v.split('|');pair(y,v[0],v[1]||'',b?0:1,3)});foot(hint);return d}
+function note(t,r,main,sub,hint='',i=-1){header(t,r,i);mid(main.length<=10?17:20,main,main.length<=10?2:1);mid(38,sub);foot(hint);return d}
+function ask(t,h,b,c,ok='ДА'){header(t,'ПОДТВЕРДИТЬ');mid(15,h);mid(27,b);mid(39,c);band(0,52,128,12);mid(54,'1x отмена  Уд '+ok,1,0);return d}
+function pop(t,r,action=0){box(0,10,128,45,0);band(1,14,126,37);band(2,15,124,35,0);band(3,16,122,13);if(action==1)mail(d,7,18,0);else str(7,19,action==2?'!!':'>>',1,0);mid(19,t,1,0);mid(36,r,r.length<10?1:1);return d}
+function landscape(x=68){stars(x,12);moon(x+27,23,9);wood(d,x,49,128-x,12);mast(d,116,49)}
+return Object.assign(d,{right,mid,band,flash,pine,moon,stars,bat,header,foot,pair,info,list,note,ask,pop,landscape})
+}
+
+// Original Ylgr eclipse sprites, 58x62 px, 8 bytes per row.
+// 0 = C3, 10 = C4, 11/12 = blink, 13 = ear twitch.
+const poses=[
+  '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'
+].map(unpack);
+function wolf(d,n,rows=62){
+ const bits=poses[n];
+ for(let y=0;y<rows;y++)for(let x=0;x<58;x++)
+  d.p(x+70,y+1,(bits[y*8+(x>>3)]>>(x%8))&1);
+}
+
+
+// All times are in milliseconds. Only a demo repeater selection can persist.
+const pages=['Обзор','Сообщения','Узлы','Эфир','Мой репитер','Система','Настройки','Каналы','Инструменты'];
+const subs={profile:'Сценарий',pins:'Закрепить репитер',channels:'Мои каналы',thread:'Канал',tools:'Инструменты',heard:'Недавние пакеты',mowInfo:'MeshCoreTel · MOW',boot:'Загрузка',archive:'Архив',reply:'Быстрый ответ',contacts:'Список контактов',actions:'Действия',trace:'Трасса',scan:'Поиск репитеров',remote:'Пульт хаба',cli:'Ответ хаба',reboot:'Перезапуск хаба',settings:'Настройки',mow:'Профиль МСК',sos:'Подтверждение SOS',sosRun:'Тест SOS',shutdown:'Выключение',release:'Отпусти кнопку',flat:'Разряд батареи'};
+const phrases=['На связи?','ОК, принял!','Буду через 15 мин','Я на месте / дома','Выхожу','Перезвони','Где ты?','Проверка связи','SOS! Нужна помощь'];
+const people=['Север','Ветер','Туман','Ручей','Кедр','Озеро','Полюс','Огонёк','Тропа','Иней','Утёс','Звезда'];
+const choices=[0,15,30,60,120,300];
+const btLabel={link:'СВЯЗЬ',search:'ПОИСК',off:'ВЫКЛ',window:'ОКНО',sleep:'СОН'};
+const led=['НОЧЬ','ВЫКЛ','ВКЛ'];
+const isAsk=sub=>['reboot','mow','sos','shutdown'].includes(sub);
+const makeMessages=()=>[
+ {name:'Север',lines:[['Уже у моста. Ты','далеко от вышки?']],age:'1 мин'},
+ {name:'Ветер',lines:[['Поверни у сосны,','затем по тропе вдоль','реки. На развилке'],['держись левее.','Встречаемся возле','смотровой вышки.']],age:'6 мин'},
+ {name:'Северный патруль',lines:[['Слышно хорошо.','Приём уверенный.']],age:'8 мин'},
+ {name:'#Лес',tag:true,lines:[['@Ёж, проверь связь','на обратном пути.']],age:'12 мин'}
+];
+// The optional private copy substitutes only a display label. No device ID or key.
+const personalLabel='';
+const relays=[
+ ...(personalLabel?[{id:'home',name:personalLabel,admin:true}]:[]),
+ {id:'hill',name:'Холм',admin:true},
+ {id:'shore',name:'Берег',admin:false},
+ {id:'bridge',name:'Мост',admin:false}
+];
+const standardPin=personalLabel?'home':'';
+const profiles={
+ phone:{label:'С телефоном',order:[0,1,7,2,3,8,6],help:'На пейджере видны ЛС, упоминания и последний приём. Обычный трафик каналов идёт в приложение.'},
+ solo:{label:'Автономно',order:[0,1,2,7,3,8,6],help:'Удержание открывает новые ЛС или избранные контакты. История каналов доступна отдельно.'},
+ walk:{label:'Покрытие',order:[0,3,8,2,1,7,6],help:'Сначала пассивный приём. Удержание запускает тест выбранного репитера с интервалом 15 с.'}
+};
+const nav=()=>profiles[S.mode].order;
+const cleanName=s=>String(s||'').replace(/[^А-Яа-яЁёA-Za-z0-9 ._-]/g,'').trim().slice(0,16);
+function relayOptions(){
+ return S.custom?[...relays,{id:'custom',name:S.custom,admin:false}]:relays;
+}
+function relay(){return relayOptions().find(r=>r.id===S.pin)}
+function relayName(){return relay()?.name||'Не выбран'}
+function pinView(){return clip(relayName(),11)}
+function anyHub(){return !!relay()&&S.hubContact}
+function resetTarget(){
+ S.hub='idle';S.walk=false;S.hubAt=0;S.replyAt=null;S.lastProbe=null;S.sent=0;S.ok=0;
+ S.range=[];S.walkResult=false;S.hubContact=true;S.cmd=0;S.lna=false;
+}
+function pin(id){
+ if(id&&!relayOptions().some(r=>r.id===id))return;
+ resetTarget();S.pin=storedPin=id;S.previewPin=false;S.actionAt=T;
+ go(id?4:0);
+ note(id?'Закреплён '+relayName()+'. '+(relay().admin?'В демо доступен пульт владельца.':'Доступны трасса и пробы. Для управления нужны права.'):'Закреп снят. Выбери репитер в инструментах.');
+ savePin()
+}
+function restorePin(){
+ try{
+  const v=JSON.parse(localStorage.getItem('ylgr-demo-pin-v2-'+(personalLabel?'local':'public')));
+  if(!v)return;
+  S.custom=cleanName(v.custom);
+  if(v.id===''||relayOptions().some(r=>r.id===v.id))S.pin=storedPin=v.id;
+ }catch{}
+}
+function savePin(){
+ try{localStorage.setItem('ylgr-demo-pin-v2-'+(personalLabel?'local':'public'),JSON.stringify({id:S.pin,custom:S.custom}))}
+ catch{note(S.log+' Выбор сохранён только до закрытия страницы.')}
+}
+function setMode(mode){
+ if(!profiles[mode])return;
+ if(S.power==='empty'){note('Сначала выбери питание.');return}
+ if(S.walk)stopWalk();
+ S.mode=mode;S.off=S.asleep=false;S.actionAt=T;go(0);
+ setBle(mode==='phone'?'link':'off');note(profiles[mode].help)
+}
+function since(time){
+ if(time==null)return '--';
+ const s=Math.floor(Math.max(0,T-time)/1000);
+ return s<60?s+'с':s<3600?Math.floor(s/60)+'м':Math.floor(s/3600)+'ч';
+}
+function heard(name='Север',rssi=-96,snr=4.5,type='FLOOD',hops=2){
+ S.lastRx=T;S.lastName=name;S.lastRssi=rssi;S.lastSnr=snr;
+ S.packets.push(T);S.packets=S.packets.filter(t=>T-t<60000).slice(-99);
+ S.heard.unshift({name,rssi,snr,type,hops,at:T});S.heard.length=Math.min(8,S.heard.length);
+}
+function readChannelItem(){
+ const ch=S.channels[S.channel];
+ ch.items[S.line].fresh=false;
+ ch.badge=ch.items.filter(m=>m.fresh).length
+}
+function addPost(index,from,line,fresh){
+ const ch=S.channels[index];
+ ch.items.unshift({from,line,at:T,fresh});ch.items.length=Math.min(8,ch.items.length);
+ ch.badge=ch.items.filter(m=>m.fresh).length;
+ if(S.channel===index){
+  if(S.sub==='thread')S.line=Math.min(ch.items.length-1,S.line+1);
+  if(S.sub==='reply'&&S.source==='thread')S.prevLine=Math.min(ch.items.length-1,S.prevLine+1)
+ }
+}
+function channelEvent(){
+ addPost(0,'Ветер','Проверка связи',true);heard('Ветер',-102,2.5);
+ note(S.ble==='link'?'Public принят тихо. На пейджере открой «Каналы», на телефоне он виден в приложении.':'Public принят без пробуждения. История канала в макете доступна на вкладке «Каналы».')
+}
+function enterChannel(idx){
+ S.channel=idx;openSub('thread');readChannelItem()
+}
+function beginWalk(){
+ if(!anyHub()){openSub('pins');note('Выбери репитер. Для запуска пробы открой пульт и выбери тест покрытия.');return}
+ S.walk=true;S.walkAt=T;S.sent=S.ok=0;S.range=[];S.walkResult=false;S.replyAt=null;
+ go(4);ping();note('Проба раз в 15 с, до 30 мин. Удерживай для остановки. Измеряется приём пейджера, без GPS и отправки на карту.')
+}
+function stopWalk(){
+ S.walk=false;S.walkResult=true;
+ if(S.hub==='wait')S.hub='cancelled';
+ note('Тест остановлен. Ответы '+S.ok+'/'+S.sent+'. Данные остались в макете.')
+}
+function goTools(){go(8);openSub('tools')}
+function toolAction(){
+ const i=S.idx;
+ if(i===0){go(4);if(!anyHub())openSub('pins')}
+ if(i===1)openSub('pins');
+ if(i===2){if(S.walk){stopWalk();go(4)}else beginWalk()}
+ if(i===3)scan();
+ if(i===4)openSub('heard');
+ if(i===5)beacon();
+ if(i===6){S.origin='tools';openSub('sos')}
+ if(i===7)openSub('mowInfo');
+ if(i===8)go(0);
+}
+function openRelay(){
+ if(!anyHub()){openSub('pins');return}
+ openSub('remote')
+}
+function dashboardAction(){
+ if(unread()){openArchive();return}
+ if(S.mode==='walk'){if(S.walk)stopWalk();else beginWalk();return}
+ if(S.mode==='solo'){if(!S.empty){go(2);openSub('contacts')}else go(1);return}
+ go(4);if(!anyHub())openSub('pins')
+}
+
+function initial(now){
+ return {tab:0,sub:'',since:now,actionAt:now,bleSince:now,ble:'link',power:'battery',radio:'ok',
+  timeout:0,usbKeep:false,win:true,led:0,turbo:false,mow:true,asleep:false,off:false,
+  mode:'phone',bootTime:now,pin:standardPin,custom:'',replyAt:null,range:[],walkResult:false,
+  lastRx:now-12000,lastName:'Север',lastRssi:-96,lastSnr:4.5,packets:[12,19,32,41,53].map(s=>now-s*1000),
+  heard:[{name:'Север',rssi:-96,snr:4.5,type:'FLOOD',hops:2,at:now-12000},{name:'Ветер',rssi:-105,snr:-1.5,type:'DIRECT',hops:1,at:now-32000}],
+  channel:0,channels:[
+    {name:'Public',kind:'Общий',badge:0,items:[{from:'Север',line:'Кто слышит?',at:now-60000},{from:'Ветер',line:'На связи.',at:now-84000}]},
+    {name:'#Лес',kind:'Хештег',badge:0,items:[{from:'Ветер',line:'Уже на тропе.',at:now-280000}]},
+    {name:'Команда',kind:'Закрытый',badge:0,items:[{from:'Туман',line:'Сбор у моста.',at:now-540000}]}],
+  messages:makeMessages(),unread:0,tags:0,notice:null,toast:null,send:null,
+  sys:0,idx:0,line:0,person:0,empty:false,resetPaths:[],target:'Север',targetTag:false,source:'',
+  cmd:0,hub:'idle',hubAt:now,walk:false,walkAt:0,sent:0,ok:0,lna:false,hubContact:true,
+  clock:true,batteryMode:'normal',diagnostic:'normal',scanStart:0,traceMode:'multi',flatAt:null,
+  origin:'',log:'Нажми «Получить сообщение», чтобы увидеть реакцию волка.'};
+}
+let S=initial(0),T=0;
+let storedPin=standardPin;
+function returnToPin(){
+ if(S.previewPin){S.pin=storedPin;S.previewPin=false;resetTarget()}
+}
+function note(msg){S.log=msg}
+function openSub(sub='',idx=0){
+ S.sub=sub; S.idx=idx; S.line=0; S.since=T; S.toast=null; S.notice=null;
+}
+function go(i){if(i!==4)returnToPin();S.tab=i;openSub()}
+function toast(title,body,style=0,ms=1750){
+ S.toast={title,body,style,end:T+ms}; note(title+' · '+body);
+}
+function nap(){S.asleep=true;S.notice=null;S.toast=null;note('Экран погашен. Одно нажатие разбудит его без перехода.')}
+function setBle(value){S.ble=value;S.bleSince=T}
+function wakeBle(){
+ if(S.ble==='sleep'||S.ble==='window')setBle('search');
+ S.bleSince=T;
+}
+function wake(){
+ S.actionAt=T;
+ if(S.off){S.off=false;S.asleep=false;go(0);openSub('boot');note('Пейджер включается.');return}
+ S.asleep=false;wakeBle();note('Экран включён.');
+}
+function refreshBadges(){S.unread=S.messages.filter(m=>m.fresh&&!m.tag).length;S.tags=S.messages.filter(m=>m.fresh&&m.tag).length}
+function unread(){return S.unread+S.tags}
+function receive(tag=false){
+ if(S.off||S.sub==='flat'||S.sub==='release'){note('Пейджер выключен. Для включения нажми кнопку.');return}
+ const m=makeMessages()[tag?3:0];m.age='сейчас';m.at=T;m.fresh=true;heard(tag?'Ветер':'Север');
+ if(tag)addPost(1,'Ветер','@Ёж, проверь связь',false);
+ S.messages.unshift(m);S.messages.length=Math.min(16,S.messages.length);
+ refreshBadges();
+ if(S.sub==='archive'){S.idx=Math.min(S.messages.length-1,S.idx+1);S.line=Math.min(S.line,S.messages[S.idx].lines.length-1)}
+ if(S.sub==='reply'&&S.source==='archive'){S.prevIdx=Math.min(S.messages.length-1,S.prevIdx+1);S.prevLine=Math.min(S.prevLine,S.messages[S.prevIdx].lines.length-1)}
+ wakeBle();S.toast=null;
+ note((tag?'Упоминание в #Лес.':'Новое ЛС от Севера.')+(S.asleep?' Экран остался погашен. Нажми один раз, чтобы разбудить.':' Удерживай кнопку на главном экране, чтобы прочитать.'));
+ if(S.asleep)return;
+ if(S.sub==='sosRun'||isAsk(S.sub)||S.sub==='boot')return;
+ if(!S.sub&&S.tab===0){S.notice={at:T,tag};S.actionAt=T}
+ else toast(tag?'@ ТЕГ':'НОВОЕ ЛС',tag?'#Лес / Ветер':'Север',1);
+}
+function firstNew(){return Math.max(0,S.messages.findIndex(m=>m.fresh))}
+function readHere(){if(S.messages[S.idx])S.messages[S.idx].fresh=false;refreshBadges()}
+function openArchive(i=firstNew()){
+ if(!S.messages.length){if(!S.empty){go(2);openSub('contacts',S.person)}return}
+ openSub('archive',i);readHere()
+}
+function activeBT(){return ['search','window','link'].includes(S.ble)}
+function rows(){
+ switch(S.sub){
+  case 'profile':return Object.keys(profiles).map(k=>(S.mode===k?'* ':'')+profiles[k].label);
+  case 'pins':return [...relayOptions().map(r=>(r.id===S.pin?'* ':'')+clip(r.name,13)+'|'+(r.admin?'Адм':'Узел')),'Снять закреп','< Назад'];
+  case 'channels':return S.channels.map(ch=>ch.name+'|'+(ch.badge?'+'+ch.badge:ch.kind));
+  case 'tools':return ['Мой репитер','Выбор репитера',S.walk?'Стоп теста':'Тест покрытия','Поиск репитеров','Недавние пакеты','Маяк в сеть','! SOS','MeshCoreTel / MOW','< Домой'];
+  case 'contacts':return S.empty?[]:people.map((p,i)=>(i<2?'*':'')+p+'|'+(S.resetPaths.includes(i)||i===2?'?':((i+1)%3)+'х'));
+  case 'actions':return ['Написать шаблон','Трасса / маршрут','Сбросить маршрут','< К списку'];
+  case 'reply':return phrases;
+  case 'settings':return ['PA|'+(S.turbo?'ТУРБО > ЭКО':'ЭКО > ТУРБО'),'Маяк в сеть','Поиск репитеров','Профиль МСК|'+(S.mow?'OK':'!!'),'LED для ЛС|'+led[S.led],'BLE|'+(activeBT()?'ВКЛ > ВЫКЛ':'ВЫКЛ > ВКЛ'),'! SOS в канал','Экран|'+(S.timeout?S.timeout+' с':'Всегда'),'На USB всегда|'+(S.usbKeep?'ДА':'НЕТ'),'Окно BLE 10м|'+(S.win?'ВКЛ':'ВЫКЛ'),'Выключить (сон)','Система','Сценарий','< На главную'];
+  case 'remote':return relay()?.admin?['Пинг / сводка',S.walk?'Стоп теста':'Тест покрытия|15с','Трасса SNR (2x)','Статус Wi-Fi','Переподкл. Wi-Fi','Включить LNA','Выключить LNA','Перезагрузить хаб','< Назад']:['Проба LoRa',S.walk?'Стоп теста':'Тест покрытия|15с','Трасса SNR','< Назад'];
+  default:return [];
+ }
+}
+function goBack(){
+ if(S.sub==='boot'){go(0);return}
+ if(S.sub==='sosRun'){if(sosState().done)go(0);return}
+ if(S.sub==='thread'){openSub('channels',S.channel);return}
+ if(S.sub==='reply'&&S.source==='thread'){openSub('thread');S.line=Math.min(S.prevLine,S.channels[S.channel].items.length-1);readChannelItem();return}
+ if(S.sub==='pins'){if(S.tab===8)openSub('tools',1);else go(0);return}
+ if(S.sub==='heard'||S.sub==='mowInfo'){goTools();return}
+ if(!S.sub&&S.tab===5){go(6);openSub('settings',11);return}
+ if(S.sub==='actions'||(S.sub==='reply'||S.sub==='trace')&&S.source==='contacts')openSub('contacts',S.person);
+ else if(S.sub==='reply'&&S.source==='archive'){openSub('archive',S.prevIdx);S.line=S.prevLine}
+ else if(S.sub==='trace'&&S.source==='scan')openSub('scan');
+ else if(S.sub==='cli'||S.sub==='reboot'||S.sub==='trace'&&S.source==='remote')openSub('remote',S.cmd);
+ else if(S.sub)openSub();
+ else {if(S.walk)stopWalk();go(0)}
+}
+function send(){
+ const who=S.target,tag=S.targetTag,phrase=phrases[S.idx];
+ note('Выбрано «'+phrases[S.idx]+'». Передача имитируется локально.');
+ openSub();
+ if(S.radio==='error'){toast('ОШИБКА','Не отправлено',2);return}
+ if(tag){
+  S.channel=S.channels.findIndex(c=>c.name===who);
+  if(S.channel<0){toast('КАНАЛ','Нет канала',2);return}
+  addPost(S.channel,'Я',phrase,false);
+  S.send=null;go(7);enterChannel(S.channel);toast('КАНАЛ','В эфир / без ACK');return
+ }
+ S.send={name:who,at:T,mode:S.radio};go(0)
+}
+function ack(){
+ if(!S.send)return null;
+ const {mode,at,name}=S.send,dt=T-at;
+ if(dt<1100)return ['Жду ACK',name];
+ if(mode!=='ok'&&dt<2800)return ['Повтор',name+' / ТУРБО'];
+ if(mode==='lost')return ['Нет ACK',name];
+ return ['ACK узла',mode==='ok'?'1.1 с':'2.8 с'];
+}
+function trace(name,mode,source){S.source=source;S.target=name;S.traceMode=mode;openSub('trace')}
+function scan(){openSub('scan');S.scanStart=T}
+function ping(){S.hub='wait';S.hubAt=T;if(S.walk)S.sent++}
+function remote(){
+ S.cmd=S.idx;
+ if(S.idx===8||!relay()?.admin&&S.idx===3){openSub();return}
+ if(!anyHub()){openSub('pins');return}
+ if(S.cmd>=3&&!relay().admin){toast('ПРАВА','Нет доступа',2);return}
+ switch(S.cmd){
+  case 0:openSub();S.walkResult=false;ping();break;
+  case 1:if(S.walk){stopWalk();openSub()}else beginWalk();break;
+  case 2:trace(relayName(),'multi','remote');break;
+  case 7:openSub('reboot');break;
+  default:openSub('cli');break
+ }
+}
+function beacon(){if(S.radio==='error')toast('МАЯК','Ошибка маяка',2);else toast('МАЯК','Маяк ушёл в сеть')}
+function settings(){
+ S.origin='settings';
+ switch(S.idx){
+  case 0:S.turbo=!S.turbo;toast('МОЩНОСТЬ',S.turbo?'ТУРБО':'ЭКО');break;
+  case 1:beacon();break;
+  case 2:scan();break;
+  case 3:openSub('mow');break;
+  case 4:S.led=(S.led+1)%3;toast('LED',led[S.led]);break;
+  case 5:setBle(activeBT()?'off':'search');toast('BLE',activeBT()?'Включён':'Выключен');break;
+  case 6:openSub('sos');break;
+  case 7:S.timeout=choices[(choices.indexOf(S.timeout)+1)%choices.length];toast('ЭКРАН',S.timeout?'Гашение через '+S.timeout+' с':'Всегда включён');break;
+  case 8:S.usbKeep=!S.usbKeep;toast('USB',S.usbKeep?'Экран всегда':'Экран гаснет');break;
+  case 9:S.win=!S.win;toast('ОКНО BLE',S.win?'Включено':'Выключено');break;
+  case 10:openSub('shutdown');break;
+  case 11:go(5);S.sys=0;break;
+  case 12:openSub('profile');break;
+  case 13:go(0)
+ }
+}
+function confirmAction(agree){
+ if(S.sub==='reboot'){if(agree){S.cmd=7;openSub('cli')}else openSub('remote',7);return}
+ const sub=S.sub;
+ if(agree&&sub==='shutdown'){openSub('release');return}
+ if(agree&&sub==='sos'){openSub('sosRun');S.sosMode=S.radio;S.sosEmpty=S.empty;note('Только демонстрация SOS. Время ускорено, ничего не передаётся.');return}
+ if(sub==='sos'&&S.origin==='tools')openSub('tools',6);
+ else if(sub==='mow'&&S.origin==='sys')openSub();
+ else openSub('settings',{sos:6,mow:3,shutdown:10}[sub]);
+ if(agree&&sub==='mow'){S.mow=true;toast('МСК','Профиль применён')}
+}
+function sosState(){
+ const dt=T-S.since,mode=S.sosMode;
+ if(dt<700)return {text:'В ОЧЕРЕДИ',msg:'Жду отправки'};
+ if(mode==='error')return {text:'ОШИБКА',msg:'Не удалось отправить',done:true};
+ if(S.sosEmpty)return {text:'В КАНАЛ',msg:'Без подтверждения',done:true};
+ if(dt<(mode==='ok'?1900:4400))return {text:mode==='lost'?'ACK 0/2':'ACK 1/2',msg:'ТУРБО / попытка '+Math.min(3,Math.floor((dt-700)/1250)+1)};
+ if(mode==='lost')return {text:'НЕТ ACK',msg:'Доставка неизвестна',done:true};
+ return {text:'ACK 2/2',msg:'Все ЛС подтверждены',done:true};
+}
+function enterTab(){
+ switch(S.tab){
+  case 0:dashboardAction();break;
+  case 7:openSub('channels',Math.max(0,S.channels.findIndex(ch=>ch.badge)));break;
+  case 8:goTools();break;
+  case 1:openArchive();break;
+  case 2:if(S.empty)openSub('pins');else openSub('contacts',S.person);break;
+  case 3:scan();break;
+  case 4:if(S.walk)stopWalk();else if(!S.walkResult&&S.hub==='fail'&&anyHub())ping();else openRelay();break;
+  case 5:if(S.sys===1&&!S.mow){S.origin='sys';openSub('mow')}else S.sys=(S.sys+1)%5;break;
+  case 6:openSub('settings')
+ }
+}
+function gesture(g){
+ S.actionAt=T;
+ if(S.asleep){if(S.off&&S.power==='empty')return;if(g!=='hold'||S.off)wake();return}
+ if(S.sub==='flat'||S.sub==='release')return;
+ S.toast=S.notice=null;
+ if(S.sub==='boot'){go(0);return}
+ if(g==='double'){goBack();return}
+ let hold=g==='hold';
+ if(isAsk(S.sub)){confirmAction(hold);return}
+ let count=rows().length;
+ if(count&&!hold){S.idx=(S.idx+1)%count;return}
+ switch(S.sub){
+  case 'profile':setMode(Object.keys(profiles)[S.idx]);break;
+  case 'pins':{
+   const r=relayOptions()[S.idx];
+   if(r)pin(r.id);else if(S.idx===relayOptions().length)pin('');else goBack();break}
+  case 'tools':toolAction();break;
+  case 'mowInfo':if(hold){go(5);S.sys=1}else S.line=1-S.line;break;
+  case 'heard':if(hold)goBack();else S.line=(S.line+1)%S.heard.length;break;
+  case 'channels':enterChannel(S.idx);break;
+  case 'thread':{
+   const ch=S.channels[S.channel];
+   if(!hold){S.line=(S.line+1)%ch.items.length;readChannelItem()}
+   else {S.target=ch.name;S.targetTag=true;S.source='thread';S.prevLine=S.line;openSub('reply')}
+   break}
+  case 'archive':{
+   let m=S.messages[S.idx];
+   if(hold){S.target=m.name;S.targetTag=m.tag;S.source='archive';S.prevIdx=S.idx;S.prevLine=S.line;openSub('reply')}
+   else if(++S.line>=m.lines.length){S.line=0;S.idx=(S.idx+1)%S.messages.length;readHere()}
+   break}
+  case 'reply':send();break;
+  case 'contacts':S.person=S.idx;openSub('actions');break;
+  case 'actions':
+   S.target=people[S.person];S.targetTag=false;S.source='contacts';
+   if(S.idx===0)openSub('reply');
+   else if(S.idx===1)trace(S.target,S.resetPaths.includes(S.person)||S.person===2?'found':S.person===1?'direct':'multi','contacts');
+   else {let reset=S.idx===2;openSub('contacts',S.person);if(reset){S.resetPaths.push(S.person);toast('МАРШРУТ','Путь сброшен')}}
+   break;
+  case 'scan':if(hold&&T-S.scanStart>=1200&&!badSignal())trace('Холм','direct','scan');else scan();break;
+  case 'trace':if(hold)S.since=T;else goBack();break;
+  case 'settings':settings();break;
+  case 'remote':remote();break;
+  case 'cli':if(!hold&&S.cmd===3&&!badSignal()&&T-S.since>1100)S.line=1-S.line;else goBack();break;
+  case 'sosRun':if(sosState().done)go(0);break;
+  default:if(hold)enterTab();else {
+   if(S.walk)stopWalk();
+   go(S.tab===4?8:S.tab===5?6:nav()[(nav().indexOf(S.tab)+1)%nav().length])
+  }
+ }
+}
+function badSignal(){return S.radio==='lost'||S.radio==='error'}
+function advance(now){
+ T=now;
+ if(S.toast&&T>=S.toast.end)S.toast=null;
+ if(S.notice&&T-S.notice.at>=3760)S.notice=null;
+ if(S.send&&!S.send.confirmed&&ack()[0]==='ACK узла'){S.send.confirmed=true;heard(S.send.name,-98,3.5,'DIRECT',1)}
+ if(S.send&&T-S.send.at>=45000)S.send=null;
+ if(S.sub==='boot'&&T-S.since>=3300){go(0);S.actionAt=T}
+ if(S.sub==='flat'&&T-S.since>=3000){openSub();S.off=true;nap();note('Батарея разряжена. Выбери питание, чтобы включить пейджер.')}
+ if(S.sub==='sosRun'&&T-S.since>8800)go(0);
+ if(S.power==='usb'&&['sleep','window'].includes(S.ble))setBle('search');
+ if(S.power==='usb'&&S.ble==='search')S.bleSince=T;
+ if(S.ble==='search'&&S.power!=='usb'&&T-S.bleSince>=900000)setBle('sleep');
+ if(S.ble==='window'&&T-S.bleSince>=30000)setBle('sleep');
+ if(S.ble==='sleep'&&S.win&&T-S.bleSince>=600000)setBle('window');
+ if(S.hub==='wait'&&T-S.hubAt>=(badSignal()?6000:1300)){
+  S.hub=badSignal()?'fail':'data';
+  if(!badSignal()&&anyHub()){
+    const db=[-91,-97,-88,-105,-84][S.ok%5];
+    S.replyAt=T;S.lastProbe=db;heard(relayName(),db,db<-100?-1.5:4.5,'DIRECT',1);
+    if(S.walk){S.ok++;S.range.push(db)}
+  }
+ }
+ if(S.walk&&T-S.walkAt>=1800000){stopWalk();toast('ПОКРЫТИЕ','Автостоп / 30 мин')}
+ if(S.walk&&T-S.hubAt>=15000)ping();
+ if(S.sub==='cli'&&!badSignal()&&T-S.since>=1100&&(S.cmd===5||S.cmd===6))S.lna=S.cmd===5;
+ if(S.timeout&&!S.asleep&&!(S.usbKeep&&['usb','charge'].includes(S.power))&&
+   !['boot','sosRun','flat','release'].includes(S.sub)&&T-S.actionAt>=S.timeout*1000)nap();
+}
+
+
+// The framebuffer is always 128 by 64. The browser only scales finished pixels.
+function clip(t,n=20){return t.length>n?t.slice(0,n-3)+'...':t}
+function battery(){
+ if(S.power==='low')return ['8%','3.54В','~2ч'];
+ if(S.power==='empty')return ['0%','3.38В','--'];
+ return ['87%','4.08В',S.power==='usb'?'USB':S.power==='charge'?'ЗАР':'~28ч']
+}
+function pose(dt){
+ if(dt<90)return 0;
+ if(dt<720)return 1+Math.floor((dt-90)/70);
+ if(dt>=1170&&dt<1370)return dt<1230||dt>=1310?11:12;
+ if(dt>=1840&&dt<1940)return 13;
+ if(dt>=3040)return Math.max(0,9-Math.floor((dt-3040)/80));
+ return 10;
+}
+function demoClock(){
+ const minutes=(21*60+47+Math.floor(Math.max(0,T-S.bootTime)/60000))%1440;
+ return [Math.floor(minutes/60),minutes%60].map(n=>String(n).padStart(2,'0')).join(':')
+}
+function drawHome(d){
+ const {str,line,bat,band}=d,[pct]=battery(),dt=S.notice?T-S.notice.at:Infinity;
+ wolf(d,pose(dt));
+ line(2,2,8,8);line(2,8,8,2);line(5,0,5,10);line(5,10,8,8);line(5,0,8,2);
+ str(11,2,btLabel[S.ble]);d.right(66,2,pct);
+ const tag=S.notice?.tag, receipt=ack();
+ if(dt<2920){
+   band(1,14,66,14);mail(d,5,17,0);str(19,17,tag?'НОВ. ТЕГ':'НОВОЕ ЛС',1,0);
+   if(dt>=230)str(3,32,tag?'#ЛЕС':'СЕВЕР',2);
+   if(dt>=440){line(1,50,65,50);str(2,54,'Уд: читать')}
+   return
+ }
+ const walk=S.mode==='walk',solo=S.mode==='solo';
+ const text=(y,s)=>str(2,y,clip(s,11));
+ const card=(s)=>{band(1,14,66,12);str(4,16,clip(s,10),1,0)};
+ if(unread()){
+   card('ЛС '+S.unread+'  @'+S.tags);
+   text(30,S.messages[firstNew()].name);
+ }else if(walk){
+   card(since(S.lastRx)+' назад');text(30,S.lastRssi+' dBm')
+ }else if(solo){
+   card('ЛС '+S.unread+'  @'+S.tags);text(30,'Вх. '+since(S.lastRx))
+ }else{
+   card('RX '+since(S.lastRx));text(30,S.packets.filter(t=>T-t<60000).length+' пак/мин')
+ }
+ if(receipt){text(43,receipt[0]);text(54,receipt[1]);return}
+ if(S.ble==='window'){text(43,'Окно '+Math.ceil((30000-(T-S.bleSince))/1000)+' с')}
+ else if(S.ble==='search')text(43,'PIN ******');
+ else if(walk)text(43,'SNR '+(S.lastSnr>=0?'+':'')+S.lastSnr);
+ else if(solo)text(43,S.empty?'Нет узлов':'* '+people[0]);
+ else text(43,relay()?relayName():'+ Репитер');
+ if(walk)text(54,relay()?relayName():'+ Репитер');
+ else text(54,(S.mow?'MOW':'MOW!')+' '+(S.clock?demoClock():'--:--'))
+}
+function drawSystem(d){
+ const [pct,volt]=battery(),ext=S.power==='usb'||S.power==='charge',supply=S.power==='usb'?'USB':ext?'Зарядка':'Батарея';
+ const issue=S.diagnostic==='wdt';
+ let hint='Уд вид  1x далее',body;
+ switch(S.sys){
+  case 0:body=[issue?'! Сброс|WDT x4':'Сброс|USB x3',issue?'До|USB POWER':'До|POWER','UP|3ч (был 1ч)',(ext?'ЗАР':'БАТ')+'|'+volt+' 182K'];break;
+  case 1:body=['МГц|868.731','BW SF CR|62.5 7 7',S.mow?'Хеш пути|2Б':'! Хеш пути|1Б','Пояс|UTC+3'];if(!S.mow)hint='Уд применить МСК';break;
+  case 2:body=['Сон|312 / 42',issue?'! ISR пред.|260017':'ISR пред.|1336',issue?'! DIO1|4 / 1':'DIO1|1 / 1','Память|182K'];hint='Сейчас / прошлый';break;
+  case 3:d.header('СИС','4/5',5);d.str(2,16,'YLGR',2);d.str(2,34,'v8.4.5');d.str(2,44,'by RudyWolf');d.landscape(70);d.foot('MeshCore 1.18.0+');return;
+  case 4:{
+    const first=S.batteryMode==='start',few=S.batteryMode==='few',low=S.power==='low';
+    body=['Питание|'+supply,'На батарее|'+(ext||first?'--':few?'6м':'4ч'),
+     'Заряд|'+(ext||first?pct:(few?pct:low?'16%':'95%')+' > '+pct),
+     'Расход|'+(ext?'--':first?'жду 2 мин':few?'мало данных':low?'2.0%/ч 4ч':'2.0%/ч 43ч')];break}
+ }
+ d.info('СИС',(S.sys+1)+'/5',body,hint,5)
+}
+function scene(d,title,side,top,bottom,hint,i=-1){
+ d.header(title,side,i);d.str(2,19,top);d.str(2,32,bottom);d.landscape(70);d.foot(hint)
+}
+function drawHub(d){
+ const name=clip(relayName(),12),label=relay()?.admin?'Уд пульт':'Уд пробы';
+ if(!relay())return d.note('УЗЕЛ','--','НЕ ВЫБРАН','Закрепи репитер','Уд выбрать');
+ if(!S.hubContact)return d.note('УЗЕЛ',name,'НЕТ УЗЛА','Нет в контактах','Уд выбрать');
+ if(S.walk||S.walkResult){
+  const n=S.range.length;
+  d.header('ТЕСТ',name);
+  d.pair(13,'Ответы',S.ok+'/'+S.sent);
+  d.pair(23,'RX dBm',n===0?'--':n===1?String(S.range[0]):Math.min(...S.range)+'..'+Math.max(...S.range));
+  d.pair(33,'Ответ',since(S.replyAt));
+  d.pair(43,S.walk?'Каждые 15с':'Итог',S.hub==='wait'?'Жду...':S.hub==='fail'?'Нет ответа':S.hub==='cancelled'?'Прервано':n?S.range[n-1]+' dBm':'--');
+  d.foot(S.walk?'Уд стоп  2x домой':label);return
+ }
+ if(S.hub==='data'){
+  if(!relay().admin)return d.info('УЗЕЛ',name,['Ответ|'+since(S.replyAt),'RX здесь|'+S.lastProbe+' dBm','Доступ|Проба'],'Уд пробы');
+  return d.info('ХАБ',name,['Ответ|'+since(S.replyAt),'RSSI -91|SNR +4.5','Шум -109|4.11В','RX/TX|69.3k/20.4k'],label)
+ }
+ if(S.hub==='wait')return scene(d,'УЗЕЛ',name,'Опрос...','Жду '+Math.floor((T-S.hubAt)/1000)+' с','Запрос по LoRa');
+ if(S.hub==='fail')return scene(d,'УЗЕЛ',name,'Нет ответа','за 6 с','Уд повторить');
+ scene(d,'УЗЕЛ',name,relay().admin?'Мой хаб':'Репитер',relay().admin?'Управление':'Без пульта',label)
+}
+function drawTab(d){
+ const a=ack();
+ switch(S.tab){
+  case 0:drawHome(d);break;
+  case 1:{
+    if(!S.messages.length){scene(d,'ЛС','0 / 16','Нет личных','сообщений',S.empty?'1x далее':'Уд к контактам',1);break}
+    const m=S.messages[firstNew()];
+    d.info('ЛС',unread()?'Новых '+unread():'Архив '+S.messages.length,[clip(m.name,13)+'|'+(m.at!=null?since(m.at):m.age),...m.lines[0].slice(0,2)],'Уд архив и ответ',1);break}
+  case 7:d.info('КАНАЛЫ','3',S.channels.map(ch=>ch.name+'|'+(ch.badge?'+'+ch.badge:since(ch.items[0].at))),'Уд список каналов',7);break;
+  case 8:d.info('СЕРВИС','MOW',['Узел|'+clip(relayName(),14),'Ответ|'+since(S.replyAt),'Профиль|'+(S.mow?'MOW OK':'Проверить')],'Уд инструменты',8);break;
+  case 2:if(S.empty)scene(d,'УЗЛЫ','0','Нет личных','контактов','Уд репитеры',2);
+    else d.info('УЗЛЫ','12',['*Север|'+(S.resetPaths.includes(0)?'?':'1х')+' 1м','*Ветер|'+(S.resetPaths.includes(1)?'?':'0х')+' 4м',a?a[0]+'|'+clip(S.send.name,9):'Реп.|'+clip(relayName(),14)],'Уд контакты',2);
+    break;
+  case 3:{
+    const tick=Math.floor(T/300);
+    d.header('ЭФИР',S.packets.filter(t=>T-t<60000).length+' пак/м',3);d.pair(14,'RSSI',badSignal()?'-121 dBm':(-104+Math.round(3*Math.sin(tick)))+' dBm');
+    for(let i=0;i<42;i++){
+     const x=tick+i,v=badSignal()?1+(x%2):Math.round(2+3*Math.sin(x*3.1)**2+9*Math.max(0,Math.sin(.44*x))**6);
+     d.box(1+3*i,39-v,2,v)
+    }
+    d.pair(43,clip(S.lastName,12),since(S.lastRx));d.pair(54,'SNR '+S.lastSnr,'Уд скан');
+    break}
+  case 4:drawHub(d);break;
+  case 5:drawSystem(d);break;
+  case 6:d.info('МЕНЮ',battery()[0],['PA / TX|'+(S.turbo?'ТУРБО':'ЭКО 16 dBm'),'LED для ЛС|'+led[S.led],'BLE|'+btLabel[S.ble],'Ylgr|v8.4.5'],'Уд открыть меню',6)
+ }
+}
+function drawTrace(d,age){
+ const again='Уд повтор  2x назад',target=clip(S.target,10);
+ if(age<(badSignal()?4200:1450))return scene(d,'ТРАССА',target,S.traceMode==='found'?'Ищу путь':'Замер SNR','Жду '+Math.floor(age/1000)+' с','2x назад');
+ if(badSignal())return d.note('ТРАССА',target,'НЕТ ОТВЕТА','Маршрут неизвестен',again);
+ const paths={direct:['Отклик|426 мс','Туда|+6.5 дБ','Обратно|+4.0 дБ'],
+ multi:['2 узла|920 мс','01  A2|+2.5 дБ','02  C4|-1.0 дБ','На входе|+3.0 дБ'],
+ found:['Найден|1130 мс','Переходы|3','A2 -> C4 -> 6E'],near:['Найден|426 мс','Прямая связь','0 переходов']};
+ d.info('ТРАССА',target,paths[S.traceMode],again)
+}
+function drawBoot(d,age){
+ if(age<500){d.str(2,6,'YLGR',2);d.str(2,28,'Загрузка...');d.str(2,42,'USB x3 z42');d.str(2,54,'v8.4.5');d.landscape(70);return}
+ const a=age-500;
+ wolf(d,0,Math.min(62,Math.floor(a*62/550)));
+ d.str(2,3,'YLGR',2);
+ if(a>300)d.str(2,21,'v8.4.5');
+ ['MOW  SF7','USB x3','КОНТ '+(S.empty?0:12)].forEach((s,j)=>{
+   const n=Math.floor((a-450-j*700)/24);
+   if(n>=0)d.str(2,32+j*10,s.slice(0,n)+(n<s.length?'_':''))
+ })
+}
+function drawSub(d){
+ const age=T-S.since,items=rows(),idx=S.idx;
+ if(items.length){
+  const first=Math.max(0,Math.min(items.length-3,idx-1));
+  const title={profile:'РЕЖИМ',pins:'РЕПИТЕР',tools:'СЕРВИС',channels:'КАНАЛЫ',settings:'МЕНЮ',contacts:'КОНТ',actions:'КОНТ',reply:'ОТВЕТ',remote:'ПУЛЬТ'}[S.sub];
+  const r=S.sub==='reply'?clip(S.target,13):S.sub==='actions'?people[S.person]:(idx+1)+'/'+items.length;
+  d.list(title,r,items.slice(first,first+3),idx-first,S.sub==='reply'?'1x фраза  Уд слать':'1x вниз  Уд выбор');return
+ }
+ switch(S.sub){
+  case 'boot':drawBoot(d,age);break;
+  case 'thread':{
+   const ch=S.channels[S.channel],item=ch.items[S.line];
+   d.info(ch.name,(S.line+1)+'/'+ch.items.length,[item.from+'|'+since(item.at),item.line,item.from==='Я'?'В эфир / без ACK':ch.kind+' канал'],'1x след. Уд писать');break}
+  case 'heard':{
+   const r=S.heard[S.line%S.heard.length];
+   d.info('ПАКЕТ',since(r.at),[clip(r.name,12)+'|'+r.type,'RSSI|'+r.rssi+' dBm','SNR|'+r.snr+' дБ',r.type==='DIRECT'?'Маршрут|Задан':'Переходы|'+r.hops],'1x след.  2x назад');break}
+  case 'mowInfo':{
+   d.info('MOW',S.line?'2/2':'1/2',S.line?['FLOOD|Наблюдения','DIRECT|Задан путь','Карта|В интернете','Здесь|Только демо']:['МГц|868.731','BW кГц|62.5','SF7|CR 4/7','Хеш пути|2 байта'],'1x лист  Уд профиль');break}
+  case 'archive':{
+    const m=S.messages[idx];let lines=m.lines[S.line];
+    d.header('АРХИВ',(idx+1)+'/'+S.messages.length+'  '+(S.line+1)+'/'+m.lines.length);
+    d.pair(13,clip(m.name,13),m.at!=null?since(m.at):m.age);lines.forEach((s,i)=>d.str(2,23+i*10,s));d.foot(S.line+1<m.lines.length?'1x лист  Уд ответ':'1x след.  Уд ответ');break}
+  case 'trace':drawTrace(d,age);break;
+  case 'scan':if(T-S.scanStart<1200)scene(d,'СКАН','Репитеры','Слушаю','эфир...','2x назад');
+    else if(badSignal())d.note('СКАН','Репитеры','ТИШИНА','Никого не найдено','1x скан  2x назад');
+    else d.info('СКАН','SNR дБ',['> Холм|+6/+4','  Берег|+4/+3','  Мост|-1/+2'],'1x скан  Уд трасса');break;
+  case 'cli':{
+    let t=S.cmd===7?'Ребут':S.cmd>=5?'LNA':'Wi-Fi';
+    if(age<(badSignal()?8000:1100))d.note('ХАБ',t,'ЗАПРОС','Жду ответ '+Math.floor(age/1000)+' с','2x назад');
+    else if(badSignal())d.note('ХАБ',t,'НЕТ ОТВЕТА','Прошло 8 с','2x назад');
+    else if(S.cmd===3)d.info('ХАБ','Wi-Fi  '+(S.line+1)+'/2',S.line?['В сети  2ч 47м','Обрывов  0','Режим сна  выкл.']:['Wi-Fi подключён','RSSI -69 dBm','Канал 6','Режим STA'],'1x лист  2x назад');
+    else d.note('ХАБ',t,'ОТВЕТ',({4:'Wi-Fi подключён',5:'LNA включён',6:'LNA выключен',7:'Перезапуск принят'})[S.cmd],'2x назад');
+    break}
+  case 'reboot':d.ask('ХАБ','Перезагрузить хаб?','Хаб будет недоступен','около минуты');break;
+  case 'mow':d.ask('МСК','Применить профиль?','868.731 МГц  SF7','BW 62.5  CR7  хеш 2Б');break;
+  case 'shutdown':d.ask('СОН','Выключить пейджер?','Переход в сон','Разбудит кнопка');break;
+  case 'sos':d.ask('SOS','Отправить SOS?','Канал 0 + избранные','ТУРБО  до 3 попыток','SOS');break;
+  case 'sosRun':{
+    const state=sosState();
+    d.band(0,0,128,12);d.str(4,2,'!! SOS',1,0);d.right(123,2,state.done?'ИТОГ':'ТЕСТ',1,0);
+    d.mid(19,state.text,2);d.mid(41,state.msg);d.foot(state.done?'1x домой':'Имитация');break}
+  case 'release':d.moon(12,10,7);wolf(d,0);d.str(3,24,'Ухожу');d.str(3,35,'в сон...');d.str(2,53,'Отпусти');break;
+  case 'flat':d.header('ПИТАНИЕ','!');d.bat(56,17,0);d.mid(30,'Батарея разряжена');d.mid(43,'Ухожу в сон...');break;
+ }
+}
+function draw(){
+ const d=newD();
+ if(S.asleep)return d;
+ if(S.sub)drawSub(d);else drawTab(d);
+ if(S.toast)d.pop(S.toast.title,S.toast.body,S.toast.style);
+ return d
+}
+
+
+// Shortcuts enter the same navigable states as the physical button.
+// Named scenarios start with predictable example data.
+const groups=[
+ ['Вкладки',[0,1,7,2,3,8,6].map(i=>[pages[i],()=>go(i)])],
+ ['MeshCore и MOW',[
+  ['Закрепить репитер',()=>{go(8);openSub('pins')}],['Мой репитер',()=>go(4)],
+  ['Инструменты сети',goTools],['Недавние пакеты',()=>{go(8);openSub('heard')}],
+  ['Профиль и пути MOW',()=>{go(8);openSub('mowInfo')}],
+  ['Список каналов',()=>{go(7);enterTab()}],['Public без ACK',()=>{go(7);enterChannel(0)}],
+  ['Закрытый канал',()=>{go(7);enterChannel(2)}],
+  ['Гостевой доступ',()=>{S.pin='shore';S.previewPin=true;go(4)}]
+ ]],
+ ['Запуск и связь',[
+  ['Заставка',()=>openSub('boot')],
+  ['Нет времени',()=>{S.clock=false}],
+  ['ЛС и упоминание',()=>{receive(true);receive();S.notice=null}],
+  ['Уведомление поверх вкладки',()=>{go(3);receive()}],
+  ['Новое ЛС и ACK',()=>{receive();S.notice=null;S.send={at:T-2000,name:'Ветер',mode:'ok'}}],
+  ['Повтор с ТУРБО',()=>{S.send={at:T-1150,name:'Север',mode:'retry'}}],
+  ['Нет подтверждения',()=>{S.send={at:T-3000,name:'Север',mode:'lost'}}],
+  ['Окно BLE',()=>setBle('window')],['Автосон BLE',()=>setBle('sleep')],
+  ['Погашенный дисплей',nap]
+ ]],
+ ['Сообщения и контакты',[
+  ['Архив',()=>{go(1);openArchive()}],['Длинное сообщение',()=>{go(1);openArchive(1)}],
+  ['Длинное имя',()=>{go(1);openArchive(2)}],['Ответ в канал',()=>{go(1);openArchive(3);gesture('hold')}],
+  ['Быстрые ответы',()=>{go(1);openArchive();gesture('hold')}],
+  ['Архив пуст',()=>{go(1);S.messages=[]}],['Нет контактов',()=>{go(2);S.empty=true}],
+  ['Все контакты',()=>{go(2);enterTab()}],['Действия контакта',()=>{go(2);enterTab();gesture('hold')}],
+ ]],
+ ['Эфир и маршруты',[
+  ['Сканирование',()=>{go(3);scan()}],
+  ['Нет репитеров',()=>{S.radio='lost';go(3);scan();S.scanStart-=1500}],
+  ...[['Прямая связь','direct'],['Через два узла','multi'],['Поиск маршрута','found'],['Без переходов','near'],['Нет отклика','fail']].map(([label,mode])=>[label,()=>{
+    go(2);if(mode==='fail')S.radio='lost';trace('Север',mode,'contacts');if(mode==='fail')S.since-=5000
+  }])
+ ]],
+ ['Хаб',[
+  ['Пульт',()=>{go(4);enterTab()}],['Телеметрия',()=>{go(4);S.hub='data';S.replyAt=T-2000}],
+  ['Тест покрытия',()=>{go(4);openSub('remote',1);remote()}],
+  ['Автостоп',()=>{go(4);S.hub='data';toast('ПОКРЫТИЕ','Автостоп / 30 мин')}],
+  ['Ответ Wi-Fi',()=>{go(4);openSub('remote',3);remote()}],
+  ['Тайм-аут команды',()=>{S.radio='lost';go(4);openSub('remote',3);remote();S.since-=8100}],
+  ['Хаб не задан',()=>{go(4);S.pin='';S.previewPin=true}],['Нет в контактах',()=>{go(4);S.hubContact=false;S.previewPin=true}],
+  ['Нет ответа 6 с',()=>{go(4);S.hub='fail'}],['Перезагрузка хаба',()=>{go(4);openSub('remote',7);remote()}]
+ ]],
+ ['Диагностика',[
+  ...['Сбросы','Профиль МСК','Сон и ISR','О прошивке','Расход батареи'].map((label,i)=>[label,()=>{go(5);S.sys=i}]),
+  ['После сбоя',()=>{go(5);S.diagnostic='wdt'}],['Профиль отличается',()=>{go(5);S.sys=1;S.mow=false}],
+  ['Начало замера',()=>{go(5);S.sys=4;S.batteryMode='start'}],['Мало данных',()=>{go(5);S.sys=4;S.batteryMode='few'}]
+ ]],
+ ['Настройки и подтверждения',[
+  ['Все настройки',()=>{go(6);enterTab()}],['Применение МСК',()=>{go(6);openSub('settings',3);settings()}],
+  ['Выключение',()=>{go(6);openSub('settings',10);settings()}],
+  ['Разряд батареи',()=>{S.power='empty';openSub('flat')}],
+  ...[['Подтверждение SOS','ok'],['SOS без ACK','lost'],['SOS после повтора','retry'],['SOS только в канал','empty'],['Ошибка SOS','error']].map(([label,mode])=>[label,()=>{S.empty=mode==='empty';S.radio=S.empty?'ok':mode;go(6);openSub('settings',6);settings()}])
+ ]]
+];
+function shortcuts(i,j){
+ returnToPin();const {mode,pin,custom}=S;
+ S=initial(T);S.pin=pin;S.custom=custom;setMode(mode);
+ let [name,fn]=groups[i][1][j];
+ note('Сценарий «'+name+'». Можно продолжить кнопкой пейджера.');
+ if(groups[i][0]==='Хаб'&&!relay()?.admin){
+  S.pin='hill';S.previewPin=true;note('Показан пример управления «Холм». Твой закреп не изменён.')
+ }
+ fn()
+}
+function eventAction(key){
+ if(key==='reset'){S=initial(T);storedPin=S.pin;savePin();return}
+ if(key==='packet'||key==='channel'){
+  if(S.off||S.sub==='flat'||S.sub==='release'){note('Включи пейджер для приёма.');return}
+  if(key==='channel')channelEvent();
+  else {heard('Туман',-101,1.5,'FLOOD',3);note('Пакет от Тумана · FLOOD, 3 перехода. Новый приём не подтверждает связь с репитером.')}
+  return
+ }
+ if(key==='message'||key==='tag'){receive(key==='tag');return}
+ if(key==='sleep'){
+  if(S.power==='empty'){note('Батарея разряжена. Сначала выбери другое питание.');return}
+  if(S.asleep)gesture('tap');else nap();
+  return
+ }
+ if(S.power==='empty'){note('Батарея разряжена. Сначала выбери другое питание.');return}
+ if(S.walk)stopWalk();S.off=S.asleep=false;S.actionAt=T;
+ if(key==='boot'){go(0);openSub('boot');note('Заставка Ylgr. Любое нажатие её пропустит.')}
+ if(key==='sos'){go(6);openSub('settings',6);settings();note('Демо SOS. Удержание запускает имитацию, одно нажатие отменяет.')}
+}
+function changeMode(key,val){
+ S.actionAt=T;
+ if(key==='timeout'){S.timeout=parseInt(val);note(S.timeout?'Без нажатий экран погаснет через '+S.timeout+' с.':'Автогашение выключено.');return}
+ if(key==='radio'){S.radio=val;note('Условие для следующего ответа, сканирования или теста SOS.');return}
+ if(key==='power'){
+  if(S.walk)stopWalk();S.power=val;S.off=S.asleep=false;S.batteryMode='normal';
+  if(val==='usb')wakeBle();
+  if(val==='empty'){go(0);openSub('flat');note('Через 3 с экран погаснет. Выбери другое питание для возврата.')}
+  else {go(5);S.sys=4;note('Пример показаний питания. Двойное нажатие откроет настройки.')}
+  return
+ }
+ if(key==='ble'){
+  if(S.power==='empty'){note('Батарея разряжена. Сначала выбери другое питание.');return}
+  const switchPower=S.power==='usb'&&['sleep','window'].includes(val);
+  if(switchPower)S.power='battery';
+  if(S.walk)stopWalk();S.asleep=S.off=false;setBle(val);go(0);
+  note((switchPower?'USB сменился на батарею. ':'')+(val==='window'?'Окно рекламы. Через 30 с BLE уснёт.':'Режим BLE · '+btLabel[val]+'. Показано на главном экране.'))
+ }
+}
+function hints(){
+ if(S.off&&S.power==='empty')return ['Нужно питание','Нужно питание','Нужно питание'];
+ if(S.asleep)return ['Разбудить',S.off?'Включить':'Без действия','Разбудить'];
+ if(S.sub==='boot')return ['Пропустить','Пропустить','Пропустить'];
+ if(S.sub==='release'||S.sub==='flat')return ['—','—','—'];
+ if(isAsk(S.sub))return ['Отменить',S.sub==='sos'?'Начать тест':'Подтвердить','Назад'];
+ if(S.sub==='sosRun')return sosState().done?['Домой','Домой','Домой']:['Идёт тест','Идёт тест','Идёт тест'];
+ if(S.sub==='thread')return ['Следующее','Написать','К каналам'];
+ if(S.sub==='mowInfo')return ['Страница','Профиль','К инструментам'];
+ if(S.sub==='heard')return ['Следующий','Назад','Назад'];
+ if(S.sub==='archive')return [S.line+1<S.messages[S.idx].lines.length?'Страница':'Следующее','Ответить','Назад'];
+ if(S.sub==='trace')return ['Назад','Повторить','Назад'];
+ if(S.sub==='scan')return ['Новый поиск',badSignal()||T-S.scanStart<1200?'Новый поиск':'Трасса','Назад'];
+ if(S.sub==='cli')return [S.cmd===3&&!badSignal()&&T-S.since>=1100?'Страница':'Назад','Назад','Назад'];
+ if(S.sub)return [S.sub==='reply'?'Другая фраза':'Вниз',S.sub==='reply'?'Отправить':'Выбрать','Назад'];
+ const main=unread()?'Читать':S.mode==='solo'?(S.empty?'Сообщения':'Избранные'):!anyHub()?'Выбрать узел':S.mode==='walk'?'Начать тест':'Мой репитер';
+ let act=[main,S.messages.length?'Архив':S.empty?'—':'Контакты',S.empty?'Репитеры':'Контакты','Сканировать',!anyHub()?'Выбрать узел':S.walk?'Стоп теста':!S.walkResult&&S.hub==='fail'?'Повторить':relay().admin?'Пульт':'Пробы',S.sys===1&&!S.mow?'Профиль':'Сменить вид','Открыть меню','Все каналы','Открыть'];
+ if(S.tab===5)return ['Настройки',act[S.tab],'К настройкам'];
+ return ['Дальше',act[S.tab],'Домой']
+}
+
+
+// DOM adapter. No browser APIs for radio, device pairing or networking.
+const $=id=>document.getElementById(id);
+const icons={
+ phone:'M6 2h12v20H6z M11 19h2',pager:'M3 5h18v15H3z M6 8h12v6H6z M16 17h1 M7 5V2',
+ trail:'M2 19 9 6l5 8 3-5 5 10H2z M6 12l3 1 2-3',
+ pin:'M17 3 21 7 15 13 14 18 6 10 11 9Z M10 14 3 21',
+ hash:'M9 3 6 21M18 3l-3 18M4 9h17M3 15h17',pulse:'M2 12h5l3-9 4 18 3-9h5',
+ mail:'M3 5h18v14H3z M3 6l9 7 9-7',arrow:'M4 12h16m-6-6 6 6-6 6',
+ reset:'M4 10a8 8 0 1 1 1 7 M4 4v6h6',
+ moon:'M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z',
+ alert:'M12 3 2 20h20Z M12 9v4m0 3v.4',
+ tag:'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm0-4v5a2.5 2.5 0 0 0 5 0v-1a9 9 0 1 0-5 8'
+};
+document.querySelectorAll('[data-icon]').forEach(i=>{
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+ for(let [a,v] of Object.entries({viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':1.7,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'}))svg.setAttribute(a,v);
+ path.setAttribute('d',icons[i.dataset.icon]);svg.append(path);i.replaceWith(svg)
+});
+function drawForest(){
+ const el=$('forest'),w=el.width=Math.min(2200,innerWidth),h=el.height=innerHeight,g=el.getContext('2d');
+ let seed=8731;const rand=()=>((seed=seed*16807%2147483647)/2147483647);
+ const grad=g.createLinearGradient(0,0,0,h);
+ ['#080e18','#101b31','#222e4c','#405571','#101a2d'].forEach((v,i)=>grad.addColorStop(i/4,v));
+ g.fillStyle=grad;g.fillRect(0,0,w,h);
+ for(let i=0;i<w*.34;i++){
+   let x=Math.floor(rand()*w),y=Math.floor(rand()*h*.72),b=rand();
+   g.fillStyle='rgba(200,225,249,'+(b*.52)+')';g.fillRect(x,y,1,1);
+   if(b>.97){g.fillRect(x-1,y,3,1);g.fillRect(x,y-1,1,3)}
+ }
+ for(let layer=0;layer<5;layer++){
+   g.fillStyle=['#243452','#192b42','#112136','#0d192b','#080f1c'][layer];
+   for(let x=0;x<w+10;x+=2){
+    let u=x/w,level=.58+layer*.08+Math.sin(11*u+layer)*.043+Math.cos(25*u+layer*7)*.024;
+    const y=Math.round(h*level+rand()*5);
+    g.fillRect(x,y,2,h-y);
+    if(rand()<.38){let size=(.3+rand())*(layer+1)*h/47;
+     for(let j=0;j<size;j+=2){
+       const reach=Math.floor(j*(.09+.13*rand()));
+       g.fillRect(x-reach,Math.floor(y-size+j),reach*2+1,3)
+     }
+    }
+   }
+ }
+}
+drawForest();window.addEventListener('resize',drawForest);
+function surface(id){
+ const el=$(id),ctx=el.getContext('2d',{alpha:false}),img=ctx.createImageData(el.width,el.height);
+ return get=>{let off=0;for(let y=0;y<el.height;y++)for(let x=0;x<el.width;x++){
+  const on=get(x,y);img.data[off++]=on?233:0;img.data[off++]=on?248:0;img.data[off++]=on?255:0;img.data[off++]=255
+ }ctx.putImageData(img,0,0)}
+}
+const paint=surface('oled');
+surface('logo')((x,y)=>(poses[0][y*8+(x>>3)]>>(x%8))&1);
+const key=$('key');
+for(let i=0;i<7;i++)$('step').append(document.createElement('i'));
+let owner=null,started=0,held=false,pending=0,deadline=0,lastPaint=-1,previous='';
+const now=()=>performance.now();
+function render(){
+ const d=draw(),a=d.a;
+ paint((x,y)=>a[y][x]);
+ const h=hints(),title=S.asleep?(S.off?'Выключен':'Экран погашен'):subs[S.sub]||pages[S.tab];
+ const sig=JSON.stringify([h,title,S.tab,S.ble,S.power,S.radio,S.timeout,S.log,S.asleep,S.mode,S.pin,S.custom,S.previewPin,S.hubContact]);
+ if(sig!==previous){
+  previous=sig;
+  $('page').textContent=title;
+  $('scenario').textContent=profiles[S.mode].help;
+  $('pinLabel').textContent=S.previewPin?'Демо · '+relayName():relay()?.name||'Выбрать';
+  $('pinDescription').textContent=relay()?relayName()+' · '+(relay().admin?'Доступен учебный пульт владельца.':'Доступны только радиопробы и трасса.'):'Выбор независим от избранных адресатов SOS.';
+  for(let el of document.querySelectorAll('[data-profile]'))el.setAttribute('aria-pressed',String(el.dataset.profile===S.mode));
+  $('oled').setAttribute('aria-label',title+'. '+h.join(', '));
+  [...$('step').children].forEach((el,i)=>el.classList.toggle('on',nav()[i]===(S.tab===4?8:S.tab===5?6:S.tab)));
+  ['short','long','back'].forEach((id,i)=>$(id).textContent=h[i]);
+  $('ble').value=S.ble;$('power').value=S.power;$('radio').value=S.radio;$('ble').disabled=S.power==='empty';
+  for(let button of document.querySelectorAll('[data-event]'))button.disabled=S.power==='empty';
+  $('timeout').selectedIndex=choices.indexOf(S.timeout);
+  $('log').textContent=S.log;
+  document.querySelector('[data-event=sleep]').lastChild.textContent=S.asleep?'Разбудить':'Погасить';
+  document.querySelectorAll('.jump').forEach((el,i)=>el.classList.toggle('active',[0,1,7,2,3,8,6][i]===S.tab&&!S.sub&&!S.asleep));
+ }
+ lastPaint=T
+}
+function tick(t){
+ advance(t);
+ if(owner!==null&&!held){
+  const k=Math.min(1,(t-started)/1000);
+  key.style.setProperty('--fill',Math.round(100*k)+'%');
+  $('gesture').textContent='Удержание '+(k.toFixed(1)).replace('.',',')+' с';
+  if(k>=1){held=true;key.classList.add('done');pending=0;gesture('hold');$('gesture').textContent='Удержание';render()}
+ }
+ if(owner===null&&pending&&t>=deadline){const g=pending>1?'double':'tap';pending=0;gesture(g);$('gesture').textContent=g==='double'?'Двойное нажатие':'Нажатие';render()}
+ if(owner===null&&!pending&&t-S.actionAt>1450&&$('gesture').textContent!=='MOW · 128×64')$('gesture').textContent='MOW · 128×64';
+ const quick=S.notice||S.sub==='boot',busy=quick||S.toast||S.send||S.sub||S.tab===3||S.walk||S.hub==='wait';
+ if(t-lastPaint>=(quick?28:busy?90:250))render()
+}
+function run(t){tick(t);requestAnimationFrame(run)}
+function press(id){
+ if(owner!==null)return;
+ tick(now());owner=id;started=T;S.actionAt=T;held=false;key.classList.add('pressed');
+ $('gesture').textContent='Нажато'
+}
+function release(id){
+ if(owner!==id)return;
+ tick(now());owner=null;key.classList.remove('pressed','done');key.style.removeProperty('--fill');
+ if(held){held=false;if(S.sub==='release'){S.off=true;openSub();nap();note('Пейджер выключен. Нажми кнопку для запуска.')}render();return}
+ pending++;deadline=T+280;$('gesture').textContent=pending===1?'1×':'2×'
+}
+function cancel(){
+ owner=null;held=false;pending=0;key.classList.remove('pressed','done');key.style.removeProperty('--fill');
+ if(S.sub==='release')openSub('settings',10);
+ $('gesture').textContent='MOW · 128×64'
+}
+key.addEventListener('pointerdown',e=>{
+ if(e.button!==0||!e.isPrimary||owner!==null)return;
+ e.preventDefault();key.setPointerCapture(e.pointerId);press(e.pointerId)
+});
+key.addEventListener('pointerup',e=>release(e.pointerId));
+for(let evt of ['pointercancel','lostpointercapture'])key.addEventListener(evt,e=>{if(owner===e.pointerId)cancel()});
+key.oncontextmenu=e=>e.preventDefault();
+key.addEventListener('click',e=>{if(e.detail===0&&!owner&&!pending){press('assist');release('assist')}});
+window.addEventListener('keydown',e=>{
+ if(['INPUT','SELECT'].includes(e.target.tagName)||e.altKey||e.ctrlKey||e.metaKey)return;
+ if(e.code==='Space'||e.code==='Enter'&&e.target===key){e.preventDefault();if(!e.repeat)press('keyboard')}
+});
+window.addEventListener('keyup',e=>{if((e.code==='Space'||e.code==='Enter')&&owner==='keyboard'){e.preventDefault();release('keyboard')}});
+window.addEventListener('blur',cancel);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)cancel()});
+function interact(fn){cancel();advance(now());S.actionAt=T;fn();render()}
+$('reset').onclick=()=>{interact(()=>eventAction('reset'));panel(false)};
+document.querySelectorAll('[data-event]').forEach(el=>el.onclick=()=>interact(()=>eventAction(el.dataset.event)));
+for(let id of ['ble','power','radio','timeout'])$(id).onchange=e=>{interact(()=>changeMode(id,e.target.value));e.target.blur()};
+function panel(gallery){
+ const selected=gallery==='mow'?'network':gallery?'gallery':'events';
+ for(let [id,tab] of [['gallery','tabScreens'],['network','tabMow'],['events','tabEvents']]){
+   $(id).hidden=selected!==id;$(tab).setAttribute('aria-pressed',String(selected===id))
+ }
+ $('log').textContent=selected==='gallery'?'Примеры используют демоданные. Продолжай кнопкой корпуса.':S.log
+}
+function onDevice(fn){
+ interact(()=>{
+   if(S.power==='empty'){note('Сначала выбери другое питание.');return}
+   if(S.walk)stopWalk();
+   S.asleep=S.off=false;returnToPin();fn()
+ });
+ if(innerWidth<=940)document.querySelector('.station').scrollIntoView({block:'start'})
+}
+for(let button of document.querySelectorAll('[data-profile]')){
+ button.onclick=()=>{interact(()=>setMode(button.dataset.profile));panel(false)}
+}
+$('tabScreens').onclick=()=>panel(true);$('tabEvents').onclick=()=>panel(false);$('tabMow').onclick=()=>panel('mow');
+$('radioProfile').onclick=()=>onDevice(()=>{go(5);S.sys=1;note('MOW сравнивается с примером радиопрофиля.')});
+$('routeDemo').onclick=()=>onDevice(()=>{go(8);openSub('heard');note('FLOOD учитывает услышанные повторы. DIRECT показывает заданный путь.')});
+$('pinPicker').onclick=$('pinList').onclick=()=>onDevice(()=>{
+ go(8);openSub('pins',Math.max(0,relayOptions().findIndex(r=>r.id===S.pin)));
+ note('Одно нажатие выбирает строку, удержание закрепляет. «Адм» отмечает демодоступ к пульту.')
+});
+$('forgetPin').onclick=()=>onDevice(()=>pin(''));
+$('addRelay').onsubmit=e=>{
+ e.preventDefault();const name=cleanName($('alias').value);
+ if(!name||name!==$('alias').value.trim()||relays.some(r=>r.name.toLowerCase()===name.toLowerCase())){
+   note('Введи уникальную метку до 16 знаков. Подойдут буквы, цифры, пробел, точка, дефис и подчёркивание.');$('log').textContent=S.log;return
+ }
+ onDevice(()=>{S.custom=name;pin('custom');$('alias').value='';$('alias').blur()})
+};
+groups.forEach(([name,items],i)=>{
+ const title=document.createElement('h3');title.textContent=name;$('gallery').append(title);
+ items.forEach(([label],j)=>{
+   const el=document.createElement('button'),num=document.createElement('em');num.textContent=String(j+1).padStart(2,'0');
+   el.className='jump';el.append(num,label);el.onclick=()=>{
+    interact(()=>shortcuts(i,j));
+    if(innerWidth<=940)document.querySelector('.station').scrollIntoView({block:'start'})
+   };
+   $('gallery').append(el)
+ })
+});
+S=initial(now());restorePin();advance(now());render();requestAnimationFrame(run);
+</script>
+</body></html>

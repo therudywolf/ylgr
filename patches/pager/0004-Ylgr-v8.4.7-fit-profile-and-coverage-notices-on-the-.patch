@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 04:18:56 +0300
+Subject: [PATCH] Ylgr v8.4.7: fit profile and coverage notices on the OLED
+
+---
+ examples/companion_radio/ui-new/UITask.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/examples/companion_radio/ui-new/UITask.cpp b/examples/companion_radio/ui-new/UITask.cpp
+index 1ad6bf8b..f353417f 100644
+--- a/examples/companion_radio/ui-new/UITask.cpp
++++ b/examples/companion_radio/ui-new/UITask.cpp
+@@ -958,7 +958,7 @@ public:
+ 
+     if (hub_auto_walk && (now - hub_walk_start_ms >= 1800000UL)) {
+       hub_auto_walk = false;
+-      _task->showAlert("Тест покр.: авто-стоп", 1500);
++      _task->showAlert("Автостоп: 30 мин", 1500);
+     }
+     if (hub_auto_walk && _page == HomePage::HUB && _sub == SUB_NONE && !hub_status.pending && (now - hub_last_auto_ms >= 15000UL)) {
+       hub_last_auto_ms = now;
+@@ -1733,7 +1733,7 @@ public:
+       if (c == KEY_ENTER) {
+         the_mesh.applyMowProfile();
+         _task->notify(UIEventType::ack);
+-        _task->showAlert("Профиль МСК применён", 1400);
++        _task->showAlert("МСК применён", 1400);
+         _sub = _confirm_return;
+         return true;
+       }

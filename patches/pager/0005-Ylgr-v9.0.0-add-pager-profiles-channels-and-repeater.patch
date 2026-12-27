@@ -1,0 +1,3446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:30:36 +0300
+Subject: [PATCH] Ylgr v9.0.0: add pager profiles, channels and repeater
+ selection
+
+---
+ examples/companion_radio/MyMesh.cpp          |   61 +-
+ examples/companion_radio/MyMesh.h            |   11 +-
+ examples/companion_radio/YlgrAir.h           |   73 ++
+ examples/companion_radio/YlgrHub.h           |  107 ++
+ examples/companion_radio/YlgrMail.h          |  227 ++++
+ examples/companion_radio/YlgrTrace.h         |   55 +
+ examples/companion_radio/main.cpp            |   14 +
+ examples/companion_radio/ui-new/AirView.h    |   53 +
+ examples/companion_radio/ui-new/CyberUI.h    |   91 +-
+ examples/companion_radio/ui-new/PagerModes.h |   46 +
+ examples/companion_radio/ui-new/UITask.cpp   | 1158 +++++++++++++-----
+ examples/companion_radio/ui-new/UITask.h     |    8 +-
+ test/test_ylgr_air/test_main.cpp             |  123 ++
+ test/test_ylgr_hub/test_ylgr_hub.cpp         |  139 +++
+ test/test_ylgr_mail/test_mail.cpp            |  240 ++++
+ test/test_ylgr_modes/test_main.cpp           |   57 +
+ variants/heltec_v4/platformio.ini            |    2 +-
+ 17 files changed, 2100 insertions(+), 365 deletions(-)
+ create mode 100644 examples/companion_radio/YlgrAir.h
+ create mode 100644 examples/companion_radio/YlgrHub.h
+ create mode 100644 examples/companion_radio/YlgrMail.h
+ create mode 100644 examples/companion_radio/YlgrTrace.h
+ create mode 100644 examples/companion_radio/ui-new/AirView.h
+ create mode 100644 examples/companion_radio/ui-new/PagerModes.h
+ create mode 100644 test/test_ylgr_air/test_main.cpp
+ create mode 100644 test/test_ylgr_hub/test_ylgr_hub.cpp
+ create mode 100644 test/test_ylgr_mail/test_mail.cpp
+ create mode 100644 test/test_ylgr_modes/test_main.cpp
+
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index 9255efc3..fe28e9b5 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -290,6 +290,9 @@ uint8_t MyMesh::getExtraAckTransmitCount() const {
+ }
+ 
+ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
++  static_assert(YlgrAir::MaxPath == MAX_PATH_SIZE && YlgrAir::MaxPayload == MAX_PACKET_PAYLOAD,
++                "Check RX envelope limits");
++  air.push(raw, len, snr, rssi, millis());
+   if (_serial->isConnected() && len + 3 <= MAX_FRAME_SIZE) {
+     int i = 0;
+     out_frame[i++] = PUSH_CODE_LOG_RX_DATA;
+@@ -341,7 +344,8 @@ uint8_t MyMesh::getAutoAddMaxHops() const {
+ }
+ 
+ void MyMesh::onContactOverwrite(const uint8_t* pub_key) {
+-    _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE); // delete from storage
++  hub_access.revoke(pub_key);
++  _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE); // delete from storage
+   if (_serial && _serial->isConnected()) {
+     out_frame[0] = PUSH_CODE_CONTACT_DELETED;
+     memcpy(&out_frame[1], pub_key, PUB_KEY_SIZE);
+@@ -701,6 +705,7 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data,
+   auto matched = pending_phone.take(contact.id.pub_key, tag, data, len, millis());
+ 
+   if (matched == YlgrPendingRequest::Login) {
++    if (contact.type == ADV_TYPE_REPEATER) hub_access.matched(contact.id.pub_key, data, len);
+     int i = 0;
+     if (memcmp(&data[4], "OK", 2) == 0) { // legacy Repeater login OK response
+       out_frame[i++] = PUSH_CODE_LOGIN_SUCCESS;
+@@ -792,8 +797,15 @@ bool MyMesh::onContactPathRecv(ContactInfo& contact, uint8_t* in_path, uint8_t i
+       return false;  // DON'T send reciprocal path!
+     }
+   }
+-  // let base class handle received path and data
+-  return BaseChatMesh::onContactPathRecv(contact, in_path, in_path_len, out_path, out_path_len, extra_type, extra, extra_len);
++  // Record a probe only after the new route was installed. An embedded ACK
++  // from the same contact can also update the path but never answers a probe.
++  const bool accepted = BaseChatMesh::onContactPathRecv(contact, in_path, in_path_len, out_path, out_path_len, extra_type, extra, extra_len);
++  if (accepted && _listener && extra_type == PAYLOAD_TYPE_RESPONSE && extra_len > 4) {
++    uint32_t tag;
++    memcpy(&tag, extra, sizeof(tag));
++    _listener->onProbePath(contact, tag);
++  }
++  return accepted;
+ }
+ 
+ void MyMesh::onControlDataRecv(mesh::Packet *packet) {
+@@ -1348,6 +1360,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     uint8_t *pub_key = &cmd_frame[1];
+     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+     if (recipient && removeContact(*recipient)) {
++      hub_access.revoke(pub_key);
+       _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE);
+       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+       writeOKFrame();
+@@ -1540,6 +1553,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+         mesh::LocalIdentity identity;
+         identity.readFrom(&cmd_frame[1], 64);
+         if (_store->saveMainIdentity(identity)) {
++          hub_access = {};
+           self_id = identity;
+           writeOKFrame();
+           // re-load contacts, to invalidate ecdh shared_secrets
+@@ -1575,6 +1589,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+   } else if (cmd_frame[0] == CMD_SEND_LOGIN && len >= 1 + PUB_KEY_SIZE) {
+     uint8_t *pub_key = &cmd_frame[1];
+     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
++    hub_access.revoke(pub_key);
+     char *password = (char *)&cmd_frame[1 + PUB_KEY_SIZE];
+     cmd_frame[len] = 0; // ensure null terminator in password
+     if (recipient) {
+@@ -1584,6 +1599,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+         pending_phone.begin(YlgrPendingRequest::Login, recipient->id.pub_key, 0, millis(), est_timeout);
++        if (recipient->type == ADV_TYPE_REPEATER) hub_access.begin(recipient->id.pub_key);
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+         memcpy(&out_frame[2], recipient->id.pub_key, 4);
+@@ -1738,6 +1754,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     }
+   } else if (cmd_frame[0] == CMD_LOGOUT && len >= 1 + PUB_KEY_SIZE) {
+     uint8_t *pub_key = &cmd_frame[1];
++    hub_access.revoke(pub_key);
+     stopConnection(pub_key);
+     writeOKFrame();
+   } else if (cmd_frame[0] == CMD_GET_CHANNEL && len >= 2) {
+@@ -2490,7 +2507,8 @@ bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, u
+ 
+ bool MyMesh::sendHubCliCommand(const uint8_t* key, const char* cmd) {
+   ContactInfo* recipient = resolvePeer(key, PUB_KEY_SIZE);
+-  if (!recipient || !cmd || !cmd[0]) return false;
++  if (!recipient || recipient->type != ADV_TYPE_REPEATER ||
++      hubRole(key) != ylgr::HubAccess::Admin || !cmd || !cmd[0]) return false;
+   uint32_t ts = getRTCClock()->getCurrentTimeUnique();
+   uint32_t est_timeout = 0;
+   // TXT_TYPE_CLI_DATA (1), as the MeshCore app sends remote CLI: the hub (VBart MeshCoreTel, older MeshCore base) accepts
+@@ -2542,32 +2560,22 @@ bool MyMesh::shouldAutoBoostFor(const uint8_t* pub_prefix) const {
+   return false;
+ }
+ 
+-bool MyMesh::sendNodeTraceOrProbe(const uint8_t* pub_prefix, size_t prefix_len,
++bool MyMesh::sendNodeTraceOrProbe(const ylgr::TraceTarget& target,
+                                   uint32_t& out_tag, bool& out_is_direct_trace) {
+-  ContactInfo* c = lookupContactByPubKey(pub_prefix, prefix_len);
++  if (!target.valid()) return false;
++  ContactInfo* c = lookupContactByPubKey(target.key, target.length);
++  if (!target.canSend(c ? c->id.pub_key : nullptr)) return false;
++  if (c && c->out_path_len != OUT_PATH_UNKNOWN && (c->out_path_len >> 6) >= 2) return false;
+   uint32_t auth = 0;
+   getRNG()->random((uint8_t*)&out_tag, 4);
+   getRNG()->random((uint8_t*)&auth, 4);
+ 
+   if (c && c->out_path_len != OUT_PATH_UNKNOWN && (c->out_path_len & 63) > 0) {
+     uint8_t flags = (c->out_path_len >> 6) & 0x03;
+-    uint8_t hsz = 1 << flags;
+-    uint8_t hops = c->out_path_len & 63;
+-    if (hops > 8) hops = 8;
+     uint8_t trace_path[MAX_PATH_SIZE];
+-    int pos = 0;
+-    for (uint8_t h = 0; h < hops && pos + hsz <= (int)sizeof(trace_path); h++) {
+-      memcpy(&trace_path[pos], &c->out_path[h * hsz], hsz);
+-      pos += hsz;
+-    }
+-    if (c->type == ADV_TYPE_REPEATER && pos + hsz <= (int)sizeof(trace_path)) {
+-      memcpy(&trace_path[pos], c->id.pub_key, hsz);
+-      pos += hsz;
+-    }
+-    for (int h = (int)hops - 1; h >= 0 && pos + hsz <= (int)sizeof(trace_path); h--) {
+-      memcpy(&trace_path[pos], &c->out_path[h * hsz], hsz);
+-      pos += hsz;
+-    }
++    const uint8_t pos = ylgr::traceRoundTrip(trace_path, c->out_path, c->out_path_len,
++                                            c->type == ADV_TYPE_REPEATER ? c->id.pub_key : nullptr);
++    if (!pos) return false;
+     auto pkt = createTrace(out_tag, auth, flags);
+     if (pkt) {
+       sendDirect(pkt, trace_path, (uint8_t)pos);
+@@ -2578,13 +2586,12 @@ bool MyMesh::sendNodeTraceOrProbe(const uint8_t* pub_prefix, size_t prefix_len,
+   }
+ 
+   if (!c || c->type == ADV_TYPE_REPEATER) {
+-    uint8_t flags = (prefix_len >= 2) ? 1 : 0;  // 2-byte hash avoids repeater hash collisions
+-    uint8_t hsz = 1 << flags;
+-    uint8_t trace_path[4];
+-    memcpy(trace_path, pub_prefix, hsz);
++    constexpr uint8_t flags = 1;  // two-byte hash for a direct repeater trace
++    uint8_t trace_path[2];
++    memcpy(trace_path, target.key, sizeof(trace_path));
+     auto pkt = createTrace(out_tag, auth, flags);
+     if (pkt) {
+-      sendDirect(pkt, trace_path, hsz);
++      sendDirect(pkt, trace_path, sizeof(trace_path));
+       out_is_direct_trace = true;
+       return true;
+     }
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index 283554ef..ef6c6fc0 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -3,6 +3,8 @@
+ #include <Arduino.h>
+ #include <Mesh.h>
+ #include "YlgrDelivery.h"
++#include "YlgrAir.h"
++#include "YlgrTrace.h"
+ 
+ /*------------ Frame Protocol --------------*/
+ #define FIRMWARE_VER_CODE 14
+@@ -26,6 +28,7 @@
+ #include "DataStore.h"
+ #include "NodePrefs.h"
+ #include "YlgrPendingRequest.h"
++#include "YlgrHub.h"
+ #include "YlgrSos.h"
+ 
+ #include <RTClib.h>
+@@ -99,6 +102,7 @@ public:
+       virtual void onQueueSizeChanged(int msgcount) = 0;
+       virtual void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) { }
+       virtual void onContactPathUpdated(const ContactInfo &contact) { }
++      virtual void onProbePath(const ContactInfo &contact, uint32_t tag) { }
+       virtual void onControlDataRecv(const mesh::Packet* pkt) { }
+       virtual void onChannelDataRecv(mesh::Packet *pkt, const mesh::GroupChannel &channel, uint16_t data_type,
+                                      const uint8_t *data, size_t data_len) { }
+@@ -152,6 +156,7 @@ protected:
+   void sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, uint32_t delay_millis=0) override;
+   void sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pkt, uint32_t delay_millis=0) override;
+ 
++  YlgrAir air;
+   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override;
+   bool isAutoAddEnabled() const override;
+   bool shouldAutoAddContactType(uint8_t type) const override;
+@@ -221,6 +226,8 @@ public:
+ 
+   // To check if there is pending work
+   bool hasPendingWork() const;
++  const YlgrAir& heardPackets() const { return air; }
++  const YlgrAir::Record* lastRx() const { return air.get(); }
+   void flushDirtyContacts();
+ 
+   // A short identifier is usable only when exactly one current contact matches.
+@@ -242,8 +249,9 @@ public:
+ 
+   bool sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, uint8_t attempt,
+                             uint32_t& out_ack, uint32_t& out_timeout_ms, size_t key_len = 6);
++  ylgr::HubAccess::Role hubRole(const uint8_t* key) const { return hub_access.forPeer(key); }
+   bool sendHubCliCommand(const uint8_t* key, const char* cmd);
+-  bool sendNodeTraceOrProbe(const uint8_t* pub_prefix, size_t prefix_len,
++  bool sendNodeTraceOrProbe(const ylgr::TraceTarget& target,
+                             uint32_t& out_tag, bool& out_is_direct_trace);
+   bool resetContactPath(const uint8_t* pub_prefix, size_t prefix_len = 6);
+   void applyMowProfile();   // MeshCoreTel RU/MOW preset: 868.731 / 62.5 / SF7 / CR7, 2-byte path hash, UTC+3
+@@ -290,6 +298,7 @@ private:
+   DataStore* _store;
+   NodePrefs _prefs;
+   YlgrPendingRequest pending_phone;
++  ylgr::HubAccess hub_access;
+   BaseSerialInterface *_serial;
+   Listener* _listener;
+ 
+diff --git a/examples/companion_radio/YlgrAir.h b/examples/companion_radio/YlgrAir.h
+new file mode 100644
+index 00000000..6ce25336
+--- /dev/null
++++ b/examples/companion_radio/YlgrAir.h
+@@ -0,0 +1,73 @@
++#pragma once
++#include <stdint.h>
++
++// Only decoded envelope metadata survives the RX callback. No raw bytes,
++// path hashes, transport codes or payload are retained.
++class YlgrAir {
++public:
++  enum { Capacity = 32, MaxPath = 64, MaxPayload = 184 };
++  struct Record {
++    uint32_t at;
++    float snr, rssi;
++    uint8_t type, route, hops, hashBytes;
++    bool direct() const { return route == 2 || route == 3; }
++    uint32_t age(uint32_t now) const { return (now - at) / 1000U; }
++    const char* name() const {
++      static const char* const names[] = {
++        "REQ", "RESP", "TXT", "ACK", "ADV", "GROUP", "DATA", "ANON",
++        "PATH", "TRACE", "MULTI", "CTRL", "0xC", "0xD", "0xE", "RAW"
++      };
++      return names[type];
++    }
++  };
++
++  bool push(const uint8_t* raw, int len, float snr, float rssi, uint32_t now) {
++    // logRxRaw runs before Dispatcher::tryParsePacket, even for short frames.
++    if (!raw || len < 2 || (raw[0] >> 6) != 0) return false;
++    const uint8_t route = raw[0] & 3;
++    const int header = (route == 0 || route == 3) ? 6 : 2;
++    if (len <= header) return false;
++    const uint8_t path = raw[header - 1];
++    const uint8_t width = (path >> 6) + 1;
++    const uint8_t count = path & 63;
++    const int bytes = count * width;
++    const int payload = len - header - bytes;
++    if (width > 3 || bytes > MaxPath || payload <= 0 || payload > MaxPayload) return false;
++    Record r{now, snr, rssi, uint8_t((raw[0] >> 2) & 15), route, count, width};
++    // DIRECT carries the remaining route (TRACE carries SNR samples).
++    if (r.direct()) r.hops = r.hashBytes = 0;
++    entries[total++ % Capacity] = r;
++    if (used < Capacity) ++used;
++    return true;
++  }
++
++  uint8_t size() const { return used; }
++  const Record* get(uint8_t index = 0) const {
++    return index < used ? &entries[(total - 1 - index) % Capacity] : nullptr;
++  }
++
++  // Keep the selected packet stable as new frames arrive. Once overwritten,
++  // return to the newest frame. New arrivals are reachable on wraparound.
++  struct Cursor {
++    uint32_t selected = 0;
++    bool details = false;
++    void open(const YlgrAir& air) { selected = air.total; details = false; }
++    uint8_t index(const YlgrAir& air) const {
++      const uint32_t offset = air.total - selected;
++      return selected != 0 && offset < air.size() ? offset : 0;
++    }
++    void next(const YlgrAir& air) {
++      const uint8_t i = index(air) + 1;
++      selected = air.total - (i < air.size() ? i : 0);
++    }
++    void enter(const YlgrAir& air) {
++      selected = air.total - index(air);
++      if (air.size()) details = !details;
++    }
++  };
++
++private:
++  Record entries[Capacity]{};
++  uint32_t total = 0;
++  uint8_t used = 0;
++};
+diff --git a/examples/companion_radio/YlgrHub.h b/examples/companion_radio/YlgrHub.h
+new file mode 100644
+index 00000000..e19b282a
+--- /dev/null
++++ b/examples/companion_radio/YlgrHub.h
+@@ -0,0 +1,107 @@
++#pragma once
++
++#include "YlgrDelivery.h"
++
++namespace ylgr {
++
++// Only the public identity is persistent. No ACL, password or contact flags.
++struct HubPin {
++  enum Mode : uint8_t { Build, None, Selected };
++  Mode mode = Build;
++  Binding key = {};
++
++  // Explicit byte format, independent of struct padding. Reject corrupt records
++  // rather than silently reverting a user override to the build default.
++  static constexpr size_t Size = PUB_KEY_SIZE + 3;
++  static uint8_t checksum(const uint8_t* bytes) {
++    uint8_t crc = 0;
++    for (size_t i = 0; i < Size - 1; ++i) {
++      crc ^= bytes[i];
++      for (int j = 0; j < 8; ++j) crc = (crc << 1) ^ ((crc & 128) ? 7 : 0);
++    }
++    return crc;
++  }
++  void encode(uint8_t* bytes) const {
++    bytes[0] = 1;
++    bytes[1] = mode;
++    memcpy(bytes + 2, key.id, sizeof(key.id));
++    bytes[Size - 1] = checksum(bytes);
++  }
++  bool decode(const uint8_t* bytes, size_t len) {
++    mode = None;
++    key = {};
++    if (len != Size || bytes[0] != 1 || bytes[1] > Selected ||
++        bytes[Size - 1] != checksum(bytes)) return false;
++    Binding saved{};
++    memcpy(saved.id, bytes + 2, sizeof(saved.id));
++    if ((bytes[1] == Selected) != saved.present()) return false;
++    mode = Mode(bytes[1]);
++    key = saved;
++    return true;
++  }
++};
++
++// One volatile login, like the phone request slot. A new attempt revokes the
++// previous role immediately, including when sending fails or the server is silent.
++class HubAccess {
++public:
++  enum Role : uint8_t { Unknown, Guest, Admin };
++  void begin(const uint8_t* key) {
++    memcpy(peer.id, key, sizeof(peer.id));
++    role = Unknown;
++    waiting = true;
++  }
++  void revoke(const uint8_t* key) {
++    if (peer.matches(key)) *this = HubAccess{};
++  }
++  // Called only for a LOGIN already validated by YlgrPendingRequest::take.
++  void matched(const uint8_t* key, const uint8_t* data, size_t len) {
++    if (!waiting || !peer.matches(key)) return;
++    waiting = false;
++    // Legacy "OK" has no admin proof. The repeater sets byte 6 from ACL bits 0..1.
++    role = len >= 13 && data[4] == 0 && data[6] == 1 && (data[7] & 3) == 3 ? Admin : Guest;
++  }
++  Role forPeer(const uint8_t* key) const { return peer.matches(key) ? role : Unknown; }
++private:
++  Binding peer = {};
++  Role role = Unknown;
++  bool waiting = false;
++};
++
++struct CoverageWalk {
++  bool active = false;
++  bool interrupted = false;
++  uint32_t started = 0, last = 0;
++  uint16_t sent = 0, replies = 0;
++  int16_t weakest = 0, strongest = 0, latest = 0;
++
++  void begin(uint32_t now) {
++    *this = CoverageWalk{};
++    active = true;
++    started = last = now;
++  }
++  bool expired(uint32_t now) const { return active && now - started >= 1800000U; }
++  bool due(uint32_t now) const { return active && !expired(now) && now - last >= 15000U; }
++  void sentAt(uint32_t now) {
++    last = now;
++    ++sent;
++  }
++  static int16_t localRSSI(float sample) {
++    return sample >= -160 && sample < 0 ? (int16_t)sample : 0;
++  }
++  void reply(uint32_t now, int16_t local) {
++    if (!active || expired(now) || replies >= sent) return;
++    ++replies;
++    latest = local;
++    if (!local) return;
++    if (!weakest || local < weakest) weakest = local;
++    if (!strongest || local > strongest) strongest = local;
++  }
++  void stop(bool pending) {
++    if (!active) return;
++    active = false;
++    interrupted = pending;
++  }
++};
++
++}  // namespace ylgr
+diff --git a/examples/companion_radio/YlgrMail.h b/examples/companion_radio/YlgrMail.h
+new file mode 100644
+index 00000000..2d94f0df
+--- /dev/null
++++ b/examples/companion_radio/YlgrMail.h
+@@ -0,0 +1,227 @@
++#pragma once
++
++#include "YlgrDelivery.h"
++
++namespace ylgr {
++
++// Bit zero denotes the newest record. Shifting automatically drops the
++// oldest unread flag when the ring wraps. BLE queue state never enters here.
++struct LocalReads {
++  uint32_t bits = 0;
++  void received() { bits = (bits << 1) | 1u; }
++  bool unread(int offset) const { return (unsigned)offset < 32u && ((bits >> offset) & 1u); }
++  bool open(int offset) {
++    if (!unread(offset)) return false;
++    bits &= ~(uint32_t(1) << offset);
++    return true;
++  }
++  int first(int count) const {
++    for (int i = 0; i < count; ++i) if (unread(i)) return i;
++    return 0;
++  }
++};
++
++struct ArchiveWrites {
++  bool dirty = false, incoming = false, attempted = false;
++  uint32_t last = 0;
++  void changed(bool received) { dirty = true; incoming |= received; }
++  bool due(uint32_t now, bool force) const {
++    return dirty && (force || (incoming && !attempted) ||
++                    now - last >= (incoming ? 15000u : 60000u));
++  }
++  void finish(uint32_t now, bool ok) {
++    attempted = true;
++    last = now;
++    if (ok) dirty = incoming = false;
++  }
++};
++
++template<int TextSize>
++struct MailArchive {
++  // Keep the original ESP32 entry layout including padding.
++  struct Entry {
++    uint32_t timestamp;
++    uint8_t is_direct;
++    uint8_t pub_prefix[6];
++    uint8_t channel_idx;
++    char sender_label[28];
++    char origin[48];
++    char msg[TextSize];
++  };
++  struct Header {
++    uint32_t magic;
++    uint16_t version;
++    int16_t count, head;
++    uint16_t entry_size;
++  };
++  enum { Capacity = 32, LegacyCapacity = 16 };
++  static constexpr uint32_t BindingMagic = 0x59424931UL;
++  static constexpr uint32_t ReadMagic = 0x594D5231UL;
++  Entry entries[Capacity] = {};
++  Binding bindings[Capacity] = {};
++  int count = 0, head = Capacity - 1;
++  LocalReads reads;
++  uint32_t noReply = 0;  // same newest-first order as the read flags
++  bool recovered = false, writesBlocked = false, staged = false;
++
++  static const char* path() { return "/ylgr_inbox.bin"; }
++  static const char* tempPath() { return "/ylgr_inbox.tmp"; }
++  bool replyAllowed(int offset) const {
++    return offset >= 0 && offset < count && !(noReply & (uint32_t(1) << offset));
++  }
++
++  int index(int offset) const { return (head - offset + Capacity) % Capacity; }
++  int push() {
++    head = (head + 1) % Capacity;
++    if (count < Capacity) ++count;
++    reads.received();
++    noReply <<= 1;
++    entries[head] = {};
++    bindings[head] = {};
++    return head;
++  }
++
++  template<class File> bool load(File& f) {
++    Header h{};
++    if (f.read((uint8_t*)&h, sizeof(h)) != sizeof(h) || h.magic != 0x574F4C46UL ||
++        h.entry_size != sizeof(Entry) || h.count < 0 || h.count > Capacity) return false;
++    if (h.version == 1) {
++      if (h.count > LegacyCapacity || h.head < 0 || h.head >= LegacyCapacity) return false;
++      // Linearize the old physical ring without allocating a second copy.
++      for (int i = 0; i < LegacyCapacity; ++i) {
++        int age = (h.head - i + LegacyCapacity) % LegacyCapacity;
++        Entry temp;
++        if (f.read((uint8_t*)&temp, sizeof(temp)) != sizeof(temp)) return false;
++        if (age < h.count) entries[h.count - 1 - age] = temp;
++      }
++    } else if (h.version == 2 || h.version == 3) {
++      const size_t n = h.count * sizeof(Entry);
++      if (n && f.read((uint8_t*)entries, n) != n) return false;
++    } else return false;
++    for (int i = 0; i < h.count; ++i) {
++      auto& e = entries[i];
++      if (e.is_direct > 1) return false;
++      e.sender_label[sizeof(e.sender_label)-1] = 0;
++      e.origin[sizeof(e.origin)-1] = e.msg[TextSize-1] = 0;
++    }
++    memset(bindings, 0, sizeof(bindings));
++    reads.bits = 0;
++    noReply = 0;
++    count = h.count;
++    head = count ? count - 1 : Capacity - 1;
++    recovered = h.version != 1 && !loadTrailer(f, h.version);
++    if (recovered) {
++      // Do not turn a torn full-key record into a prefix-only legacy reply.
++      memset(bindings, 0, sizeof(bindings));
++      reads.bits = 0;
++      noReply = count == Capacity ? UINT32_MAX : (uint32_t(1) << count) - 1;
++    }
++    return true;
++  }
++
++  template<class File> bool loadTrailer(File& f, uint16_t version) {
++    if (version == 2 && !f.available()) return true;  // original compact v2
++    uint32_t magic;
++    const size_t n = count * sizeof(Binding);
++    if (f.read((uint8_t*)&magic, sizeof(magic)) != sizeof(magic) || magic != BindingMagic ||
++        (n && f.read((uint8_t*)bindings, n) != n)) return false;
++    if (version == 2 && !f.available()) return true;
++    if (f.read((uint8_t*)&magic, sizeof(magic)) != sizeof(magic) || magic != ReadMagic ||
++        f.read((uint8_t*)&reads.bits, sizeof(reads.bits)) != sizeof(reads.bits)) return false;
++    if (version == 3 && f.read((uint8_t*)&noReply, sizeof(noReply)) != sizeof(noReply)) return false;
++    return !f.available();
++  }
++
++  // Only import the old generation on first use. Neither legacy file is
++  // opened for writing, including when its temp file wins recovery.
++  template<class FS> void restore(FS& fs) {
++    const bool legacy = !fs.exists(path()) && !fs.exists(tempPath());
++    const char* primary = legacy ? "/wolf_inbox.bin" : path();
++    const char* spare = legacy ? "/wolf_inbox.tmp" : tempPath();
++    const bool hasPrimary = fs.exists(primary), hasSpare = fs.exists(spare);
++    writesBlocked = staged = false;
++    if (!hasPrimary && !hasSpare) return;
++    auto read = [&](const char* name) {
++      auto file = fs.open(name, "r");
++      return file && load(file);
++    };
++    const bool usable = hasPrimary && read(primary);
++    if (usable && (!recovered || !hasSpare)) return;
++    if (hasSpare && read(spare) && (!recovered || !usable)) {
++      staged = !legacy;
++      return;
++    }
++    // Reading the spare used the same storage. Restore the primary text
++    // if both tails are damaged, without a second 10 KiB array on the stack.
++    if (usable && read(primary)) return;
++    count = 0;
++    head = Capacity - 1;
++    reads.bits = noReply = 0;
++    writesBlocked = true;
++  }
++
++  size_t savedSize() const {
++    return sizeof(Header) + count * (sizeof(Entry) + sizeof(Binding)) + 4 * sizeof(uint32_t);
++  }
++
++  template<class File> bool save(File& f) const {
++    if (writesBlocked) return false;
++    // v3 requires a complete trailer, even if power failed exactly after the entries.
++    Header h{0x574F4C46UL, 3, (int16_t)count, (int16_t)(count ? count - 1 : 0), sizeof(Entry)};
++    if (f.write((const uint8_t*)&h, sizeof(h)) != sizeof(h)) return false;
++    for (int i = count - 1; i >= 0; --i)
++      if (f.write((const uint8_t*)&entries[index(i)], sizeof(Entry)) != sizeof(Entry)) return false;
++    const uint32_t stamp = BindingMagic;
++    if (f.write((const uint8_t*)&stamp, sizeof(stamp)) != sizeof(stamp)) return false;
++    for (int i = count - 1; i >= 0; --i)
++      if (f.write((const uint8_t*)&bindings[index(i)], sizeof(Binding)) != sizeof(Binding)) return false;
++    const uint32_t tail[3] = {ReadMagic, reads.bits, noReply};
++    return f.write((const uint8_t*)tail, sizeof(tail)) == sizeof(tail);
++  }
++};
++
++// All channels share a bounded RAM history. Even a reused slot with an
++// identical display name must match the original full binding.
++template<int TextSize>
++struct ChannelHistory {
++  enum { Capacity = 64 };
++  struct Post {
++    Binding binding;
++    uint32_t timestamp;
++    uint8_t slot;
++    bool unread, mine;
++    char text[TextSize];
++  };
++  Post posts[Capacity] = {};
++  int head = Capacity - 1, count = 0;
++  int push(uint8_t slot, const Binding& id, uint32_t time, const char* text, bool mine) {
++    if (!id.present()) return -1;
++    head = (head + 1) % Capacity;
++    if (count < Capacity) ++count;
++    Post& p = posts[head];
++    p.binding = id;
++    p.timestamp = time;
++    p.slot = slot;
++    p.mine = mine;
++    p.unread = !mine;
++    size_t n = strnlen(text, TextSize - 1);
++    while (n && ((uint8_t)text[n] & 0xC0) == 0x80) --n;
++    memcpy(p.text, text, n);
++    p.text[n] = 0;
++    return head;
++  }
++  // Return physical indices in newest-first order, or just count the badges.
++  int find(uint8_t slot, const Binding& id, uint8_t* indices = nullptr) const {
++    int n = 0;
++    for (int i = 0; i < count; ++i) {
++      const int j = (head - i + Capacity) % Capacity;
++      const Post& p = posts[j];
++      if (p.slot != slot || !id.matches(p.binding.id)) continue;
++      if (indices) indices[n++] = j;
++      else if (p.unread) ++n;
++    }
++    return n;
++  }
++};
++
++} // namespace ylgr
+diff --git a/examples/companion_radio/YlgrTrace.h b/examples/companion_radio/YlgrTrace.h
+new file mode 100644
+index 00000000..183a1d25
+--- /dev/null
++++ b/examples/companion_radio/YlgrTrace.h
+@@ -0,0 +1,55 @@
++#pragma once
++#include <Packet.h>
++#include <string.h>
++
++namespace ylgr {
++constexpr uint32_t TraceTimeoutMs = 7000;
++inline bool traceMatches(uint32_t expected, uint32_t actual, uint32_t sent, uint32_t now) {
++  return expected == actual && now - sent <= TraceTimeoutMs;
++}
++
++// A contact must still exist under the original full key on every retry.
++// Only discovery supplies a short identifier and permits an unknown repeater.
++struct TraceTarget {
++  enum { DiscoveryBytes = 8 };
++  uint8_t key[PUB_KEY_SIZE]{};
++  uint8_t length = 0;
++
++  bool select(const uint8_t* src, size_t n) {
++    length = 0;
++    if (!src || (n != PUB_KEY_SIZE && n != DiscoveryBytes)) return false;
++    memmove(key, src, n); // retries reuse this same buffer
++    length = n;
++    return true;
++  }
++  bool valid() const { return length == PUB_KEY_SIZE || length == DiscoveryBytes; }
++  bool matches(const uint8_t* current) const {
++    return valid() && current && memcmp(key, current, length) == 0;
++  }
++  bool canSend(const uint8_t* current) const {
++    return current ? matches(current) : length == DiscoveryBytes;
++  }
++};
++
++// A normal path encodes size-1, a TRACE encodes log2(size). There is no
++// three-byte TRACE. Never turn 3-byte hashes into 4-byte reads or send a
++// partial round trip when the selected route exceeds the pager's limit.
++inline uint8_t traceRoundTrip(uint8_t* out, const uint8_t* path, uint8_t encoded,
++                              const uint8_t* repeater) {
++  const uint8_t width = (encoded >> 6) + 1;
++  const uint8_t hops = encoded & 63;
++  if (width > 2 || !hops || hops > 8 || (2 * hops + (repeater ? 1 : 0)) * width > MAX_PATH_SIZE)
++    return 0;
++  uint8_t n = hops * width;
++  memcpy(out, path, n);
++  if (repeater) {
++    memcpy(out + n, repeater, width);
++    n += width;
++  }
++  for (int h = hops - 1; h >= 0; --h) {
++    memcpy(out + n, path + h * width, width);
++    n += width;
++  }
++  return n;
++}
++} // namespace ylgr
+diff --git a/examples/companion_radio/main.cpp b/examples/companion_radio/main.cpp
+index 2ded4466..3e7ab9d7 100644
+--- a/examples/companion_radio/main.cpp
++++ b/examples/companion_radio/main.cpp
+@@ -482,6 +482,20 @@ void loop() {
+ #endif
+   rtc_clock.tick();
+   board.loop();
++#if defined(HELTEC_LORA_V4) && defined(BLE_PIN_CODE) && !defined(ENABLE_USB_INTERFACE) && defined(DISPLAY_CLASS)
++  // The USB host can miss setup() during enumeration. A bounded, read-only
++  // startup report confirms that both the UI and the mesh loop are running.
++  static uint8_t startup_report = 0;
++  const uint32_t uptime = millis();
++  if (startup_report < 2 && uptime >= (startup_report ? 30000UL : 6000UL)) {
++    ++startup_report;
++    if (uptime < 60000UL && board.isExternalPowered() && Serial) {
++      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u\n", FIRMWARE_VERSION,
++                    (unsigned long)(uptime / 1000UL), (unsigned)ui_task.hasDisplay(),
++                    (unsigned)ui_task.isBluetoothEnabled());
++    }
++  }
++#endif
+ #ifdef HAS_EXTERNAL_WATCHDOG
+   external_watchdog.loop();
+ #endif
+diff --git a/examples/companion_radio/ui-new/AirView.h b/examples/companion_radio/ui-new/AirView.h
+new file mode 100644
+index 00000000..224d91f3
+--- /dev/null
++++ b/examples/companion_radio/ui-new/AirView.h
+@@ -0,0 +1,53 @@
++#pragma once
++#include "CyberUI.h"
++#include "../YlgrAir.h"
++
++namespace cyber {
++inline void airAge(char* out, size_t cap, uint32_t seconds) {
++  if (seconds < 60) snprintf(out, cap, "%lu с", (unsigned long)seconds);
++  else if (seconds < 3600) snprintf(out, cap, "%lu мин", (unsigned long)(seconds / 60));
++  else snprintf(out, cap, "%lu ч", (unsigned long)(seconds / 3600));
++}
++
++inline void heard(DisplayDriver& d, const YlgrAir& air, const YlgrAir::Cursor& cur, uint32_t now) {
++  const int index = cur.index(air);
++  const auto* packet = air.get(index);
++  if (!packet) {
++    header(d, "ПАКЕТЫ", "0/32");
++    note(d, "Пока нет пакетов", "Жду приёма");
++    footer(d, "2x назад");
++    return;
++  }
++  char title[24];
++  snprintf(title, sizeof(title), "%d/%d", index + 1, (int)air.size());
++  if (!cur.details) {
++    header(d, "ПАКЕТЫ", title);
++    const int first = index / 3 * 3;
++    ListRow rows[3];
++    char labels[3][18], ages[3][16];
++    int n = 0;
++    for (; n < 3 && first + n < air.size(); ++n) {
++      const auto* r = air.get(first + n);
++      snprintf(labels[n], sizeof(labels[n]), "%s %s", r->name(), r->direct() ? "DIRECT" : "FLOOD");
++      airAge(ages[n], sizeof(ages[n]), r->age(now));
++      rows[n] = {labels[n], ages[n]};
++    }
++    list(d, rows, n, index - first);
++    footer(d, "1x след. Уд детали");
++    return;
++  }
++  char age[16], rssi[20], snr[20], hops[20];
++  airAge(age, sizeof(age), packet->age(now));
++  header(d, packet->name(), age);
++  snprintf(rssi, sizeof(rssi), "%.0f dBm", packet->rssi);
++  snprintf(snr, sizeof(snr), "%+.2f дБ", packet->snr);
++  snprintf(hops, sizeof(hops), "%u x %uB", (unsigned)packet->hops, (unsigned)packet->hashBytes);
++  const bool direct = packet->direct();
++  const KvRow rows[] = {
++    {"Режим", direct ? "DIRECT" : "FLOOD", 0}, {"RSSI", rssi, 0}, {"SNR", snr, 0},
++    {direct ? "Маршрут" : "Переходы", direct ? "Задан" : hops, 0}
++  };
++  kv(d, rows, 4);
++  footer(d, "1x след. Уд список");
++}
++} // namespace cyber
+diff --git a/examples/companion_radio/ui-new/CyberUI.h b/examples/companion_radio/ui-new/CyberUI.h
+index 94204d9b..405620cd 100644
+--- a/examples/companion_radio/ui-new/CyberUI.h
++++ b/examples/companion_radio/ui-new/CyberUI.h
+@@ -172,6 +172,11 @@ inline void landscape(DisplayDriver& d) {
+   d.drawXbm(68, 12, image, 60, 38);
+ }
+ inline void scene(DisplayDriver& d, const char* line1, const char* line2) {
++  if (d.getTextWidth(line1) > 66 || d.getTextWidth(line2) > 66) {
++    center(d, 19, line1);
++    center(d, 32, line2);
++    return;
++  }
+   landscape(d);
+   fit(d, 2, 19, 66, line1);
+   fit(d, 2, 32, 66, line2);
+@@ -375,10 +380,16 @@ static const char* kQuickTemplates[] = {
+   "Перезвони",
+   "Где ты?",
+   "Проверка связи",
++  "Повтори, пожалуйста",
++  "Слышу хорошо",
++  "Связь слабая",
++  "Задержусь",
++  "Жду здесь",
++  "Всё в порядке",
+   "SOS! Нужна помощь"
+ };
+ constexpr int kQuickTemplateCount = sizeof(kQuickTemplates) / sizeof(kQuickTemplates[0]);
+-constexpr int kMenuItems = 12;
++constexpr int kMenuItems = 14;
+ constexpr int kHubMenuItems = 9;
+ inline void picker(DisplayDriver& d, const char* title, const ListRow* rows, int count, int idx) {
+   char page[16];
+@@ -398,12 +409,60 @@ inline void menu(DisplayDriver& d, int idx, bool turbo, bool mow, int led, bool
+     {"Профиль МСК", mow ? "OK" : "!!"}, {"LED для ЛС", modes[led % 3]},
+     {"BLE", ble ? "ВКЛ > ВЫКЛ" : "ВЫКЛ > ВКЛ"},
+     {"! SOS", nullptr}, {"Экран", timeout}, {"На USB всегда", keepOn ? "ДА" : "НЕТ"},
+-    {"Окно BLE 10м", window ? "ВКЛ" : "ВЫКЛ"}, {"Выключить (сон)", nullptr}, {"< На главную", nullptr}
++    {"Окно BLE 10м", window ? "ВКЛ" : "ВЫКЛ"}, {"Выключить (сон)", nullptr},
++    {"Система", nullptr}, {"Сценарий", nullptr}, {"< На главную", nullptr}
+   };
+   static_assert(sizeof(rows) / sizeof(rows[0]) == kMenuItems, "Menu index mismatch");
+   picker(d, "МЕНЮ", rows, kMenuItems, idx);
+ }
+-inline void remote(DisplayDriver& d, int idx, bool walk) {
++
++constexpr int kToolCount = 9;
++inline void tools(DisplayDriver& d, int idx, bool walk) {
++  const ListRow rows[] = {
++    {"Мой репитер", nullptr}, {"Выбор репитера", nullptr},
++    {walk ? "Стоп теста" : "Тест покрытия", walk ? nullptr : "15с"},
++    {"Поиск репитеров", nullptr}, {"Недавние пакеты", nullptr},
++    {"Маяк в сеть", nullptr}, {"! SOS", nullptr}, {"MeshCoreTel / MOW", nullptr},
++    {"< Домой", nullptr}
++  };
++  static_assert(sizeof(rows) / sizeof(rows[0]) == kToolCount, "Tools index mismatch");
++  picker(d, "СЕРВИС", rows, kToolCount, idx);
++}
++inline const char* profileName(unsigned id) {
++  return id == 1 ? "Автономно" : id == 2 ? "Покрытие" : "С телефоном";
++}
++inline void profiles(DisplayDriver& d, int current, int idx) {
++  header(d, "РЕЖИМ", idx ? "BLE выкл" : "BLE вкл");
++  const ListRow rows[] = {
++    {profileName(0), current == 0 ? "*" : nullptr},
++    {profileName(1), current == 1 ? "*" : nullptr},
++    {profileName(2), current == 2 ? "*" : nullptr}
++  };
++  list(d, rows, 3, idx);
++  footer(d, "1x вниз  Уд выбрать");
++}
++inline void mowInfo(DisplayDriver& d, bool routes, bool matches) {
++  header(d, "MOW", routes ? "2/2" : "1/2");
++  const KvRow preset[] = {
++    {"МГц", "868.731", 0}, {"BW кГц", "62.5", 0},
++    {"SF7", "CR 4/7", 0}, {"Хеш 2Б", matches ? "МСК OK" : "Проверить", uint8_t(matches ? 0 : 2)}
++  };
++  const KvRow hints[] = {
++    {"FLOOD", "Наблюдения", 0}, {"DIRECT", "Задан путь", 0},
++    {"Карта", "В интернете", 0}, {"Сайт", "meshcoretel.ru", 0}
++  };
++  kv(d, routes ? hints : preset, 4);
++  footer(d, "1x лист  Уд профиль");
++}
++inline void remote(DisplayDriver& d, int idx, bool walk, bool admin = true) {
++  if (!admin) {
++    const ListRow probes[] = {
++      {"Проба LoRa", nullptr}, {walk ? "Стоп теста" : "Тест покрытия", walk ? nullptr : "15с"},
++      {"Трасса SNR", nullptr}, {"< Назад", nullptr}
++    };
++    picker(d, "ПРОБЫ", probes, 4, idx);
++    return;
++  }
+   const ListRow rows[] = {
+     {"Пинг / сводка", nullptr}, {walk ? "Стоп теста" : "Тест покрытия", walk ? nullptr : "15с"},
+     {"Трасса SNR (2x)", nullptr}, {"Статус Wi-Fi", nullptr}, {"Переподкл. Wi-Fi", nullptr},
+@@ -427,7 +486,7 @@ inline void replies(DisplayDriver& d, const char* target, int idx) {
+   ListRow rows[kQuickTemplateCount];
+   for (int i = 0; i < kQuickTemplateCount; ++i) rows[i] = {kQuickTemplates[i], nullptr};
+   list(d, rows, kQuickTemplateCount, idx);
+-  footer(d, idx == kQuickTemplateCount - 1 ? "Текст, не SOS-сеанс" : "1x фраза  Уд слать");
++  footer(d, idx == kQuickTemplateCount - 1 ? "Только текст SOS" : "1x фраза  Уд слать");
+ }
+ enum class Dialog { Mow, Reboot, Sos, Power };
+ inline void dialog(DisplayDriver& d, Dialog what) {
+@@ -453,8 +512,13 @@ inline void dialog(DisplayDriver& d, Dialog what) {
+ }
+ inline void trace(DisplayDriver& d, const char* name, bool waiting, bool result, bool direct,
+                   uint32_t elapsed, uint8_t hops, const int8_t* snr, const uint8_t* hashes,
+-                  int8_t last) {
++                  int8_t last, uint8_t hashBytes = 1) {
+   header(d, "ТРАССА", name);
++  if (hashBytes < 1 || hashBytes > (direct ? 2 : 3)) {
++    note(d, "Ошибка трассы", "Размер хеша");
++    footer(d, "2x назад");
++    return;
++  }
+   char value[32];
+   if (waiting) {
+     snprintf(value, sizeof(value), "Жду %lu с", (unsigned long)(elapsed / 1000));
+@@ -473,15 +537,22 @@ inline void trace(DisplayDriver& d, const char* name, bool waiting, bool result,
+         snprintf(value, sizeof(value), "%u", (unsigned)hops);
+         pair(d, 26, "Переходы", value);
+         int pos = 0;
+-        for (int i = 0; i < hops && i < 5; ++i)
+-          pos += snprintf(value + pos, sizeof(value) - pos, "%s%02X", i ? "->" : "", hashes[i]);
++        const int shown = hashBytes == 1 ? 5 : hashBytes == 2 ? 3 : 2;
++        for (int i = 0; i < hops && i < shown; ++i) {
++          if (i) { value[pos++] = '-'; value[pos++] = '>'; }
++          for (int j = 0; j < hashBytes; ++j)
++            pos += snprintf(value + pos, sizeof(value) - pos, "%02X", hashes[i * hashBytes + j]);
++        }
++        if (hops > shown) strcpy(value + pos, "...");
+         center(d, 40, value);
+       }
+     } else {
+       for (int i = 0; i < hops && i < 2; ++i) {
+-        char label[15];
+-        if (hops == 1) strcpy(label, "Туда");
+-        else snprintf(label, sizeof(label), "%02d  %02X", i + 1, hashes[i]);
++        char label[18];
++        const int pos = hops == 1 ? snprintf(label, sizeof(label), "Туда ") :
++                                   snprintf(label, sizeof(label), "%02d  ", i + 1);
++        for (int j = 0; j < hashBytes; ++j)
++          snprintf(label + pos + 2*j, 3, "%02X", hashes[i * hashBytes + j]);
+         snprintf(value, sizeof(value), "%+.1f дБ", snr[i] / 4.0);
+         pair(d, 23 + 10 * i, label, value);
+       }
+diff --git a/examples/companion_radio/ui-new/PagerModes.h b/examples/companion_radio/ui-new/PagerModes.h
+new file mode 100644
+index 00000000..aaf80afe
+--- /dev/null
++++ b/examples/companion_radio/ui-new/PagerModes.h
+@@ -0,0 +1,46 @@
++#pragma once
++#include <stdint.h>
++
++namespace ylgr {
++
++enum Profile : uint8_t { Phone, Standalone, Coverage, ProfileCount };
++enum Page : uint8_t { FIRST, INBOX, CONTACTS, AIR, HUB, SYS, MENU, CHANNELS, TOOLS, Count };
++enum class Shortcut : uint8_t { Read, Contacts, Pin, Hub, Walk };
++
++inline Profile profile(uint8_t raw) {
++  return raw < ProfileCount ? static_cast<Profile>(raw) : Phone;
++}
++
++constexpr uint8_t PageCount = 7;
++inline Page pageAt(Profile mode, uint8_t position) {
++  static const Page pages[ProfileCount][PageCount] = {
++    {FIRST, INBOX, CHANNELS, CONTACTS, AIR, TOOLS, MENU},
++    {FIRST, INBOX, CONTACTS, CHANNELS, AIR, TOOLS, MENU},
++    {FIRST, AIR, TOOLS, CONTACTS, INBOX, CHANNELS, MENU}
++  };
++  return pages[profile(mode)][position % PageCount];
++}
++
++inline uint8_t positionOf(Profile mode, uint8_t page) {
++  if (page == HUB) page = TOOLS;
++  if (page == SYS) page = MENU;
++  for (uint8_t i = 0; i < PageCount; ++i) {
++    if (pageAt(mode, i) == page) return i;
++  }
++  return 0;
++}
++
++inline Page nextPage(Profile mode, uint8_t page) {
++  if (page == SYS) return MENU;
++  if (page == HUB) return TOOLS;
++  return pageAt(mode, positionOf(mode, page) + 1);
++}
++
++inline Shortcut shortcut(Profile mode, bool unread, bool pinned) {
++  if (unread) return Shortcut::Read;
++  if (mode == Standalone) return Shortcut::Contacts;
++  if (!pinned) return Shortcut::Pin;
++  return mode == Coverage ? Shortcut::Walk : Shortcut::Hub;
++}
++
++} // namespace ylgr
+diff --git a/examples/companion_radio/ui-new/UITask.cpp b/examples/companion_radio/ui-new/UITask.cpp
+index f353417f..3de55d0f 100644
+--- a/examples/companion_radio/ui-new/UITask.cpp
++++ b/examples/companion_radio/ui-new/UITask.cpp
+@@ -1,6 +1,8 @@
+ #include "UITask.h"
++#include "PagerModes.h"
+ #include <helpers/TxtDataHelpers.h>
+ #include "../MyMesh.h"
++#include "../YlgrMail.h"
+ #include "target.h"
+ #include <algorithm>
+ #include <ctype.h>
+@@ -17,7 +19,8 @@
+ #endif
+ #define BOOT_SCREEN_MILLIS   2800
+ 
+-// ---- Ylgr: время работы экрана (меню), "экран всегда включён на USB", окно BLE; хранится в /wolf_scr.bin (3 байта) ----
++// The optional fourth byte preserves the first three settings from older firmware.
++static ylgr::Profile g_profile = ylgr::Phone;
+ static const uint16_t kScrSecs[5] = { 15, 30, 60, 120, 300 };
+ static uint8_t g_scr_idx = 0;       // индекс в kScrSecs
+ static uint8_t g_scr_usb_on = 0;    // 1 = на USB экран не гаснет
+@@ -27,17 +30,36 @@ static void wolfScrLoad() {
+   if (g_scr_loaded) return;
+   g_scr_loaded = true;
+   File f = SPIFFS.open("/wolf_scr.bin", "r");
++  if (!f) f = SPIFFS.open("/wolf_scr.old", "r");
+   if (f) {
+-    uint8_t b[3] = {0, 0, 1};
+-    const int n = (int)f.read(b, 3);   // 2 байта писали до v8.4, третий — окно BLE
++    uint8_t b[4] = {0, 0, 1, 0};
++    const int n = (int)f.read(b, sizeof(b));
+     if (n >= 2 && b[0] < 5 && b[1] < 2) { g_scr_idx = b[0]; g_scr_usb_on = b[1]; }
+     if (n >= 3 && b[2] < 2) g_ble_win_on = b[2];
++    if (n >= 4) g_profile = ylgr::profile(b[3]);
+     f.close();
+   }
+ }
+-static void wolfScrSave() {
+-  File f = SPIFFS.open("/wolf_scr.bin", "w");
+-  if (f) { uint8_t b[3] = { g_scr_idx, g_scr_usb_on, g_ble_win_on }; f.write(b, 3); f.close(); }
++static bool wolfScrSave() {
++  File f = SPIFFS.open("/wolf_scr.tmp", "w");
++  if (!f) return false;
++  const uint8_t b[] = {g_scr_idx, g_scr_usb_on, g_ble_win_on, (uint8_t)g_profile};
++  bool saved = f.write(b, sizeof(b)) == sizeof(b);
++  f.close();
++  if (!saved) return false;
++  f = SPIFFS.open("/wolf_scr.tmp", "r");
++  uint8_t check[sizeof(b)];
++  if (!f || f.size() != sizeof(b) || f.read(check, sizeof(check)) != sizeof(b) ||
++      memcmp(b, check, sizeof(b))) return false;
++  f.close();
++  if (SPIFFS.exists("/wolf_scr.bin")) {
++    if (SPIFFS.exists("/wolf_scr.old") && !SPIFFS.remove("/wolf_scr.old")) return false;
++    if (!SPIFFS.rename("/wolf_scr.bin", "/wolf_scr.old")) return false;
++  }
++  // Only rename commits a setting. On failure the previous record remains loadable.
++  if (!SPIFFS.rename("/wolf_scr.tmp", "/wolf_scr.bin")) return false;
++  if (SPIFFS.exists("/wolf_scr.old")) SPIFFS.remove("/wolf_scr.old");
++  return true;
+ }
+ static unsigned long wolfAutoOffMs() {
+   wolfScrLoad();
+@@ -111,10 +133,6 @@ static bool wolfBattRate(int p0, int p1, uint32_t secs, float& pct_per_h, int& h
+ #define LED_CYCLE_MILLIS  4000
+ #endif
+ 
+-#ifndef UI_RECENT_LIST_SIZE
+-  #define UI_RECENT_LIST_SIZE 4
+-#endif
+-
+ #ifndef UI_MSG_PREVIEW_SIZE
+   #define UI_MSG_PREVIEW_SIZE 200
+ #endif
+@@ -122,6 +140,7 @@ static bool wolfBattRate(int p0, int p1, uint32_t secs, float& pct_per_h, int& h
+ #include "icons.h"
+ #include "EclipseState.h"
+ #include "CyberUI.h"
++#include "AirView.h"
+ #include "../WolfDiag.h"
+ 
+ namespace {
+@@ -213,9 +232,7 @@ bool isPersonalChannelMention(const char* text, const char* my_name) {
+ using cyber::kQuickTemplateCount;
+ using cyber::kQuickTemplates;
+ 
+-// The hub: one repeater this pager watches and drives (HUB page, hub menu, its CLI replies). The build sets its public
+-// key prefix: scripts/build.py turns "hub_pubkey_prefix" from ylgr.local.json into -D YLGR_HUB_PREFIX=0x..,0x.. (6 bytes).
+-// Without it the HUB page says no hub is set. Screens show the hub's contact name, so only the key is configured.
++// The optional build prefix is a default only. A local selection always uses a full identity.
+ #ifdef YLGR_HUB_PREFIX
+ static const uint8_t kHubPubPrefix[6] = { YLGR_HUB_PREFIX };
+ static constexpr bool kHubSet = true;
+@@ -224,6 +241,41 @@ static const uint8_t kHubPubPrefix[6] = { 0 };
+ static constexpr bool kHubSet = false;
+ #endif
+ 
++static const char kPinFile[] = "/ylgr_hub.bin";
++static const char kPinOld[] = "/ylgr_hub.old";
++static const char kPinTmp[] = "/ylgr_hub.tmp";
++
++static ylgr::HubPin loadHubPin() {
++  ylgr::HubPin pin;
++  const char* path = SPIFFS.exists(kPinFile) ? kPinFile : kPinOld;
++  if (!SPIFFS.exists(path)) return pin;
++  File f = SPIFFS.open(path, "r");
++  uint8_t bytes[ylgr::HubPin::Size];
++  if (!f || f.size() != sizeof(bytes) || !pin.decode(bytes, f.read(bytes, sizeof(bytes))))
++    pin.mode = ylgr::HubPin::None;
++  return pin;
++}
++
++static bool saveHubPin(const ylgr::HubPin& pin) {
++  uint8_t bytes[ylgr::HubPin::Size], check[sizeof(bytes)];
++  pin.encode(bytes);
++  File f = SPIFFS.open(kPinTmp, "w");
++  if (!f || f.write(bytes, sizeof(bytes)) != sizeof(bytes)) return false;
++  f.close();
++  f = SPIFFS.open(kPinTmp, "r");
++  if (!f || f.size() != sizeof(bytes) || f.read(check, sizeof(check)) != sizeof(check) ||
++      memcmp(bytes, check, sizeof(check))) return false;
++  f.close();
++  if (SPIFFS.exists(kPinFile)) {
++    if (SPIFFS.exists(kPinOld) && !SPIFFS.remove(kPinOld)) return false;
++    if (!SPIFFS.rename(kPinFile, kPinOld)) return false;
++  }
++  // On interrupted replacement the loader can still use the previous record.
++  if (!SPIFFS.rename(kPinTmp, kPinFile)) return false;
++  if (SPIFFS.exists(kPinOld)) SPIFFS.remove(kPinOld);
++  return true;
++}
++
+ // First word of a name, at most max_glyphs letters, cut on a UTF-8 boundary (a Cyrillic letter is 2 bytes)
+ static void firstWordOf(const char* src, char* dst, size_t dst_size, int max_glyphs) {
+   size_t o = 0;
+@@ -279,21 +331,14 @@ class HomeScreen : public UIScreen {
+   //   1 click  = Next screen / Next item
+   //   Hold     = Enter / Execute
+   //   2 clicks = Always Back / Home
+-  enum HomePage {
+-    FIRST = 0,     // Eclipse: reception, personal notifications and delivery
+-    INBOX,         // Personal DMs & @tags ONLY (16-slot archive + reply)
+-    CONTACTS,      // Favourites & Chat contacts: Write first / Trace / Reset path
+-    AIR,           // 60-bar live RSSI spectrum + recent nodes + Repeater scan
+-    HUB,           // the hub's full 52-byte telemetry + Coverage Walk
+-    SYS,           // Diagnostics (reset reason, uptime, power) + MeshCoreTel MOW profile check
+-    MENU,          // Settings & tools: PA, Flood Advert, MOW profile, LED DND, BLE, SOS, Sleep
+-    Count
+-  };
++  using HomePage = ylgr::Page;
+ 
+   enum SubMode {
+     SUB_NONE = 0,
+-    SUB_ARCHIVE,       // Reading 16-slot DM/@Tag archive (persisted in SPIFFS)
+-    SUB_QUICK_REPLY,   // Picking 1 of 9 Russian templates
++    SUB_CHANNELS, SUB_THREAD, SUB_PIN, SUB_HEARD,
++    SUB_TOOLS, SUB_MODE, SUB_MOW_INFO,
++    SUB_ARCHIVE,       // Personal DMs and mentions, independent of the phone queue
++    SUB_QUICK_REPLY,
+     SUB_CONTACTS,      // Scrolling Favourites & Chat contacts
+     SUB_CONTACT_ACT,   // Actions for selected contact (Write, Trace, Reset Path, Back)
+     SUB_TRACE,         // Live Traceroute / Path Discovery results
+@@ -314,31 +359,30 @@ class HomeScreen : public UIScreen {
+   SensorManager* _sensors;
+   NodePrefs* _node_prefs;
+   uint8_t _page = 0;
++  uint8_t tool_idx = 0, mode_idx = 0, mow_info_page = 0;
++  bool contacts_sampled = false;
++  uint32_t contacts_sample_ms = 0;
+   SubMode _sub = SUB_NONE;
+   SubMode _reply_return_sub = SUB_NONE;
+   bool _shutdown_init = false;
+-  AdvertPath recent[UI_RECENT_LIST_SIZE];
+-
+-  // 16-slot Archive strictly for Personal DMs & @Mentions
+-  struct ArchiveEntry {
+-    uint32_t timestamp;
+-    bool is_direct;
+-    uint8_t pub_prefix[6];
+-    uint8_t channel_idx;
+-    char sender_label[28];
+-    char origin[48];
+-    char msg[UI_MSG_PREVIEW_SIZE];
+-  };
+-  static const int kArchiveMax = 16;
+-  ArchiveEntry archive[kArchiveMax];
+-  // Optional v2 trailer. Keep the existing entry layout and oldest-first order.
+-  static constexpr uint32_t kBindingMagic = 0x59424931UL;
+-  ylgr::Binding archive_binding[kArchiveMax] = {};
+-  int archive_count = 0;
+-  int archive_head = kArchiveMax - 1;
+-  int archive_offset = 0;
+-  int archive_page = 0;
+-  int archive_total_pages = 1;
++  YlgrAir::Cursor heard_cursor;
++
++  using Mail = ylgr::MailArchive<UI_MSG_PREVIEW_SIZE>;
++  using ArchiveEntry = Mail::Entry;
++  static const int kArchiveMax = Mail::Capacity;
++  Mail mailbox;
++  ArchiveEntry (&archive)[kArchiveMax] = mailbox.entries;
++  const int& archive_count = mailbox.count;
++  ylgr::ArchiveWrites archive_writes;
++  int archive_offset = 0, archive_page = 0, archive_total_pages = 1;
++
++  using History = ylgr::ChannelHistory<UI_MSG_PREVIEW_SIZE>;
++  History history;
++  uint8_t channel_slots[MAX_GROUP_CHANNELS] = {};
++  int channel_count = 0, channel_idx = 0;
++  ylgr::ReplyTarget thread;
++  ylgr::ReplyTarget shown_channel;
++  int thread_post = -1, thread_page = 0, thread_pages = 1;
+ 
+   // Quick message target & Outgoing ACK / Retry tracker
+   int quick_idx = 0;
+@@ -372,11 +416,12 @@ class HomeScreen : public UIScreen {
+   uint32_t trace_tag = 0;
+   unsigned long trace_sent_ms = 0;
+   uint32_t trace_rtt_ms = 0;
+-  uint8_t trace_target_prefix[6] = {0};
++  ylgr::TraceTarget trace_target;
+   char trace_target_name[24] = {0};
+   uint8_t trace_hop_count = 0;
+   int8_t trace_snrs_x4[10] = {0};
+-  uint8_t trace_hashes[10] = {0};
++  uint8_t trace_hashes[MAX_PATH_SIZE] = {0};
++  uint8_t trace_hash_bytes = 1;
+   int8_t trace_final_snr_x4 = 0;
+ 
+   // Menu
+@@ -399,13 +444,18 @@ class HomeScreen : public UIScreen {
+   char noticeName[36] = {};
+   bool noticeTag = false;
+ 
+-  // Hub (kHubPubPrefix) full 52-byte telemetry + Coverage Walk + LoRa Remote CLI
++  // Hub: full 52-byte telemetry, coverage walk and LoRa remote CLI
++  ylgr::HubPin hub_pin = loadHubPin();
++  ylgr::Binding build_peer{};
++  int pin_idx = 0, pin_count = 0;
++  ylgr::Binding pin_candidate{};
++  bool pin_drawn = false;
++  bool menu_admin = false;
+   ylgr::HubRequest hub_status;
+   bool hub_timed_out = false;
+   bool hub_has_data = false;
+-  bool hub_auto_walk = false;
+-  unsigned long hub_last_auto_ms = 0;
+-  unsigned long hub_walk_start_ms = 0;   // coverage walk auto-stops after 30 min
++  ylgr::CoverageWalk walk;
++  int16_t hub_local_rssi = 0;
+   uint16_t hub_batt_mv = 0;
+   uint16_t hub_queue_len = 0;
+   int16_t hub_noise = 0;
+@@ -418,10 +468,6 @@ class HomeScreen : public UIScreen {
+   uint16_t hub_errors = 0;
+   float hub_snr = 0.0f;
+   unsigned long hub_rx_time = 0;
+-  uint16_t walk_sent = 0;
+-  uint16_t walk_ok = 0;
+-  int16_t walk_min_rssi = 0;
+-  int16_t walk_max_rssi = -150;
+ 
+   static const int kHubMenuItems = cyber::kHubMenuItems;
+   int hub_menu_idx = 0;
+@@ -511,18 +557,32 @@ class HomeScreen : public UIScreen {
+   void startTraceFor(const uint8_t* prefix, size_t prefix_len, const char* label) {
+     uint32_t tag = 0;
+     bool is_dir = true;
+-    memcpy(trace_target_prefix, prefix, (prefix_len >= 6) ? 6 : prefix_len);
+-    StrHelper::strncpy(trace_target_name, label, sizeof(trace_target_name));
++    if (!trace_target.select(prefix, prefix_len)) {
++      _task->showAlert("Проверь адресата", 1500);
++      return;
++    }
++    if (label != trace_target_name) StrHelper::strncpy(trace_target_name, label, sizeof(trace_target_name));
++    trace_waiting = false;
+     trace_has_result = false;
+     trace_hop_count = 0;
+-    if (the_mesh.sendNodeTraceOrProbe(prefix, prefix_len, tag, is_dir)) {
++    trace_hash_bytes = 1;
++    if (the_mesh.sendNodeTraceOrProbe(trace_target, tag, is_dir)) {
+       trace_tag = tag;
+       trace_is_direct = is_dir;
+       trace_waiting = true;
+       trace_sent_ms = millis();
+       _sub = SUB_TRACE;
+     } else {
+-      _task->showAlert("Ошибка трассы", 1000);
++      const auto* peer = the_mesh.lookupContactByPubKey(trace_target.key, trace_target.length);
++      const uint8_t path = peer ? peer->out_path_len : OUT_PATH_UNKNOWN;
++      if (!peer && trace_target.length == PUB_KEY_SIZE)
++        _task->showAlert("Контакт не найден", 1700);
++      else if (path != OUT_PATH_UNKNOWN && (path >> 6) == 2)
++        _task->showAlert("Нет трассы для 3Б", 1700);
++      else if (path != OUT_PATH_UNKNOWN && (path & 63) > 8)
++        _task->showAlert("Путь длиннее 8 узлов", 1700);
++      else
++        _task->showAlert("Ошибка трассы", 1000);
+     }
+   }
+ 
+@@ -536,8 +596,9 @@ class HomeScreen : public UIScreen {
+   }
+ 
+   bool selectArchivedReply(int idx) {
++    if (!mailbox.replyAllowed(archive_offset)) return false;
+     const ArchiveEntry& e = archive[idx];
+-    ylgr::Binding id = archive_binding[idx];
++    ylgr::Binding id = mailbox.bindings[idx];
+     if (e.is_direct) {
+       // v1 and early v2 store only a prefix. Never pick the first of several matches.
+       ContactInfo* peer = id.present() ? the_mesh.resolvePeer(id.id, PUB_KEY_SIZE)
+@@ -563,6 +624,13 @@ class HomeScreen : public UIScreen {
+         return;
+       }
+       bool queued = the_mesh.sendQuickChannelMsg(target.slot, text);
++      if (queued) {
++        thread = target;
++        thread_post = history.push(target.slot, target.binding, _rtc->getCurrentTime(), text, true);
++        thread_page = 0;
++        _page = HomePage::CHANNELS;
++        _reply_return_sub = SUB_THREAD;
++      }
+       _task->showAlert(queued ? "Канал: без ACK" : "Ошибка отправки", 1300);
+       return;
+     }
+@@ -584,7 +652,7 @@ class HomeScreen : public UIScreen {
+   }
+ 
+   void renderTopBar(DisplayDriver& display, const char* tab, const char* title) {
+-    cyber::header(display, tab, title, _sub == SUB_NONE ? (int)_page : -1);
++    cyber::header(display, tab, title, _sub == SUB_NONE ? ylgr::positionOf(g_profile, _page) : -1);
+   }
+ 
+   // Battery voltage is cached: an ADC read toggles the divider and blocks for ~7 ms, a frame may need it twice.
+@@ -644,98 +712,278 @@ public:
+     return true;
+   }
+ 
+-  void loadArchiveFromFlash() {
+-#ifdef ESP32
+-    struct DiskHdr {
+-      uint32_t magic;
+-      uint16_t version;
+-      int16_t count;
+-      int16_t head;
+-      uint16_t entry_size;
+-    };
+-    File f = SPIFFS.open("/wolf_inbox.bin", "r");
+-    if (!f) f = SPIFFS.open("/wolf_inbox.tmp", "r");   // power was lost between remove and rename
+-    if (!f) return;
+-    DiskHdr hdr{};
+-    if (f.read((uint8_t*)&hdr, sizeof(hdr)) == sizeof(hdr) &&
+-        hdr.magic == 0x574F4C46UL &&
+-        hdr.entry_size == sizeof(ArchiveEntry) &&
+-        hdr.count >= 0 && hdr.count <= kArchiveMax) {
+-      if (hdr.version == 2) {
+-        size_t bytes = (size_t)hdr.count * sizeof(ArchiveEntry);
+-        if (bytes == 0 || f.read((uint8_t*)archive, bytes) == bytes) {
+-          archive_count = hdr.count;
+-          archive_head = (hdr.count > 0) ? (hdr.count - 1) : (kArchiveMax - 1);
+-          uint32_t magic = 0;
+-          size_t binding_bytes = archive_count * sizeof(archive_binding[0]);
+-          if (binding_bytes && f.available() >= (int)(sizeof(magic) + binding_bytes) &&
+-              f.read((uint8_t*)&magic, sizeof(magic)) == sizeof(magic) && magic == kBindingMagic &&
+-              f.read((uint8_t*)archive_binding, binding_bytes) != binding_bytes) {
+-            memset(archive_binding, 0, sizeof(archive_binding));
+-          }
+-        }
+-      } else if (hdr.version == 1 && hdr.head >= 0 && hdr.head < kArchiveMax) {
+-        if (f.read((uint8_t*)archive, sizeof(archive)) == sizeof(archive)) {
+-          archive_count = hdr.count;
+-          archive_head = hdr.head;
+-        }
++  void updateUnread() {
++    int dm = 0, tags = 0;
++    for (int i = 0; i < archive_count; ++i) {
++      if (!mailbox.reads.unread(i)) continue;
++      if (archive[mailbox.index(i)].is_direct) ++dm;
++      else ++tags;
++    }
++    _task->setPersonalUnread(dm, tags);
++  }
++
++  int firstUnreadIndex() const { return mailbox.index(mailbox.reads.first(archive_count)); }
++
++  void addChannelPost(uint8_t slot, const ChannelDetails& ch, const char* text) {
++    const int added = history.push(slot, channelBinding(ch), _rtc->getCurrentTime(), text, false);
++    if (added == thread_post) {
++      thread_post = -1;
++      thread_page = 0;
++    }
++  }
++
++  void refreshChannels(int preferred = -1) {
++    channel_count = channel_idx = 0;
++    ChannelDetails ch;
++    bool selected = false;
++    for (int i = 0; i < MAX_GROUP_CHANNELS; ++i) {
++      if (!the_mesh.getChannel(i, ch) || !ch.name[0]) continue;
++      if (preferred == i || (preferred < 0 && !selected && history.find(i, channelBinding(ch)))) {
++        channel_idx = channel_count;
++        selected = true;
+       }
++      channel_slots[channel_count++] = i;
+     }
+-    f.close();
++  }
++
++  void renderChannels(DisplayDriver& display, bool picker) {
++    if (picker) refreshChannels(channel_count ? channel_slots[channel_idx] : -1);
++    shown_channel = {};
++    char pos[16];
++    if (picker) {
++      snprintf(pos, sizeof(pos), "%d/%d", channel_count ? channel_idx + 1 : 0, channel_count);
++      cyber::header(display, "КАНАЛЫ", pos);
++    }
++    if (!channel_count) {
++      cyber::scene(display, "Нет каналов", "в памяти");
++      cyber::footer(display, picker ? "2x назад" : "1x далее");
++      return;
++    }
++    // Only copy the visible rows. Avoid 40 names on the loop task's stack.
++    cyber::ListRow rows[3];
++    char names[3][40], badges[3][12];
++    int start = std::max<int>(0, std::min<int>(channel_idx - 1, channel_count - 3));
++    int n = std::min<int>(3, channel_count - start);
++    for (int i = 0; i < n; ++i) {
++      const uint8_t slot = channel_slots[start + i];
++      ChannelDetails ch{};
++      the_mesh.getChannel(slot, ch);
++      const auto binding = channelBinding(ch);
++      if (start + i == channel_idx) shown_channel.select(false, slot, binding);
++      snprintf(names[i], sizeof(names[i]), "%02u %.32s", (unsigned)slot, ch.name);
++      const int unread = history.find(slot, binding);
++      if (unread) snprintf(badges[i], sizeof(badges[i]), "+%d", unread);
++      rows[i] = {names[i], unread ? badges[i] : nullptr};
++    }
++    cyber::list(display, rows, n, picker ? channel_idx - start : -1);
++    cyber::footer(display, picker ? "1x вниз  Уд выбор" : "Уд список каналов");
++  }
++
++  bool currentThread(ChannelDetails& ch) const {
++    return the_mesh.getChannel(thread.slot, ch) && thread.channelMatches(thread.slot, channelBinding(ch));
++  }
++
++  void renderThread(DisplayDriver& display) {
++    ChannelDetails ch{};
++    if (!currentThread(ch)) {
++      cyber::header(display, "КАНАЛ", "");
++      cyber::scene(display, "Канал изменён", "Выбери заново");
++      cyber::footer(display, "2x к каналам");
++      return;
++    }
++    uint8_t ids[History::Capacity];
++    const int count = history.find(thread.slot, thread.binding, ids);
++    if (!count) {
++      ch.name[sizeof(ch.name)-1] = 0;
++      cyber::header(display, "КАНАЛ", ch.name);
++      cyber::scene(display, "Сообщений", "пока нет");
++      cyber::footer(display, "Уд писать  2x назад");
++      return;
++    }
++    int at = 0;
++    while (at < count && ids[at] != thread_post) ++at;
++    if (at == count) {
++      at = 0;
++      while (at < count && !history.posts[ids[at]].unread) ++at;
++      if (at == count) at = 0;
++      thread_post = ids[at];
++      thread_page = 0;
++    }
++    auto& p = history.posts[thread_post];
++    if (_task->messageVisible()) p.unread = false;
++    char age[12], name[48], pos[20];
++    formatAgeShort(_rtc->getCurrentTime(), p.timestamp, age, sizeof(age));
++    snprintf(name, sizeof(name), "%s%.32s", p.mine ? "Я > " : "", ch.name);
++    thread_pages = cyber::message(display, name, age, p.text, thread_page, 3);
++    snprintf(pos, sizeof(pos), "%d/%d  %d/%d", at + 1, count, thread_page + 1, thread_pages);
++    cyber::header(display, "КАНАЛ", pos);
++    cyber::footer(display, thread_page + 1 < thread_pages ? "1x лист  Уд писать" : "1x след. Уд писать");
++  }
++
++  void openInbox() {
++    if (!archive_count) return;
++    _page = HomePage::INBOX;
++    _sub = SUB_ARCHIVE;
++    archive_offset = mailbox.reads.first(archive_count);
++    archive_page = 0;
++    archive_total_pages = 1;
++  }
++
++  void loadArchiveFromFlash() {
++#ifdef ESP32
++    mailbox.restore(SPIFFS);
++    updateUnread();
+ #endif
+   }
+ 
+-  void saveArchiveToFlash() {
++  bool commitArchive() {
+ #ifdef ESP32
+-    struct DiskHdr {
+-      uint32_t magic;
+-      uint16_t version;
+-      int16_t count;
+-      int16_t head;
+-      uint16_t entry_size;
+-    };
+-    // v2 compact format: write ONLY archive_count active entries (oldest..newest) instead of all 16 slots!
+-    int cnt = (archive_count < 0) ? 0 : ((archive_count > kArchiveMax) ? kArchiveMax : archive_count);
+-    DiskHdr hdr = { 0x574F4C46UL, 2, (int16_t)cnt, (int16_t)(cnt > 0 ? cnt - 1 : 0), (uint16_t)sizeof(ArchiveEntry) };
+-    File f = SPIFFS.open("/wolf_inbox.tmp", "w");
+-    if (f) {
+-      size_t n = f.write((const uint8_t*)&hdr, sizeof(hdr));
+-      int oldest = (archive_head - cnt + 1 + kArchiveMax) % kArchiveMax;
+-      for (int i = 0; i < cnt; i++) {
+-        int idx = (oldest + i) % kArchiveMax;
+-        n += f.write((const uint8_t*)&archive[idx], sizeof(ArchiveEntry));
+-      }
+-      const uint32_t magic = kBindingMagic;
+-      n += f.write((const uint8_t*)&magic, sizeof(magic));
+-      for (int i = 0; i < cnt; i++) {
+-        const auto& id = archive_binding[(oldest + i) % kArchiveMax];
+-        n += f.write((const uint8_t*)&id, sizeof(id));
+-      }
+-      f.close();
+-      if (n == sizeof(hdr) + sizeof(magic) + (size_t)cnt * (sizeof(ArchiveEntry) + sizeof(ylgr::Binding))) {
+-        SPIFFS.remove("/wolf_inbox.bin");
+-        SPIFFS.rename("/wolf_inbox.tmp", "/wolf_inbox.bin");
+-      }
++    if (SPIFFS.exists(Mail::path()) && !SPIFFS.remove(Mail::path())) return false;
++    if (!SPIFFS.rename(Mail::tempPath(), Mail::path())) return false;
++    mailbox.staged = false;
++#endif
++    return true;
++  }
++
++  bool saveArchiveToFlash() {
++#ifdef ESP32
++    // Do not truncate the sole surviving copy after an interrupted rename.
++    if (mailbox.writesBlocked || (mailbox.staged && !commitArchive())) return false;
++    File f = SPIFFS.open(Mail::tempPath(), "w");
++    if (!f) return false;
++    const bool ok = mailbox.save(f);
++    f.close();
++    // Buffered writes may report success before a full volume rejects the flush.
++    File check = SPIFFS.open(Mail::tempPath(), "r");
++    const bool complete = ok && check && check.size() == mailbox.savedSize();
++    check.close();
++    if (!complete) {
++      SPIFFS.remove(Mail::tempPath());
++      return false;
+     }
++    mailbox.staged = true;
++    return commitArchive();
++#else
++    return true;
+ #endif
+   }
+ 
+-  // The hub's contact name for screens: "Хаб" when it is not in contacts, a notice when the build sets no hub
++  void flushArchive(bool force) {
++    if (mailbox.writesBlocked) return;
++    const uint32_t now = millis();
++    if (archive_writes.due(now, force)) archive_writes.finish(now, saveArchiveToFlash());
++  }
++
+   ContactInfo* hubContact() {
+-    return kHubSet ? the_mesh.resolvePeer(kHubPubPrefix, sizeof(kHubPubPrefix)) : nullptr;
++    if (hub_pin.mode == ylgr::HubPin::None) return nullptr;
++    if (hub_pin.mode == ylgr::HubPin::Build && !build_peer.present()) {
++      if (!kHubSet) return nullptr;
++      ContactInfo* c = the_mesh.resolvePeer(kHubPubPrefix, sizeof(kHubPubPrefix));
++      if (!c || c->type != ADV_TYPE_REPEATER) return nullptr;
++      memcpy(build_peer.id, c->id.pub_key, PUB_KEY_SIZE);
++    }
++    const auto& binding = hub_pin.mode == ylgr::HubPin::Selected ? hub_pin.key : build_peer;
++    ContactInfo* c = the_mesh.resolvePeer(binding.id, PUB_KEY_SIZE);
++    return c && c->type == ADV_TYPE_REPEATER ? c : nullptr;
+   }
+ 
+   const char* hubName() {
+-    if (!kHubSet) return "Хаб не задан";
+     ContactInfo* c = hubContact();
+-    return (c && c->name[0]) ? c->name : "Хаб";
++    return c ? (c->name[0] ? c->name : "Репитер") : "+ Репитер";
++  }
++
++  bool hubAdmin() {
++    ContactInfo* c = hubContact();
++    return c && the_mesh.hubRole(c->id.pub_key) == ylgr::HubAccess::Admin;
++  }
++
++  void openHub() {
++    _page = HomePage::HUB;
++    _sub = SUB_NONE;
++  }
++
++  void openPinPicker() {
++    stopWalk();
++    pin_idx = 0;
++    pin_drawn = false;
++    _sub = SUB_PIN;
++  }
++
++  // Page directly through all repeaters. Never truncate this list to the chat
++  // shortlist or reuse a favourite flag. Only the three visible rows need RAM.
++  void renderPins(DisplayDriver& display) {
++    ContactInfo ci;
++    ContactsIterator it = the_mesh.startContactsIterator();
++    int total = 0;
++    while (it.hasNext(&the_mesh, ci))
++      if (!ci.isEmptySlot() && ci.type == ADV_TYPE_REPEATER) ++total;
++    pin_count = total + 2 + (kHubSet ? 1 : 0);
++    if (pin_idx >= pin_count) pin_idx = 0;
++    const int first = std::max<int>(0, std::min<int>(pin_idx - 1, pin_count - 3));
++    cyber::ListRow rows[3]{};
++    char names[3][36], suffix[3][8], page[18];
++    pin_candidate = {};
++    ContactInfo* selected = hubContact();
++    it = the_mesh.startContactsIterator();
++    int index = 0;
++    while (index < first + 3 && it.hasNext(&the_mesh, ci)) {
++      if (ci.isEmptySlot() || ci.type != ADV_TYPE_REPEATER) continue;
++      int row = index++ - first;
++      if (row < 0) continue;
++      const auto* key = ci.id.pub_key;
++      ci.name[sizeof(ci.name) - 1] = 0;
++      snprintf(names[row], sizeof(names[row]), "%s%s",
++               selected && !memcmp(selected->id.pub_key, key, PUB_KEY_SIZE) ? "*" : "",
++               ci.name[0] ? ci.name : "Репитер");
++      snprintf(suffix[row], sizeof(suffix[row]), "%02X%02X%02X", key[0], key[1], key[PUB_KEY_SIZE-1]);
++      rows[row] = {names[row], suffix[row]};
++      if (index - 1 == pin_idx) memcpy(pin_candidate.id, key, PUB_KEY_SIZE);
++    }
++    for (int i = total; i < pin_count && i < first + 3; ++i) {
++      rows[i - first] = {i == total ? "Снять закреп" : i == pin_count - 1 ? "< Назад" : "Вернуть исходный", nullptr};
++    }
++    snprintf(page, sizeof(page), "%d/%d", pin_idx + 1, pin_count);
++    renderTopBar(display, "РЕПИТЕР", page);
++    cyber::list(display, rows, std::min<int>(3, pin_count - first), pin_idx - first);
++    cyber::footer(display, total ? "1x вниз  Уд выбор" : "Нет репитеров");
++    pin_drawn = true;
++  }
++
++  void applyPin() {
++    // Resolve the identity that was displayed. Phone edits may reorder the table.
++    if (!pin_drawn) return;
++    if (pin_idx == pin_count - 1) { _sub = SUB_NONE; return; }
++    ylgr::HubPin next;
++    if (pin_candidate.present()) {
++      ContactInfo* c = the_mesh.resolvePeer(pin_candidate.id, PUB_KEY_SIZE);
++      if (!c || c->type != ADV_TYPE_REPEATER) {
++        _task->showAlert("Контакт изменён", 1200);
++        return;
++      }
++      next.mode = ylgr::HubPin::Selected;
++      next.key = pin_candidate;
++    } else if (pin_idx == pin_count - 2 - (kHubSet ? 1 : 0)) {
++      next.mode = ylgr::HubPin::None;
++    } else if (!kHubSet || pin_idx != pin_count - 2) return;
++    if (next.mode != hub_pin.mode || memcmp(next.key.id, hub_pin.key.id, PUB_KEY_SIZE)) {
++      if (!saveHubPin(next)) { _task->showAlert("Не сохранено", 1200); return; }
++    }
++    hub_pin = next;
++    build_peer = {};
++    hub_status.pending = hub_cli.pending = hub_timed_out = hub_has_data = false;
++    hub_cli_reply[0] = 0;
++    walk = {};
++    openHub();
++    _task->showAlert(next.mode == ylgr::HubPin::None ? "Закреп снят" :
++                     hubContact() ? "Репитер выбран" : "Нет контакта", 1100);
+   }
+ 
+-  void hubMissingAlert() { _task->showAlert(kHubSet ? "Хаб недоступен" : "Хаб не задан", 1100); }
++  void hubMissingAlert() { _task->showAlert(hubContact() ? "Запрос недоступен" : "Нет репитера", 1100); }
+ 
+   void sendHubRemoteCmd(const char* cmd, const char* title) {
+     ContactInfo* peer = hubContact();
+     if (!peer) { hubMissingAlert(); return; }
++    if (!hubAdmin()) { _sub = SUB_NONE; _task->showAlert("Нет прав", 1100); return; }
+     if (hub_cli.pending) { _task->showAlert("Жду ответ хаба", 1000); return; }
+     if (!cli_sequence) the_mesh.getRNG()->random((uint8_t*)&cli_sequence, sizeof(cli_sequence));
+     const uint16_t token = ylgr::cliToken(cli_sequence++);
+@@ -763,6 +1011,7 @@ public:
+     const uint32_t now = millis();
+     if (!token || !hub_cli.owns(from.id.pub_key, token, now)) return false;
+     if (!hub_cli.accept(from.id.pub_key, token, now, 8000)) return true;
++    if (!hubAdmin()) return true;  // role may have changed since transmission
+     StrHelper::strncpy(hub_cli_reply, text + 3, sizeof(hub_cli_reply));
+     hub_cli_page = 0;
+     hub_cli_total_pages = 1;
+@@ -777,13 +1026,15 @@ public:
+         !the_mesh.requestRepeaterStatus(peer->id.pub_key, PUB_KEY_SIZE, tag)) return false;
+     hub_status.start(peer->id.pub_key, tag, millis());
+     hub_timed_out = false;
+-    if (hub_auto_walk) walk_sent++;
++    if (walk.active) walk.sentAt(hub_status.started);
++    else walk = {};
+     return true;
+   }
+ 
+   bool handleHubResponse(const ContactInfo& from, uint32_t tag, const uint8_t* data, uint8_t len) {
+     const uint32_t now = millis();
+     if (len < 52 || !hub_status.owns(from.id.pub_key, tag, now)) return false;
++    if (walk.expired(now)) { stopWalk(); return true; }
+     if (!hub_status.accept(from.id.pub_key, tag, now, 6000)) return true;
+     hub_has_data = true;
+     hub_rx_time = millis();
+@@ -801,14 +1052,11 @@ public:
+     memcpy(&snr_x4,        data + 42, 2);
+     hub_snr = snr_x4 / 4.0f;
+ 
+-    // Also evaluate our local RX RSSI from the hub reply if hub_rssi is hub-side
+-    int16_t local_rssi = (int16_t)radio_driver.getLastRSSI();
+-    int16_t metric_rssi = (local_rssi < 0) ? local_rssi : hub_rssi;
+-    if (hub_auto_walk) {
+-      walk_ok++;
+-      if (walk_ok == 1 || metric_rssi < walk_min_rssi) walk_min_rssi = metric_rssi;
+-      if (walk_ok == 1 || metric_rssi > walk_max_rssi) walk_max_rssi = metric_rssi;
+-    }
++    // A delayed inbound packet may no longer be the last packet heard.
++    // Never substitute remote RSSI or another local packet for this reply.
++    hub_local_rssi = _node_prefs->rx_delay_base > 0 ? 0 :
++                     ylgr::CoverageWalk::localRSSI(radio_driver.getLastRSSI());
++    walk.reply(now, hub_local_rssi);
+     _task->notify(UIEventType::ack);
+     return true;
+   }
+@@ -824,18 +1072,17 @@ public:
+         _task->showAlert("Запись вытеснена", 1400);
+       }
+     }
+-    archive_head = (archive_head + 1) % kArchiveMax;
+-    if (archive_count < kArchiveMax) archive_count++;
++    const int archive_head = mailbox.push();
+     auto e = &archive[archive_head];
+     e->timestamp = _rtc->getCurrentTime();
+     e->is_direct = is_direct;
+     e->channel_idx = ch_idx;
+-    auto& binding = archive_binding[archive_head];
++    auto& binding = mailbox.bindings[archive_head];
+     binding = channel ? channelBinding(*channel) : ylgr::Binding{};
+     if (is_direct && peer_key) memcpy(binding.id, peer_key, sizeof(binding.id));
+     if (is_direct) memcpy(e->pub_prefix, binding.id, sizeof(e->pub_prefix));
+     else memset(e->pub_prefix, 0, sizeof(e->pub_prefix));
+-    StrHelper::strncpy(e->sender_label, sender_or_ch, sizeof(e->sender_label));
++    cyber::singleLine(e->sender_label, sizeof(e->sender_label), sender_or_ch, 27);
+ 
+     if (is_direct) {
+       if (path_len == 0xFF) {
+@@ -847,7 +1094,9 @@ public:
+       snprintf(e->origin, sizeof(e->origin), "[@ %s]", sender_or_ch);
+     }
+     StrHelper::strncpy(e->msg, msg, sizeof(e->msg));
+-    saveArchiveToFlash();
++    updateUnread();
++    archive_writes.changed(true);
++    flushArchive(false);
+   }
+ 
+   bool handleAckReceived(uint32_t ack_crc) {
+@@ -859,45 +1108,61 @@ public:
+     return true;
+   }
+ 
++  void openHeard() {
++    heard_cursor.open(the_mesh.heardPackets());
++    _sub = SUB_HEARD;
++  }
++
+   bool handleTraceReceived(mesh::Packet* pkt, uint32_t tag, uint8_t flags,
+                            const uint8_t* path_snrs, const uint8_t* path_hashes, uint8_t path_len) {
+-    if (!trace_waiting || tag != trace_tag) return false;
++    if (!trace_waiting || !trace_is_direct || !ylgr::traceMatches(trace_tag, tag, trace_sent_ms, millis())) return false;
++    const uint8_t width = 1 << (flags & 3);
++    if (width > 2 || !path_len || path_len > sizeof(trace_hashes) ||
++        path_len % width || pkt->path_len != path_len / width) return false;
+     trace_waiting = false;
+     trace_has_result = true;
+     trace_is_direct = true;
+     trace_rtt_ms = millis() - trace_sent_ms;
+-    uint8_t path_sz = flags & 0x03;
+-    uint8_t hops = path_len >> path_sz;
+-    if (hops > 10) hops = 10;
+-    trace_hop_count = hops;
+-    for (uint8_t i = 0; i < hops; i++) {
+-      trace_snrs_x4[i] = (int8_t)path_snrs[i];
+-      trace_hashes[i] = path_hashes[i << path_sz];
+-    }
++    trace_hash_bytes = width;
++    trace_hop_count = path_len / width;
++    memcpy(trace_hashes, path_hashes, path_len);
++    memcpy(trace_snrs_x4, path_snrs, std::min<size_t>(trace_hop_count, sizeof(trace_snrs_x4)));
+     trace_final_snr_x4 = (int8_t)(pkt->getSNR() * 4.0f);
+     _task->notify(UIEventType::ack);
+     return true;
+   }
+ 
+-  bool handlePathDiscovered(const ContactInfo& contact) {
+-    if (!trace_waiting || trace_is_direct) return false;
+-    if (memcmp(contact.id.pub_key, trace_target_prefix, 6) != 0) return false;
++  bool handlePathDiscovered(const ContactInfo& contact, uint32_t tag) {
++    if (!trace_waiting || trace_is_direct || !ylgr::traceMatches(trace_tag, tag, trace_sent_ms, millis())) return false;
++    if (!trace_target.matches(contact.id.pub_key)) return false;
++    if (!mesh::Packet::isValidPathLen(contact.out_path_len)) return false;
+     trace_waiting = false;
+     trace_has_result = true;
+     trace_rtt_ms = millis() - trace_sent_ms;
+-    uint8_t hsz = (contact.out_path_len >> 6) + 1;
+-    uint8_t hops = (contact.out_path_len == OUT_PATH_UNKNOWN) ? 0 : (contact.out_path_len & 63);
+-    if (hops > 10) hops = 10;
+-    trace_hop_count = hops;
+-    for (uint8_t i = 0; i < hops; i++) {
+-      trace_hashes[i] = contact.out_path[i * hsz];
+-      trace_snrs_x4[i] = 0;
+-    }
++    trace_hash_bytes = (contact.out_path_len >> 6) + 1;
++    trace_hop_count = contact.out_path_len & 63;
++    memcpy(trace_hashes, contact.out_path, trace_hop_count * trace_hash_bytes);
+     _task->notify(UIEventType::ack);
+     return true;
+   }
+ 
+-  bool isCoverageWalkActive() const { return hub_auto_walk && _page == HomePage::HUB && _sub == SUB_NONE; }
++  bool isCoverageWalkActive() const { return walk.active; }
++
++  void stopWalk() {
++    if (!walk.active) return;
++    walk.stop(hub_status.pending);
++    hub_status.pending = false;
++  }
++
++  void toggleWalk() {
++    if (walk.active) { stopWalk(); openHub(); return; }
++    if (!hubContact()) { openPinPicker(); return; }
++    if (hub_status.pending) { _task->showAlert("Жду ответ", 1000); return; }
++    openHub();
++    walk.begin(millis());
++    if (!sendHubPing()) { stopWalk(); hubMissingAlert(); return; }
++    hub_has_data = false;
++  }
+ 
+ #if UI_DISCOVER_SCREEN
+   bool sendDiscoverRequest() {
+@@ -937,6 +1202,7 @@ public:
+     unsigned long now = millis();
+ 
+     activity.update(now, radio_driver.getPacketsRecv());
++    flushArchive(false);
+     if (outgoing.expired(now)) {
+       if (outgoing.state == Delivery::Waiting) {
+         uint32_t ack = 0, timeout_ms = 0;
+@@ -947,23 +1213,28 @@ public:
+       }
+     }
+ 
+-    if (trace_waiting && (now - trace_sent_ms > 7000UL)) {
++    if (trace_waiting && (now - trace_sent_ms > ylgr::TraceTimeoutMs)) {
+       trace_waiting = false;
+     }
+     if (hub_cli.pending && (uint32_t)(now - hub_cli.started) >= 8000U) hub_cli.pending = false;
++    if (walk.active && (_page != HomePage::HUB || _sub != SUB_NONE)) stopWalk();
+     if (hub_status.pending && (uint32_t)(now - hub_status.started) >= 6000U) {
+       hub_status.pending = false;
+       hub_timed_out = true;
++      // Do not schedule repeated floods to an unresponsive or unpaired peer.
++      if (walk.active && !walk.replies) {
++        stopWalk();
++        _task->showAlert("Нет ответа: стоп", 1800);
++      }
+     }
+ 
+-    if (hub_auto_walk && (now - hub_walk_start_ms >= 1800000UL)) {
+-      hub_auto_walk = false;
++    if (walk.expired(now)) {
++      stopWalk();
+       _task->showAlert("Автостоп: 30 мин", 1500);
+     }
+-    if (hub_auto_walk && _page == HomePage::HUB && _sub == SUB_NONE && !hub_status.pending && (now - hub_last_auto_ms >= 15000UL)) {
+-      hub_last_auto_ms = now;
++    if (walk.due(now) && !hub_status.pending) {
+       if (!sendHubPing()) {
+-        hub_auto_walk = false;
++        stopWalk();
+         hubMissingAlert();
+       }
+     }
+@@ -973,10 +1244,34 @@ public:
+     char tmp[88];
+     uint32_t now_rtc = _rtc->getCurrentTime();
+ 
++    if (_sub == SUB_TOOLS) {
++      cyber::tools(display, tool_idx, isCoverageWalkActive());
++      return 3000;
++    }
++    if (_sub == SUB_MODE) {
++      cyber::profiles(display, g_profile, mode_idx);
++      return 3000;
++    }
++    if (_sub == SUB_MOW_INFO) {
++      cyber::mowInfo(display, mow_info_page != 0, mowAllOk());
++      return 3000;
++    }
++
+     // --- SUB-MODES ---
++    if (_sub == SUB_CHANNELS) {
++      renderChannels(display, true);
++      return 2000;
++    }
++    if (_sub == SUB_THREAD) {
++      renderThread(display);
++      return 2000;
++    }
+     if (_sub == SUB_ARCHIVE) {
+-      _task->clearPersonalUnread();
+-      int idx = (archive_head - archive_offset + kArchiveMax) % kArchiveMax;
++      if (_task->messageVisible() && mailbox.reads.open(archive_offset)) {
++        updateUnread();
++        archive_writes.changed(false);
++      }
++      int idx = mailbox.index(archive_offset);
+       auto e = &archive[idx];
+       char age[12];
+       formatAgeShort(now_rtc, e->timestamp, age, sizeof(age));
+@@ -984,7 +1279,8 @@ public:
+       snprintf(tmp, sizeof(tmp), "%d/%d  %d/%d", archive_offset + 1, archive_count,
+                archive_page + 1, archive_total_pages);
+       renderTopBar(display, "АРХИВ", tmp);
+-      cyber::footer(display, archive_page + 1 < archive_total_pages ? "1x лист  Уд ответ" : "1x след. Уд ответ");
++      if (!mailbox.replyAllowed(archive_offset)) cyber::footer(display, "1x далее  Без ответа");
++      else cyber::footer(display, archive_page + 1 < archive_total_pages ? "1x лист  Уд ответ" : "1x след. Уд ответ");
+       return 3000;
+     }
+ 
+@@ -1021,15 +1317,33 @@ public:
+       return 3000;
+     }
+ 
++    if (_sub == SUB_HEARD) {
++      cyber::heard(display, the_mesh.heardPackets(), heard_cursor, millis());
++      return 1000;
++    }
++
+     if (_sub == SUB_TRACE) {
+       cyber::trace(display, trace_target_name, trace_waiting, trace_has_result, trace_is_direct,
+                    trace_waiting ? millis() - trace_sent_ms : trace_rtt_ms, trace_hop_count,
+-                   trace_snrs_x4, trace_hashes, trace_final_snr_x4);
++                   trace_snrs_x4, trace_hashes, trace_final_snr_x4, trace_hash_bytes);
+       return trace_waiting ? 500 : 2000;
+     }
+ 
++    if (_sub == SUB_PIN) {
++      renderPins(display);
++      return 3000;
++    }
++
++    if ((_sub == SUB_HUB_CLI || _sub == SUB_HUB_REBOOT_CFG) && !hubAdmin()) {
++      hub_cli.pending = false;
++      hub_cli_reply[0] = 0;
++      _sub = SUB_HUB_MENU;
++    }
++
+     if (_sub == SUB_HUB_MENU) {
+-      cyber::remote(display, hub_menu_idx, hub_auto_walk);
++      const bool admin = hubAdmin();
++      if (menu_admin != admin) { menu_admin = admin; hub_menu_idx = 0; }
++      cyber::remote(display, hub_menu_idx, walk.active, menu_admin);
+       return 3000;
+     }
+ 
+@@ -1107,15 +1421,24 @@ public:
+     }
+ 
+     // --- TOP-LEVEL 7-SCREEN CAROUSEL ---
+-    static const char* kTabs[HomePage::Count] = { "ДОМ", "ЛС", "КОНТ", "ЭФИР", "ХАБ", "СИС", "МЕНЮ" };
++    static const char* kTabs[HomePage::Count] = {
++      "ДОМ", "ЛС", "УЗЛЫ", "ЭФИР", "ХАБ", "СИС", "МЕНЮ", "КАНАЛЫ", "СЕРВИС"
++    };
+     char title[24];
+     title[0] = 0;
+-    if (_page == HomePage::INBOX) snprintf(title, sizeof(title), "личные+@");
++    if (_page == HomePage::CHANNELS) {
++      refreshChannels();
++      snprintf(title, sizeof(title), "%d", channel_count);
++    } else if (_page == HomePage::INBOX) {
++      int unread = _task->getPersonalUnread();
++      snprintf(title, sizeof(title), unread ? "Новых %d" : "Архив %d", unread ? unread : archive_count);
++    }
+     else if (_page == HomePage::AIR) snprintf(title, sizeof(title), "%.3f", _node_prefs->freq);
++    else if (_page == HomePage::TOOLS) snprintf(title, sizeof(title), "%s", mowAllOk() ? "MOW" : "MOW!");
+     else if (_page == HomePage::HUB) {
+       char hub_short[16];   // first word of the hub's name: the title fits ~8 glyphs next to the tab and battery
+-      firstWordOf(kHubSet ? hubName() : "", hub_short, sizeof(hub_short), 6);
+-      if (hub_has_data) snprintf(title, sizeof(title), "%s %dс", hub_short, (int)((millis() - hub_rx_time) / 1000UL));
++      firstWordOf(hubContact() ? hubName() : "", hub_short, sizeof(hub_short), 6);
++      if (hub_has_data && !walk.sent) snprintf(title, sizeof(title), "%s %dс", hub_short, (int)((millis() - hub_rx_time) / 1000UL));
+       else snprintf(title, sizeof(title), "%s", hub_short);
+     } else if (_page == HomePage::SYS) {
+       static const char* kSysTitles[5] = { "диагн.", "МСК", "сон/ISR", "о софте", "батарея" };
+@@ -1133,16 +1456,26 @@ public:
+       const int pct = lipoPercentFromMv(mv);
+       const int dm = _task->getDmUnread(), tags = _task->getTagUnread();
+       const bool unread = dm || tags;
+-      const uint32_t seconds = activity.age(now);
++      const auto* rx = the_mesh.lastRx();
++      const uint32_t seconds = g_profile == ylgr::Coverage ?
++          (rx ? (now - rx->at) / 1000u : UINT32_MAX) : activity.age(now);
+       if (unread) {
+         snprintf(card, sizeof(card), "ЛС %d  @%d", dm, tags);
+-        cyber::singleLine(detail, sizeof(detail), archive_count ? archive[archive_head].sender_label : "Архив");
++        cyber::singleLine(detail, sizeof(detail), archive_count ? archive[firstUnreadIndex()].sender_label : "Архив");
+       } else {
+         if (seconds == UINT32_MAX) strcpy(card, "Нет RX");
+         else if (seconds < 60) snprintf(card, sizeof(card), "RX %luс", (unsigned long)seconds);
+         else if (seconds < 3600) snprintf(card, sizeof(card), "RX %luм", (unsigned long)(seconds / 60));
+         else snprintf(card, sizeof(card), "RX %luч", (unsigned long)(seconds / 3600));
+-        snprintf(detail, sizeof(detail), "%lu пак/мин", (unsigned long)activity.packets());
++        if (g_profile == ylgr::Coverage) {
++          if (rx) snprintf(detail, sizeof(detail), "%.0f dBm", (double)rx->rssi);
++          else strcpy(detail, "RSSI --");
++        } else if (g_profile == ylgr::Standalone) {
++          strcpy(detail, card);
++          strcpy(card, "ЛС 0  @0");
++        } else {
++          snprintf(detail, sizeof(detail), "%lu пак/мин", (unsigned long)activity.packets());
++        }
+       }
+ 
+       const bool showAck = outgoing.busy() ||
+@@ -1163,17 +1496,28 @@ public:
+           snprintf(time, sizeof(time), "%02d:%02d", dt.hour(), dt.minute());
+         }
+         snprintf(bottom, sizeof(bottom), "MOW%s %s", mowAllOk() ? "" : "!", time);
++        if (g_profile == ylgr::Coverage && !unread)
++          cyber::singleLine(bottom, sizeof(bottom), hubContact() ? hubName() : "+ Репитер");
+         if (_task->isBluetoothEnabled() && !_task->phoneLinked()) {
+           // Pairing must remain possible without the phone app.
+           snprintf(lower, sizeof(lower), "PIN %06lu", (unsigned long)the_mesh.getBLEPin());
+         } else if (pct <= 10 && !wolfExtPower()) {
+           snprintf(lower, sizeof(lower), "! %.2fВ", mv / 1000.0);
++        } else if (g_profile == ylgr::Coverage && !unread) {
++          if (rx) snprintf(lower, sizeof(lower), "SNR %+.1f", (double)rx->snr);
++          else strcpy(lower, "SNR --");
++        } else if (g_profile == ylgr::Standalone) {
++          if (!contacts_sampled || now - contacts_sample_ms >= 5000) {
++            refreshContactsList();
++            contacts_sampled = true;
++            contacts_sample_ms = now;
++          }
++          if (ui_contacts_count) snprintf(lower, sizeof(lower), "%s%s", ui_contacts[0].is_fav ? "* " : "", ui_contacts[0].name);
++          else strcpy(lower, "Нет узлов");
+         } else if (wolfExtPower()) {
+           strcpy(lower, board.isExternalPowered() ? "USB" : "ЗАР");
+-        } else if (kHubSet) {
+-          cyber::singleLine(lower, sizeof(lower), hubName());
+         } else {
+-          snprintf(lower, sizeof(lower), "%.2fВ %s", mv / 1000.0, _node_prefs->radio_fem_txgain ? "ТУРБО" : "ЭКО");
++          cyber::singleLine(lower, sizeof(lower), hubContact() ? hubName() : "+ Репитер");
+         }
+       }
+       cyber::HomeView v{_task->bleLabel(), pct, card, detail, lower, bottom,
+@@ -1183,18 +1527,22 @@ public:
+       if (delayMs) return (int)delayMs;
+       return outgoing.busy() ? 800 : 1000;
+ 
++    } else if (_page == HomePage::CHANNELS) {
++      renderChannels(display, false);
+     } else if (_page == HomePage::INBOX) {
+-      _task->clearPersonalUnread();
+       cyber::on(display);
+       if (archive_count == 0) {
+-        cyber::scene(display, "Нет личных", "сообщений");
++        if (mailbox.writesBlocked) cyber::scene(display, "Ошибка архива", "Новые только в RAM");
++        else cyber::scene(display, "Нет личных", "сообщений");
+         cyber::footer(display, "Уд к контактам");
+       } else {
+-        auto latest = &archive[archive_head];
++        auto latest = &archive[firstUnreadIndex()];
+         char age[12];
+         formatAgeShort(now_rtc, latest->timestamp, age, sizeof(age));
+         cyber::message(display, latest->origin, age, latest->msg, 0, 2);
+-        snprintf(tmp, sizeof(tmp), "Уд архив %d и ответ", archive_count);
++        if (mailbox.writesBlocked) strcpy(tmp, "Уд архив! Только RAM");
++        else if (mailbox.noReply) strcpy(tmp, "Уд архив! Сбой данных");
++        else snprintf(tmp, sizeof(tmp), "Уд архив %d и ответ", archive_count);
+         cyber::footer(display, tmp);
+       }
+ 
+@@ -1202,7 +1550,7 @@ public:
+       refreshContactsList();
+       if (ui_contacts_count == 0) {
+         cyber::scene(display, "Контактов", "пока нет");
+-        cyber::footer(display, "Удерж: маяк в сеть");
++        cyber::footer(display, "Уд репитеры");
+       } else {
+         bool status = outgoing.busy() ||
+                       (outgoing.state == Delivery::Delivered && (millis() - outgoing.done < 60000UL));
+@@ -1260,68 +1608,81 @@ public:
+ 
+       cyber::spectrum(display, spec_rssi, kSpecBars, spec_idx);
+ 
+-      the_mesh.getRecentlyHeard(recent, UI_RECENT_LIST_SIZE);
+-      for (int i = 0; i < 2; i++) {
+-        auto a = &recent[i];
+-        if (!a->name[0]) continue;
+-        int y = 43 + i * 11;
+-        char age[12];
+-        formatAgeShort(now_rtc, a->recv_timestamp, age, sizeof(age));
+-        char hp[8];
+-        uint8_t hops = (a->path_len == 0xFF) ? 0 : (a->path_len & 0x3F);
+-        snprintf(hp, sizeof(hp), "%uх ", (unsigned)hops);
+-        int hw = display.getTextWidth(hp);
+-        int tw = display.getTextWidth(age);
+-        display.setCursor(0, y);
+-        display.print(hp);
+-        display.drawTextEllipsized(hw, y, display.width() - hw - tw - 2, a->name);
+-        display.setCursor(display.width() - tw - 1, y);
+-        display.print(age);
++      const auto* rx = the_mesh.lastRx();
++      if (rx) {
++        char age[16];
++        cyber::airAge(age, sizeof(age), rx->age(millis()));
++        snprintf(tmp, sizeof(tmp), "%s %s", rx->name(), rx->direct() ? "DIRECT" : "FLOOD");
++        cyber::pair(display, 43, tmp, age);
++        snprintf(tmp, sizeof(tmp), "SNR %+.1f", rx->snr);
++      } else {
++        cyber::center(display, 43, "Пока нет пакетов");
++        strcpy(tmp, "SNR --");
+       }
++#if UI_DISCOVER_SCREEN
++      cyber::pair(display, 54, tmp, "Уд скан");
++#else
++      cyber::pair(display, 54, tmp, "Уд пакеты");
++#endif
+       return 300;
+ 
+     } else if (_page == HomePage::HUB) {
+-      if (hub_status.pending) {
+-        cyber::scene(display, hub_auto_walk ? "Тест 15 с" : "Опрос...", "По LoRa");
++      ContactInfo* peer = hubContact();
++      const auto role = peer ? the_mesh.hubRole(peer->id.pub_key) : ylgr::HubAccess::Unknown;
++      const bool admin = role == ylgr::HubAccess::Admin;
++      const char* hint = admin ? "Уд пульт" : "Уд пробы";
++      if (walk.sent) {
++        char counts[16], range[20] = "--", age[20] = "--", last[20] = "--";
++        snprintf(counts, sizeof(counts), "%u/%u", (unsigned)walk.replies, (unsigned)walk.sent);
++        if (walk.weakest) snprintf(range, sizeof(range), "%d..%d", walk.weakest, walk.strongest);
++        if (walk.replies) snprintf(age, sizeof(age), "%lu с", (millis() - hub_rx_time) / 1000UL);
++        if (walk.latest) snprintf(last, sizeof(last), "%d dBm", walk.latest);
++        cyber::KvRow rows[] = {
++          {"Ответы", counts, 0}, {"RX dBm", range, 0}, {"Ответ", age, 0},
++          {walk.active ? "Тест 15с" : "Итог", hub_status.pending ? "Жду..." :
++           walk.interrupted ? "Прервано" : hub_timed_out ? "Нет ответа" : last, 0}
++        };
++        cyber::kv(display, rows, 4);
++        cyber::footer(display, walk.active ? "Уд стоп  2x домой" : peer ? hint : "Уд выбрать");
++        return 1000;
++      } else if (!peer) {
++        const bool missing = hub_pin.mode == ylgr::HubPin::Selected || (hub_pin.mode == ylgr::HubPin::Build && kHubSet);
++        cyber::note(display, missing ? "НЕТ УЗЛА" : "НЕ ВЫБРАН", missing ? "Проверь контакты" : "Закрепи репитер");
++        cyber::footer(display, "Уд выбрать");
++      } else if (hub_status.pending) {
++        cyber::scene(display, "Опрос...", "По LoRa");
+         return 500;
+       } else if (hub_timed_out) {
+         cyber::scene(display, "Нет ответа", "за 6 с");
+-        cyber::footer(display, "Уд пульт хаба");
++        cyber::footer(display, hint);
++      } else if (hub_has_data && role == ylgr::HubAccess::Unknown) {
++        char local[16] = "--";
++        if (hub_local_rssi) snprintf(local, sizeof(local), "%d dBm", hub_local_rssi);
++        cyber::KvRow rows[] = {{"Ответ", "Получен", 0}, {"RX здесь", local, 0}, {"Доступ", "Проба", 0}};
++        cyber::kv(display, rows, 3);
++        cyber::footer(display, hint);
++        return 1000;
+       } else if (hub_has_data) {
+         char v0[24], v1[24], v2[28], v3[28];
+         char c_rx[8], c_tx[8], c_er[8], up_s[12];
+-        const bool walk_wait = hub_auto_walk && walk_ok == 0;   // no reply yet in this walk: hub data below is from before it
+-        if (hub_auto_walk) {
+-          if (walk_ok == 0) snprintf(v0, sizeof(v0), "0/%u --", (unsigned)walk_sent);
+-          else snprintf(v0, sizeof(v0), "%u/%u %d..%dдБ", (unsigned)walk_ok, (unsigned)walk_sent, (int)walk_min_rssi, (int)walk_max_rssi);
+-        } else {
+-          fmtDur(hub_uptime, up_s, sizeof(up_s));
+-          fmtCnt(hub_errors, c_er, sizeof(c_er));
+-          snprintf(v0, sizeof(v0), "%s Ош:%s", up_s, c_er);
+-        }
++        fmtDur(hub_uptime, up_s, sizeof(up_s));
++        fmtCnt(hub_errors, c_er, sizeof(c_er));
++        snprintf(v0, sizeof(v0), "%s Ош:%s", up_s, c_er);
+         fmtCnt(hub_rx_pkts, c_rx, sizeof(c_rx));
+         fmtCnt(hub_tx_pkts, c_tx, sizeof(c_tx));
+-        if (walk_wait) {
+-          snprintf(v1, sizeof(v1), "--");
+-          snprintf(v2, sizeof(v2), "--");
+-          snprintf(v3, sizeof(v3), "--");
+-        } else {
+-          snprintf(v1, sizeof(v1), "%d SNR%+.1f", (int)hub_rssi, hub_snr);
+-          // Real hub counters reach 5 digits within days (69k RX after 80 h), so packets get their own row:
+-          // 'RX/TX 69.3k/20.4k' fits 21 glyphs even at 4294M/4294M. Flood/direct split: web panel and /api/health.
+-          snprintf(v2, sizeof(v2), "%d %.2fВ", (int)hub_noise, hub_batt_mv / 1000.0f);
+-          snprintf(v3, sizeof(v3), "%s/%s", c_rx, c_tx);
+-        }
++        snprintf(v1, sizeof(v1), "%d SNR%+.1f", (int)hub_rssi, hub_snr);
++        snprintf(v2, sizeof(v2), "%d %.2fВ", (int)hub_noise, hub_batt_mv / 1000.0f);
++        snprintf(v3, sizeof(v3), "%s/%s", c_rx, c_tx);
+         cyber::KvRow rows[4] = {
+-          { hub_auto_walk ? "АВТО" : "АПТАЙМ", v0, 0 }, { "RSSI", v1, 0 }, { "ШУМ/ПИТ", v2, 0 }, { "RX/TX", v3, 0 }
++          { "АПТАЙМ", v0, 0 }, { "RSSI", v1, 0 }, { "ШУМ/ПИТ", v2, 0 }, { "RX/TX", v3, 0 }
+         };
+         cyber::kv(display, rows, 4);
+-        cyber::footer(display, hub_auto_walk ? "Удерж: пульт / стоп" : "Удерж: пульт хаба");
++        cyber::footer(display, hint);
+         return 1000;
+       } else {
+-        if (kHubSet) cyber::scene(display, "Сводка и", "пульт LoRa");
+-        else cyber::note(display, "НЕ ЗАДАН", "Задаётся при сборке");
+-        cyber::footer(display, "Уд открыть пульт");
++        cyber::scene(display, admin ? "Мой хаб" : "Репитер",
++                     admin ? "Управление" : role == ylgr::HubAccess::Guest ? "Гость" : "Без пульта");
++        cyber::footer(display, hint);
+       }
+ 
+     } else if (_page == HomePage::SYS) {
+@@ -1413,6 +1774,15 @@ public:
+       }
+       return 3000;
+ 
++    } else if (_page == HomePage::TOOLS) {
++      char last[18] = "--";
++      if (hub_has_data) fmtDur((millis() - hub_rx_time) / 1000UL, last, sizeof(last));
++      const cyber::KvRow rows[] = {
++        {"Узел", hubContact() ? hubName() : "Не выбран", 0},
++        {"Ответ", last, 0}, {"Профиль", mowAllOk() ? "MOW OK" : "Проверить", uint8_t(mowAllOk() ? 0 : 2)}
++      };
++      cyber::kv(display, rows, 3);
++      cyber::footer(display, "Уд инструменты");
+     } else if (_page == HomePage::MENU) {
+       static const char* kLedModes[3] = { "ВКЛ", "НОЧЬ", "ВЫКЛ" };
+       char v0[24], v1[24], v2[24];
+@@ -1423,7 +1793,7 @@ public:
+         { "PA / TX", v0, 0 },
+         { "LED ЛС", v1, 0 },
+         { "BLE", v2, 0 },
+-        { "СОФТ", "Ylgr by RudyWolf", 0 }
++        { "Режим", cyber::profileName(g_profile), 0 }
+       };
+       cyber::kv(display, rows, 4);
+       cyber::footer(display, "Удерж: открыть меню");
+@@ -1435,6 +1805,21 @@ public:
+   bool handleInput(char c) override {
+     // Universal Back / Home on double-click (KEY_PREV)
+     if (c == KEY_PREV || c == KEY_LEFT) {
++      if (_sub == SUB_MOW_INFO || _sub == SUB_HEARD || (_sub == SUB_PIN && _page == HomePage::TOOLS)) {
++        _sub = SUB_TOOLS;
++        return true;
++      }
++      if (_sub == SUB_MODE || (_page == HomePage::SYS && _sub == SUB_NONE)) {
++        menu_idx = _sub == SUB_MODE ? 12 : 11;
++        _page = HomePage::MENU;
++        _sub = SUB_MENU;
++        return true;
++      }
++      if (_sub == SUB_THREAD) {
++        refreshChannels(thread.slot);
++        _sub = SUB_CHANNELS;
++        return true;
++      }
+       if (_sub == SUB_QUICK_REPLY || _sub == SUB_TRACE || _sub == SUB_HUB_CLI) {
+         _sub = _reply_return_sub;
+         return true;
+@@ -1451,12 +1836,113 @@ public:
+         _sub = SUB_NONE;
+         return true;
+       }
+-      hub_auto_walk = false;
++      if (isCoverageWalkActive()) stopWalk();
+       _page = HomePage::FIRST;
+       return true;
+     }
+ 
++    if (_sub == SUB_MODE) {
++      if (c == KEY_NEXT || c == KEY_RIGHT) {
++        mode_idx = (mode_idx + 1) % ylgr::ProfileCount;
++      } else if (c == KEY_ENTER) {
++        const auto previous = g_profile;
++        g_profile = ylgr::profile(mode_idx);
++        if (g_profile != previous && !wolfScrSave()) {
++          g_profile = previous;
++          _task->showAlert("Ошибка сохранения", 1500);
++          return true;
++        }
++        _task->setProfileBle(g_profile == ylgr::Phone);
++        contacts_sampled = false;
++        _page = HomePage::FIRST;
++        _sub = SUB_NONE;
++        _task->showAlert(cyber::profileName(g_profile), 950);
++      }
++      return true;
++    }
++    if (_sub == SUB_MOW_INFO) {
++      if (c == KEY_NEXT || c == KEY_RIGHT) mow_info_page ^= 1;
++      else if (c == KEY_ENTER) { _page = HomePage::SYS; _sys_view = 1; _sub = SUB_NONE; }
++      return true;
++    }
++    if (_sub == SUB_TOOLS) {
++      if (c == KEY_NEXT || c == KEY_RIGHT) tool_idx = (tool_idx + 1) % cyber::kToolCount;
++      else if (c == KEY_ENTER) {
++        switch (tool_idx) {
++          case 0: openHub(); break;
++          case 1: openPinPicker(); break;
++          case 2: toggleWalk(); break;
++          case 3:
++#if UI_DISCOVER_SCREEN
++            _sub = SUB_DISCOVER;
++            sendDiscoverRequest();
++#else
++            _task->showAlert("Поиск недоступен", 1000);
++#endif
++            break;
++          case 4: openHeard(); break;
++          case 5: _task->showAlert(the_mesh.advertFlood() ? "Маяк ушёл в сеть!" : "Ошибка маяка", 1200); break;
++          case 6: _confirm_return = SUB_TOOLS; _sub = SUB_SOS_CFG; break;
++          case 7: mow_info_page = 0; _sub = SUB_MOW_INFO; break;
++          default: _page = HomePage::FIRST; _sub = SUB_NONE; break;
++        }
++      }
++      return true;
++    }
++
+     // --- SUB-MODES ---
++    if (_sub == SUB_CHANNELS) {
++      if (c == KEY_NEXT || c == KEY_RIGHT) {
++        if (channel_count) channel_idx = (channel_idx + 1) % channel_count;
++        return true;
++      }
++      if (c == KEY_ENTER) {
++        ChannelDetails ch;
++        if (!channel_count || !the_mesh.getChannel(channel_slots[channel_idx], ch) ||
++            !shown_channel.channelMatches(channel_slots[channel_idx], channelBinding(ch))) {
++          _task->showAlert(channel_count ? "Канал изменён" : "Нет каналов", 1400);
++          return true;
++        }
++        thread = shown_channel;
++        thread_post = -1;
++        thread_page = 0;
++        _sub = SUB_THREAD;
++        return true;
++      }
++      return false;
++    }
++    if (_sub == SUB_THREAD) {
++      ChannelDetails ch;
++      if (!currentThread(ch)) {
++        _task->showAlert("Канал изменён", 1400);
++        return true;
++      }
++      if (c == KEY_NEXT || c == KEY_RIGHT) {
++        uint8_t ids[History::Capacity];
++        const int count = history.find(thread.slot, thread.binding, ids);
++        if (count && thread_post >= 0) {
++          if (thread_page + 1 < thread_pages) ++thread_page;
++          else {
++            thread_page = 0;
++            for (int i = 0; i < count; ++i) {
++              if (ids[i] != thread_post) continue;
++              thread_post = ids[(i + 1) % count];
++              break;
++            }
++          }
++        }
++        return true;
++      }
++      if (c == KEY_ENTER) {
++        target = thread;
++        cyber::singleLine(target_name, sizeof(target_name), ch.name);
++        quick_idx = 0;
++        _reply_return_sub = SUB_THREAD;
++        _sub = SUB_QUICK_REPLY;
++        return true;
++      }
++      return false;
++    }
+     if (_sub == SUB_ARCHIVE) {
+       if (c == KEY_NEXT || c == KEY_RIGHT) {
+         if (archive_page + 1 < archive_total_pages) {
+@@ -1468,7 +1954,7 @@ public:
+         return true;
+       }
+       if (c == KEY_ENTER) {
+-        int idx = (archive_head - archive_offset + kArchiveMax) % kArchiveMax;
++        int idx = mailbox.index(archive_offset);
+         if (!selectArchivedReply(idx)) {
+           _task->showAlert("Проверь адресата", 1500);
+           return true;
+@@ -1488,7 +1974,7 @@ public:
+       }
+       if (c == KEY_ENTER) {
+         sendSelected(kQuickTemplates[quick_idx]);
+-        _sub = SUB_NONE;
++        _sub = _reply_return_sub == SUB_THREAD ? SUB_THREAD : SUB_NONE;
+         return true;
+       }
+       return false;
+@@ -1545,9 +2031,21 @@ public:
+       return false;
+     }
+ 
++    if (_sub == SUB_HEARD) {
++      if (c == KEY_ENTER) heard_cursor.enter(the_mesh.heardPackets());
++      else if (c == KEY_NEXT || c == KEY_RIGHT) heard_cursor.next(the_mesh.heardPackets());
++      else return false;
++      return true;
++    }
++
+     if (_sub == SUB_TRACE) {
+       if (c == KEY_ENTER) {
+-        startTraceFor(trace_target_prefix, 6, trace_target_name);
++        if (_reply_return_sub == SUB_HUB_MENU) {
++          ContactInfo* peer = hubContact();
++          if (peer && trace_target.matches(peer->id.pub_key))
++            startTraceFor(peer->id.pub_key, PUB_KEY_SIZE, hubName());
++          else hubMissingAlert();
++        } else startTraceFor(trace_target.key, trace_target.length, trace_target_name);
+         return true;
+       }
+       if (c == KEY_NEXT || c == KEY_RIGHT) {
+@@ -1557,9 +2055,23 @@ public:
+       return false;
+     }
+ 
++    if (_sub == SUB_PIN) {
++      if (c == KEY_NEXT || c == KEY_RIGHT) {
++        if (pin_count) pin_idx = (pin_idx + 1) % pin_count;
++        pin_drawn = false;
++      } else if (c == KEY_ENTER) applyPin();
++      return true;
++    }
++
+     if (_sub == SUB_HUB_MENU) {
++      const bool admin = hubAdmin();
++      if (menu_admin != admin) {
++        menu_admin = admin;
++        hub_menu_idx = 0;
++        return true;
++      }
+       if (c == KEY_NEXT || c == KEY_RIGHT) {
+-        hub_menu_idx = (hub_menu_idx + 1) % kHubMenuItems;
++        hub_menu_idx = (hub_menu_idx + 1) % (menu_admin ? kHubMenuItems : 4);
+         return true;
+       }
+       if (c == KEY_ENTER) {
+@@ -1567,31 +2079,14 @@ public:
+           _sub = SUB_NONE;
+           if (!sendHubPing()) hubMissingAlert();
+         } else if (hub_menu_idx == 1) {
+-          _sub = SUB_NONE;
+-          if (hub_auto_walk) {
+-            hub_auto_walk = false;
+-            _task->showAlert("Тест покр.: СТОП", 900);
+-          } else if (!kHubSet) {
+-            hubMissingAlert();
+-          } else {
+-            hub_auto_walk = true;
+-            walk_sent = 0;
+-            walk_ok = 0;
+-            walk_min_rssi = 0;
+-            walk_max_rssi = -150;
+-            hub_last_auto_ms = millis();
+-            hub_walk_start_ms = hub_last_auto_ms;
+-            if (sendHubPing()) {
+-              _task->showAlert("Тест покр.: 15с ВКЛ", 1000);
+-            } else {
+-              hub_auto_walk = false;
+-              hubMissingAlert();
+-            }
+-          }
++          toggleWalk();
+         } else if (hub_menu_idx == 2) {
+           _reply_return_sub = SUB_HUB_MENU;
+-          if (kHubSet) startTraceFor(kHubPubPrefix, 6, hubName());
++          ContactInfo* peer = hubContact();
++          if (peer) startTraceFor(peer->id.pub_key, PUB_KEY_SIZE, hubName());
+           else hubMissingAlert();
++        } else if (!menu_admin) {
++          _sub = SUB_NONE;
+         } else if (hub_menu_idx == 3) {
+           sendHubRemoteCmd("get wifi.status", "Wi-Fi Хаба");
+         } else if (hub_menu_idx == 4) {
+@@ -1677,26 +2172,35 @@ public:
+           _task->manualBleToggle();
+           _task->showAlert(_task->isBluetoothEnabled() ? "BLE: ВКЛ" : "BLE: ВЫКЛ", 900);
+         } else if (menu_idx == 6) {
++          _confirm_return = SUB_MENU;
+           _sub = SUB_SOS_CFG;
+         } else if (menu_idx == 7) {
+           wolfScrLoad();
++          const uint8_t before = g_scr_idx;
+           g_scr_idx = (g_scr_idx + 1) % 5;
+-          wolfScrSave();
++          if (!wolfScrSave()) { g_scr_idx = before; _task->showAlert("Не сохранено", 1500); return true; }
+           static char scr_alert[24];
+           snprintf(scr_alert, sizeof(scr_alert), "Экран: %u сек", (unsigned)kScrSecs[g_scr_idx]);
+           _task->showAlert(scr_alert, 900);
+         } else if (menu_idx == 8) {
+           wolfScrLoad();
+           g_scr_usb_on = g_scr_usb_on ? 0 : 1;
+-          wolfScrSave();
++          if (!wolfScrSave()) { g_scr_usb_on ^= 1; _task->showAlert("Не сохранено", 1500); return true; }
+           _task->showAlert(g_scr_usb_on ? "USB: экран всегда" : "USB: экран гаснет", 900);
+         } else if (menu_idx == 9) {
+           wolfScrLoad();
+           g_ble_win_on = g_ble_win_on ? 0 : 1;
+-          wolfScrSave();
++          if (!wolfScrSave()) { g_ble_win_on ^= 1; _task->showAlert("Не сохранено", 1500); return true; }
+           _task->showAlert(g_ble_win_on ? "BLE окно: ВКЛ" : "BLE окно: ВЫКЛ", 900);
+         } else if (menu_idx == 10) {
+           _sub = SUB_SHUTDOWN_CFG;
++        } else if (menu_idx == 11) {
++          _sub = SUB_NONE;
++          _page = HomePage::SYS;
++          _sys_view = 0;
++        } else if (menu_idx == 12) {
++          mode_idx = g_profile;
++          _sub = SUB_MODE;
+         } else {
+           _sub = SUB_NONE;
+           _page = HomePage::FIRST;
+@@ -1719,7 +2223,7 @@ public:
+           if (d.name[0]) StrHelper::strncpy(nm, d.name, sizeof(nm));
+           else mesh::Utils::toHex(nm, d.pubkey_prefix, 4);
+           _reply_return_sub = SUB_DISCOVER;
+-          startTraceFor(d.pubkey_prefix, 6, nm);
++          startTraceFor(d.pubkey_prefix, ylgr::TraceTarget::DiscoveryBytes, nm);
+         } else if (millis() > discovery_req_time + 4000) {
+           sendDiscoverRequest();
+         }
+@@ -1765,7 +2269,7 @@ public:
+         return true;
+       }
+       if (c == KEY_NEXT || c == KEY_RIGHT) {
+-        _sub = SUB_MENU;
++        _sub = _confirm_return;
+         return true;
+       }
+       return false;
+@@ -1783,37 +2287,42 @@ public:
+       return false;
+     }
+ 
+-    // --- TOP-LEVEL 6-SCREEN CAROUSEL ---
++    // Seven pages per scenario. The hub and diagnostics are reached from tools/settings.
+     if (c == KEY_NEXT || c == KEY_RIGHT) {
+-      if (_page == HomePage::HUB) hub_auto_walk = false;
+-      _page = (_page + 1) % HomePage::Count;
++      if (isCoverageWalkActive()) stopWalk();
++      _page = ylgr::nextPage(g_profile, _page);
+       return true;
+     }
+ 
+     if (c == KEY_ENTER) {
+       if (_page == HomePage::FIRST) {
+-        if (archive_count > 0 && (_task->getPersonalUnread() > 0 || reaction.readIntent(millis()))) {
+-          _task->clearPersonalUnread();
+-          _page = HomePage::INBOX;
+-          _sub = SUB_ARCHIVE;
+-          archive_offset = 0;
+-          archive_page = 0;
+-        } else {
+-          refreshContactsList();
+-          if (ui_contacts_count > 0) {
++        const bool reading = archive_count > 0 && (_task->getPersonalUnread() > 0 || reaction.readIntent(millis()));
++        switch (ylgr::shortcut(g_profile, reading, hubContact() != nullptr)) {
++          case ylgr::Shortcut::Read: openInbox(); break;
++          case ylgr::Shortcut::Pin: openPinPicker(); break;
++          case ylgr::Shortcut::Hub: openHub(); break;
++          case ylgr::Shortcut::Walk: toggleWalk(); break;
++          case ylgr::Shortcut::Contacts:
++            refreshContactsList();
+             _page = HomePage::CONTACTS;
+-            _sub = SUB_CONTACTS;
+-          } else {
+-            _task->showAlert(the_mesh.advertFlood() ? "Маяк ушёл в сеть!" : "Ошибка маяка..", 1000);
+-          }
++            if (ui_contacts_count) { contact_idx = 0; _sub = SUB_CONTACTS; }
++            break;
+         }
+         return true;
+       }
++      if (_page == HomePage::TOOLS) {
++        tool_idx = 0;
++        _sub = SUB_TOOLS;
++        return true;
++      }
++      if (_page == HomePage::CHANNELS) {
++        refreshChannels();
++        _sub = SUB_CHANNELS;
++        return true;
++      }
+       if (_page == HomePage::INBOX) {
+         if (archive_count > 0) {
+-          _sub = SUB_ARCHIVE;
+-          archive_offset = 0;
+-          archive_page = 0;
++          openInbox();
+         } else {
+           refreshContactsList();
+           if (ui_contacts_count > 0) {
+@@ -1828,7 +2337,7 @@ public:
+         if (ui_contacts_count > 0) {
+           _sub = SUB_CONTACTS;
+         } else {
+-          _task->showAlert(the_mesh.advertFlood() ? "Маяк ушёл в сеть!" : "Ошибка маяка..", 1000);
++          openPinPicker();
+         }
+         return true;
+       }
+@@ -1836,10 +2345,15 @@ public:
+ #if UI_DISCOVER_SCREEN
+         _sub = SUB_DISCOVER;
+         sendDiscoverRequest();
++#else
++        openHeard();
+ #endif
+         return true;
+       }
+       if (_page == HomePage::HUB) {
++        if (walk.active) { stopWalk(); return true; }
++        if (!hubContact()) { openPinPicker(); return true; }
++        menu_admin = hubAdmin();
+         hub_menu_idx = 0;
+         _sub = SUB_HUB_MENU;
+         return true;
+@@ -1900,6 +2414,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
+ 
+   splash = new SplashScreen(this);
+   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
++  setProfileBle(g_profile == ylgr::Phone);
+   msg_preview = nullptr;
+   setCurrScreen(splash);
+ }
+@@ -1959,7 +2474,6 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
+   if (!(txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)) return;
+ 
+   uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+-  _dm_unread++;
+   if (home) {
+     ((HomeScreen *)home)->addPersonalMsg(true, from.id.pub_key, 0, path_len, from.name, text);
+   }
+@@ -1973,18 +2487,17 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
+ }
+ 
+ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) {
+-  // Strictly ignore all public/group channel chatter UNLESS it explicitly @tags our node name!
++  const int found_ch = the_mesh.findChannelIdx(channel_details.channel);
++  if (found_ch < 0 || !channel_details.name[0] || !text) return;
++  const uint8_t ch_idx = (uint8_t)found_ch;
++  if (home) static_cast<HomeScreen*>(home)->addChannelPost(ch_idx, channel_details, text);
++  // Ordinary traffic stays in RAM with no screen, LED, sound or BLE wake.
+   const char* my_name = _node_prefs ? _node_prefs->node_name : nullptr;
+   if (!isPersonalChannelMention(text, my_name)) {
+     return;
+   }
+ 
+   uint8_t path_len = pkt->isRouteFlood() ? pkt->path_len : 0xFF;
+-  int found_ch = the_mesh.findChannelIdx(channel_details.channel);
+-  if (found_ch < 0) return;
+-  uint8_t ch_idx = (uint8_t)found_ch;
+-
+-  _tag_unread++;
+   if (home) {
+     ((HomeScreen *)home)->addPersonalMsg(false, nullptr, ch_idx, path_len, channel_details.name, text, &channel_details);
+   }
+@@ -1998,12 +2511,8 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
+ }
+ 
+ void UITask::onQueueSizeChanged(int msgcount) {
++  // Companion sync is independent of which records were opened on this pager.
+   _msgcount = msgcount;
+-  if (msgcount == 0) {
+-    // Phone synced all messages over BLE -> clear unread badge on pager too
+-    clearPersonalUnread();
+-    _next_refresh = 0;
+-  }
+ }
+ 
+ void UITask::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) {
+@@ -2013,8 +2522,8 @@ void UITask::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
+   (void)path;
+ }
+ 
+-void UITask::onContactPathUpdated(const ContactInfo &contact) {
+-  if (home && ((HomeScreen *)home)->handlePathDiscovered(contact)) {
++void UITask::onProbePath(const ContactInfo &contact, uint32_t tag) {
++  if (home && ((HomeScreen *)home)->handlePathDiscovered(contact, tag)) {
+     _next_refresh = 0;
+   }
+ }
+@@ -2138,6 +2647,7 @@ void UITask::setCurrScreen(UIScreen* c) {
+ }
+ 
+ void UITask::shutdown(bool restart) {
++  if (home) static_cast<HomeScreen*>(home)->flushArchive(true);
+   the_mesh.flushDirtyContacts();
+ #ifdef PIN_BUZZER
+   buzzer.shutdown();
+@@ -2191,8 +2701,8 @@ void UITask::loop() {
+   }
+ #elif defined(PIN_USER_BTN)
+   int ev = user_btn.check();
+-  // A press begun under a full-screen SOS notice cannot submit a hidden action.
+-  if (_sosOverlay && (ev != BUTTON_EVENT_NONE || user_btn.isPressed())) {
++  // Swallow the entire press if a notice obscures the selected action.
++  if (_inputOverlay && (ev != BUTTON_EVENT_NONE || user_btn.isPressed())) {
+     user_btn.cancelClick();
+     ev = BUTTON_EVENT_NONE;
+   }
+@@ -2256,7 +2766,7 @@ void UITask::loop() {
+ #endif
+ 
+   if (c != 0 && curr) {
+-    if (!_sosOverlay) curr->handleInput(c);
++    if (!_inputOverlay) curr->handleInput(c);
+     if (home) static_cast<HomeScreen*>(home)->cancelReaction();
+     _auto_off = millis() + wolfAutoOffMs();
+     _next_refresh = 0;
+@@ -2335,9 +2845,9 @@ void UITask::loop() {
+       int delay_millis = curr->render(*_display);
+       // Keep confirmation text and the real action visible together.
+       const bool dialog = curr == home && static_cast<HomeScreen*>(home)->confirming();
+-      _sosOverlay = false;
++      _inputOverlay = false;
+       if (_alert_expiry && (int32_t)(_alert_expiry - millis()) > 0 && (!dialog || _sosAlert)) {
+-        _sosOverlay = _sosAlert;
++        _inputOverlay = true;
+         cyber::alert(*_display, _alert);
+         _next_refresh = _alert_expiry;
+       } else {
+@@ -2353,7 +2863,7 @@ void UITask::loop() {
+     }
+     if ((int32_t)(millis() - _auto_off) >= 0) {
+       if (home) static_cast<HomeScreen*>(home)->cancelReaction();
+-      _sosOverlay = false;
++      _inputOverlay = false;
+       _display->turnOff();
+     }
+ #endif
+@@ -2417,16 +2927,18 @@ void UITask::updateDayNightContrast() {
+ 
+ // Menu toggle: restart the auto-sleep timer on enable, drop the auto-sleep/window state on disable
+ void UITask::manualBleToggle() {
+-  if (isBluetoothEnabled()) {
+-    disableBluetooth();
+-    ble_auto_slept = false;
+-    ble_win_open = false;
+-  } else {
+-    enableBluetooth();
+-    last_ble_activity_ms = millis();
+-    ble_auto_slept = false;
+-    ble_win_open = false;
+-  }
++  setProfileBle(!isBluetoothEnabled());
++}
++
++void UITask::setProfileBle(bool enabled) {
++  // Reset both timers even if the radio is already in the requested state.
++  ble_auto_slept = false;
++  ble_win_open = false;
++  ble_win_until_ms = ble_win_next_ms = 0;
++  last_ble_activity_ms = millis();
++  if (enabled == isBluetoothEnabled()) return;
++  if (enabled) enableBluetooth();
++  else disableBluetooth();
+ }
+ 
+ void UITask::wakeBleIfAutoSlept() {
+diff --git a/examples/companion_radio/ui-new/UITask.h b/examples/companion_radio/ui-new/UITask.h
+index 07a69155..a8b95bd3 100644
+--- a/examples/companion_radio/ui-new/UITask.h
++++ b/examples/companion_radio/ui-new/UITask.h
+@@ -59,7 +59,7 @@ class UITask : public AbstractUITask {
+   NodePrefs* _node_prefs;
+   char _alert[80];
+   unsigned long _alert_expiry = 0;
+-  bool _sosAlert = false, _sosOverlay = false;
++  bool _sosAlert = false, _inputOverlay = false;
+   void incomingNotice(const char* label, bool mention);
+   int _msgcount;
+   int _dm_unread = 0;
+@@ -112,13 +112,15 @@ public:
+   int  getPersonalUnread() const { return _dm_unread + _tag_unread; }
+   int  getDmUnread() const { return _dm_unread; }
+   int  getTagUnread() const { return _tag_unread; }
+-  void clearPersonalUnread() { _dm_unread = 0; _tag_unread = 0; }
++  void setPersonalUnread(int dm, int tags) { _dm_unread = dm; _tag_unread = tags; }
++  bool messageVisible() const { return !_alert_expiry || (int32_t)(_alert_expiry - millis()) <= 0; }
+   bool isLedAllowedNow() const;
+   bool hasDisplay() const { return _display != NULL; }
+   NodePrefs* prefs() const { return _node_prefs; }
+   bool isDisplayOn() const { return _display != NULL && _display->isOn(); }
+   void onWakeFromLightSleepButton();
+   void manualBleToggle();
++  void setProfileBle(bool enabled);
+   bool phoneLinked() const { return _interfaceManager->isBluetoothConnected(); }
+   const char* bleLabel() const {
+     if (phoneLinked()) return "СВЯЗЬ";
+@@ -145,7 +147,7 @@ public:
+   void onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) override;
+   void onQueueSizeChanged(int offline_queue_size) override;
+   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
+-  void onContactPathUpdated(const ContactInfo &contact) override;
++  void onProbePath(const ContactInfo &contact, uint32_t tag) override;
+   void onControlDataRecv(const mesh::Packet* pkt) override;
+   bool consumeHubCli(const ContactInfo& from, const char* text) override;
+   void onACKRecv(uint32_t ack_crc) override;
+diff --git a/test/test_ylgr_air/test_main.cpp b/test/test_ylgr_air/test_main.cpp
+new file mode 100644
+index 00000000..33fd0115
+--- /dev/null
++++ b/test/test_ylgr_air/test_main.cpp
+@@ -0,0 +1,123 @@
++#include <gtest/gtest.h>
++#include "../../examples/companion_radio/YlgrAir.h"
++#include "../../examples/companion_radio/YlgrTrace.h"
++
++TEST(YlgrAir, MowAndTransportKeepOnlyEnvelopeMetadata) {
++  YlgrAir air;
++  uint8_t flood[] = {(PAYLOAD_TYPE_GRP_TXT << PH_TYPE_SHIFT) | ROUTE_TYPE_FLOOD,
++                     0x42, 0x12, 0x34, 0x56, 0x78, 0x01};
++  EXPECT_EQ(nullptr, air.get());
++  ASSERT_TRUE(air.push(flood, sizeof(flood), -1.25f, -105.5f, UINT32_MAX - 900));
++  memset(flood, 0, sizeof(flood));
++  const auto* r = air.get();
++  EXPECT_FALSE(r->direct());
++  EXPECT_EQ(2, r->hops);
++  EXPECT_EQ(2, r->hashBytes);
++  EXPECT_STREQ("GROUP", r->name());
++  EXPECT_FLOAT_EQ(-1.25f, r->snr);
++  EXPECT_FLOAT_EQ(-105.5f, r->rssi);
++  EXPECT_EQ(1U, r->age(100));
++  uint8_t scoped[] = {ROUTE_TYPE_TRANSPORT_FLOOD, 0xFF, 0, 0, 0, 0x81, 1, 2, 3, 4};
++  ASSERT_TRUE(air.push(scoped, sizeof(scoped), 4, -93, 0));
++  EXPECT_EQ(1, air.get()->hops);
++  EXPECT_EQ(3, air.get()->hashBytes);
++  scoped[0] = ROUTE_TYPE_TRANSPORT_DIRECT;
++  ASSERT_TRUE(air.push(scoped, sizeof(scoped), 1, -104, 2));
++  EXPECT_TRUE(air.get()->direct());
++  EXPECT_EQ(0, air.get()->hops);
++  EXPECT_EQ(0, air.get()->hashBytes);
++  const uint8_t direct[] = {ROUTE_TYPE_DIRECT, 1, 7, 8};
++  ASSERT_TRUE(air.push(direct, sizeof(direct), 1, -100, 4));
++  EXPECT_TRUE(air.get()->direct());
++  EXPECT_EQ(0, air.get()->hops);
++}
++
++TEST(YlgrAir, DiscardInvalidEnvelopesBeforeInsertion) {
++  YlgrAir air;
++  uint8_t raw[MAX_TRANS_UNIT] = {ROUTE_TYPE_TRANSPORT_FLOOD, 0, 0, 0, 0, 0x42};
++  EXPECT_FALSE(air.push(nullptr, 20, 0, 0, 0));
++  for (int n = -1; n <= 10; ++n) EXPECT_FALSE(air.push(raw, n, 0, 0, 0));
++  raw[0] = ROUTE_TYPE_FLOOD | (PAYLOAD_VER_2 << PH_VER_SHIFT);
++  EXPECT_FALSE(air.push(raw, 4, 0, 0, 0));
++  raw[0] = ROUTE_TYPE_FLOOD;
++  raw[1] = 0xc0;
++  EXPECT_FALSE(air.push(raw, 4, 0, 0, 0));
++  raw[1] = 0x61;  // 33 two-byte hashes
++  EXPECT_FALSE(air.push(raw, 69, 0, 0, 0));
++  raw[1] = 0x60;  // 32 two-byte hashes
++  EXPECT_FALSE(air.push(raw, 66 + MAX_PACKET_PAYLOAD + 1, 0, 0, 0));
++  EXPECT_EQ(0, air.size());
++  ASSERT_TRUE(air.push(raw, 66 + MAX_PACKET_PAYLOAD, 0, 0, 0));
++  EXPECT_EQ(32, air.get()->hops);
++}
++
++TEST(YlgrAir, CursorFollowsSelectionUntilRingOverwritesIt) {
++  YlgrAir air;
++  YlgrAir::Cursor cursor;
++  cursor.open(air);
++  cursor.next(air);
++  cursor.enter(air);
++  EXPECT_FALSE(cursor.details);
++  const uint8_t raw[] = {ROUTE_TYPE_FLOOD, 0, 1};
++  for (unsigned i = 1; i <= 32; ++i) air.push(raw, sizeof(raw), 0, -93, i);
++  cursor.open(air);
++  cursor.next(air);
++  cursor.enter(air);
++  EXPECT_TRUE(cursor.details);
++  air.push(raw, sizeof(raw), 0, -93, 33);
++  EXPECT_EQ(32, air.size());
++  EXPECT_EQ(33U, air.get()->at);
++  EXPECT_EQ(2U, air.get(31)->at);
++  EXPECT_EQ(nullptr, air.get(32));
++  EXPECT_EQ(31U, air.get(cursor.index(air))->at);
++  for (int i = 0; i < 30; ++i) cursor.next(air);
++  EXPECT_EQ(0, cursor.index(air));
++  for (unsigned i = 34; i <= 65; ++i) air.push(raw, sizeof(raw), 0, -93, i);
++  EXPECT_EQ(65U, air.get(cursor.index(air))->at);
++  cursor.enter(air);
++  EXPECT_FALSE(cursor.details);
++}
++
++TEST(YlgrAir, TraceRetryKeepsContactIdentityAndDiscoveryWidth) {
++  ylgr::TraceTarget t;
++  uint8_t original[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 7, 8};
++  uint8_t replacement[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 7, 8};
++  replacement[PUB_KEY_SIZE-1] = 9;
++  ASSERT_TRUE(t.select(original, sizeof(original)));
++  ASSERT_TRUE(t.select(t.key, t.length));
++  EXPECT_EQ(PUB_KEY_SIZE, t.length);
++  EXPECT_TRUE(t.canSend(original));
++  EXPECT_FALSE(t.matches(replacement));
++  EXPECT_FALSE(t.canSend(replacement));
++  EXPECT_FALSE(t.canSend(nullptr));
++  ASSERT_TRUE(t.select(original, 8));
++  ASSERT_TRUE(t.select(t.key, t.length));
++  EXPECT_EQ(8, t.length);
++  EXPECT_TRUE(t.canSend(nullptr));
++  EXPECT_TRUE(t.matches(original));
++  replacement[7] = 0;
++  EXPECT_FALSE(t.matches(replacement));
++  EXPECT_FALSE(t.select(original, 6));
++  EXPECT_FALSE(t.canSend(nullptr));
++  EXPECT_FALSE(t.canSend(original));
++}
++
++TEST(YlgrAir, TraceReversesWholeHashesAndRejectsUnsupportedRoutes) {
++  uint8_t out[MAX_PATH_SIZE] = {};
++  const uint8_t path[] = {0xAB, 0xCD, 0x12, 0x34};
++  const uint8_t target[] = {0xEF, 0x56};
++  const uint8_t expected[] = {0xAB, 0xCD, 0x12, 0x34, 0xEF, 0x56, 0x12, 0x34, 0xAB, 0xCD};
++  ASSERT_EQ(sizeof(expected), ylgr::traceRoundTrip(out, path, 0x42, target));
++  EXPECT_EQ(0, memcmp(expected, out, sizeof(expected)));
++  ASSERT_EQ(4, ylgr::traceRoundTrip(out, path, 0x02, nullptr));
++  EXPECT_EQ(0xCD, out[2]);
++  EXPECT_EQ(0xAB, out[3]);
++  EXPECT_EQ(0, ylgr::traceRoundTrip(out, path, 0x81, target));
++  EXPECT_EQ(0, ylgr::traceRoundTrip(out, path, 0xFF, target));
++  EXPECT_EQ(0, ylgr::traceRoundTrip(out, path, 0x49, target));
++}
++
++int main(int argc, char** argv) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/test/test_ylgr_hub/test_ylgr_hub.cpp b/test/test_ylgr_hub/test_ylgr_hub.cpp
+new file mode 100644
+index 00000000..c3c1844d
+--- /dev/null
++++ b/test/test_ylgr_hub/test_ylgr_hub.cpp
+@@ -0,0 +1,139 @@
++#include <gtest/gtest.h>
++#include "../../examples/companion_radio/YlgrHub.h"
++#include "../../examples/companion_radio/YlgrPendingRequest.h"
++
++namespace {
++using namespace ylgr;
++const uint8_t hub[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 7};
++const uint8_t other[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 8};
++const uint8_t admin[13] = {1, 0, 0, 0, 0, 0, 1, 3, 2, 3, 4, 5, 8};
++
++TEST(YlgrHub, BuildAndExplicitNoneAreDifferentAcrossBoots) {
++  HubPin saved, loaded;
++  uint8_t bytes[HubPin::Size];
++  EXPECT_EQ(HubPin::Build, saved.mode);
++  for (auto mode : {HubPin::Selected, HubPin::None, HubPin::Build}) {
++    saved.mode = mode;
++    saved.key = {};
++    if (mode == HubPin::Selected) memcpy(saved.key.id, hub, PUB_KEY_SIZE);
++    saved.encode(bytes);
++    ASSERT_TRUE(loaded.decode(bytes, sizeof(bytes)));
++    EXPECT_EQ(mode, loaded.mode);
++    EXPECT_EQ(mode == HubPin::Selected, loaded.key.matches(hub));
++    EXPECT_FALSE(loaded.key.matches(other));
++  }
++}
++
++TEST(YlgrHub, CorruptPinDoesNotSelectTheDefaultOrAnotherContact) {
++  HubPin pin;
++  uint8_t bytes[HubPin::Size];
++  pin.mode = HubPin::Selected;
++  pin.encode(bytes);
++  EXPECT_FALSE(pin.decode(bytes, sizeof(bytes))); // zero identity
++  pin.mode = HubPin::Selected;
++  memcpy(pin.key.id, hub, PUB_KEY_SIZE);
++  pin.encode(bytes);
++  EXPECT_FALSE(pin.decode(bytes, sizeof(bytes) - 1));
++  for (auto& b : bytes) {
++    b ^= 1;
++    EXPECT_FALSE(pin.decode(bytes, sizeof(bytes)));
++    EXPECT_EQ(HubPin::None, pin.mode);
++    EXPECT_FALSE(pin.key.present());
++    b ^= 1;
++  }
++}
++
++TEST(YlgrHub, AdminOnlyForMatchingConfirmedLoginUntilLogoutOrRetry) {
++  HubAccess access;
++  YlgrPendingRequest request;
++  using P = YlgrPendingRequest;
++  auto receive = [&](const uint8_t* key, const uint8_t* data, uint8_t len, uint32_t now) {
++    if (request.take(key, 1, data, len, now) == P::Login) access.matched(key, data, len);
++  };
++  EXPECT_EQ(HubAccess::Unknown, access.forPeer(hub));
++  access.begin(hub);
++  request.begin(P::Login, hub, 0, 1, 100);
++  receive(other, admin, sizeof(admin), 10);
++  receive(hub, admin, 8, 20);
++  EXPECT_EQ(HubAccess::Unknown, access.forPeer(hub));
++  receive(hub, admin, sizeof(admin), 30);
++  EXPECT_EQ(HubAccess::Admin, access.forPeer(hub));
++  EXPECT_EQ(HubAccess::Unknown, access.forPeer(other));
++  access.begin(hub);
++  request.begin(P::Login, hub, 0, 100, 100);
++  receive(hub, admin, sizeof(admin), 200);
++  EXPECT_EQ(HubAccess::Unknown, access.forPeer(hub));
++  access.begin(hub);
++  request.begin(P::Login, hub, 0, 201, 100);
++  access.revoke(hub);
++  receive(hub, admin, sizeof(admin), 210);
++  EXPECT_EQ(HubAccess::Unknown, access.forPeer(hub));
++}
++
++TEST(YlgrHub, GuestLegacyAndInconsistentPermissionsCannotUseCLI) {
++  HubAccess access;
++  uint8_t guest[13] = {};
++  const uint8_t legacy[6] = {0, 0, 0, 0, 'O', 'K'};
++  access.begin(hub);
++  access.matched(hub, guest, sizeof(guest));
++  EXPECT_EQ(HubAccess::Guest, access.forPeer(hub));
++  guest[6] = 1;
++  access.begin(hub);
++  access.matched(hub, guest, sizeof(guest));
++  EXPECT_NE(HubAccess::Admin, access.forPeer(hub));
++  access.begin(hub);
++  access.matched(hub, legacy, sizeof(legacy));
++  EXPECT_NE(HubAccess::Admin, access.forPeer(hub));
++}
++
++TEST(YlgrHub, CoverageUsesOnlyLocalSamplesAndFreezesAfterStop) {
++  CoverageWalk walk;
++  walk.begin(0);
++  walk.sentAt(0);
++  walk.reply(5, CoverageWalk::localRSSI(0));
++  EXPECT_EQ(1, walk.replies);
++  EXPECT_EQ(0, walk.weakest);
++  EXPECT_EQ(0, CoverageWalk::localRSSI(-999));
++  EXPECT_EQ(0, CoverageWalk::localRSSI(1));
++  for (int i = 1; i < 3; ++i) {
++    walk.sentAt(15000*i);
++    walk.reply(15000*i + 10, CoverageWalk::localRSSI(-85 - 5*i));
++  }
++  walk.sentAt(45000);
++  walk.stop(true);
++  walk.reply(45100, -60);
++  EXPECT_TRUE(walk.interrupted);
++  EXPECT_EQ(4, walk.sent);
++  EXPECT_EQ(3, walk.replies);
++  EXPECT_EQ(-95, walk.weakest);
++  EXPECT_EQ(-90, walk.strongest);
++  EXPECT_FALSE(walk.due(60000));
++}
++
++TEST(YlgrHub, IntervalAndHardDeadlineSurviveClockWrap) {
++  CoverageWalk walk;
++  const uint32_t start = UINT32_MAX - 10000;
++  walk.begin(start);
++  walk.sentAt(start);
++  EXPECT_FALSE(walk.due(start + 14999));
++  for (unsigned i = 1; i < 120; ++i) {
++    const uint32_t now = start + i*15000;
++    ASSERT_TRUE(walk.due(now));
++    walk.sentAt(now);
++  }
++  EXPECT_FALSE(walk.due(start + 1800000));
++  EXPECT_TRUE(walk.expired(start + 1800000));
++  walk.reply(start + 1800000, -85);
++  walk.stop(false);
++  EXPECT_EQ(120, walk.sent);
++  EXPECT_EQ(0, walk.replies);
++  walk.begin(42);
++  EXPECT_EQ(0, walk.sent);
++  EXPECT_FALSE(walk.interrupted);
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/test/test_ylgr_mail/test_mail.cpp b/test/test_ylgr_mail/test_mail.cpp
+new file mode 100644
+index 00000000..8e56d60b
+--- /dev/null
++++ b/test/test_ylgr_mail/test_mail.cpp
+@@ -0,0 +1,240 @@
++#include <gtest/gtest.h>
++#include <vector>
++#include <map>
++#include <string>
++#include "../../examples/companion_radio/YlgrMail.h"
++
++namespace {
++using Mail = ylgr::MailArchive<200>;
++static_assert(sizeof(Mail::Entry) == 288 && sizeof(Mail::Header) == 12, "Legacy inbox layout");
++
++struct MemoryFile {
++  std::vector<uint8_t> bytes;
++  explicit operator bool() const { return true; }
++  size_t cursor = 0;
++  size_t available() const { return bytes.size() - cursor; }
++  size_t read(uint8_t* out, size_t n) {
++    if (available() < n) return 0;
++    memcpy(out, bytes.data() + cursor, n);
++    cursor += n;
++    return n;
++  }
++  size_t write(const uint8_t* src, size_t n) {
++    bytes.insert(bytes.end(), src, src + n);
++    return n;
++  }
++  template<class T> void append(const T& item) { write((const uint8_t*)&item, sizeof(item)); }
++};
++
++struct MemoryFS {
++  std::map<std::string, MemoryFile> files;
++  bool exists(const char* name) const { return files.count(name) != 0; }
++  MemoryFile open(const char* name, const char* mode) {
++    EXPECT_STREQ("r", mode);
++    return files.at(name);
++  }
++};
++
++TEST(YlgrMail, OldRingWrapsAtSixteenEvenAfterExpansion) {
++  MemoryFile file;
++  file.append(Mail::Header{0x574F4C46, 1, 3, 0, sizeof(Mail::Entry)});
++  for (int i = 0; i < 16; ++i) {
++    Mail::Entry e{};
++    e.timestamp = i;
++    e.is_direct = true;
++    e.pub_prefix[0] = 7;
++    file.append(e);
++  }
++  Mail m;
++  ASSERT_TRUE(m.load(file));
++  ASSERT_EQ(3, m.count);
++  EXPECT_EQ(0u, m.entries[m.index(0)].timestamp);
++  EXPECT_EQ(15u, m.entries[m.index(1)].timestamp);
++  EXPECT_EQ(14u, m.entries[m.index(2)].timestamp);
++  EXPECT_EQ(7, m.entries[m.index(0)].pub_prefix[0]);
++  EXPECT_TRUE(m.replyAllowed(0));
++  EXPECT_FALSE(m.bindings[m.head].present());
++  EXPECT_EQ(0u, m.reads.bits);
++  m.push();
++  EXPECT_EQ(14u, m.entries[m.index(3)].timestamp);
++}
++
++TEST(YlgrMail, LegacyCompactWithOrWithoutBinding) {
++  MemoryFile file;
++  file.append(Mail::Header{0x574F4C46, 2, 1, 0, sizeof(Mail::Entry)});
++  Mail::Entry e{};
++  e.channel_idx = 39;
++  file.append(e);
++  Mail m;
++  ASSERT_TRUE(m.load(file));
++  EXPECT_FALSE(m.bindings[0].present());
++  file.append(uint32_t(0x59424931UL));
++  file.append(ylgr::Binding{{8}});
++  file.cursor = 0;
++  ASSERT_TRUE(m.load(file));
++  EXPECT_EQ(8, m.bindings[0].id[0]);
++  EXPECT_EQ(39, m.entries[0].channel_idx);
++  EXPECT_EQ(0u, m.reads.bits);
++}
++
++TEST(YlgrMail, LocalReadStateFollowsRecordsAndSurvivesReboot) {
++  Mail m;
++  for (int i = 1; i <= 33; ++i) {
++    int j = m.push();
++    m.entries[j].timestamp = i;
++    m.bindings[j].id[0] = i;
++  }
++  ASSERT_EQ(32, m.count);
++  ASSERT_TRUE(m.reads.open(0));
++  EXPECT_FALSE(m.reads.open(0));
++  EXPECT_TRUE(m.reads.open(31));
++  EXPECT_EQ(1, m.reads.first(m.count));
++  MemoryFile file;
++  ASSERT_TRUE(m.save(file));
++  EXPECT_EQ(m.savedSize(), file.bytes.size());
++  EXPECT_FALSE(m.reads.open(32));
++  Mail restored;
++  ASSERT_TRUE(restored.load(file));
++  EXPECT_EQ(0x7FFFFFFEu, restored.reads.bits);
++  for (int i = 0; i < restored.count; ++i) {
++    EXPECT_EQ(33 - i, restored.entries[restored.index(i)].timestamp);
++    EXPECT_EQ(33 - i, restored.bindings[restored.index(i)].id[0]);
++  }
++  restored.push();
++  EXPECT_EQ(0xFFFFFFFDu, restored.reads.bits);
++  file.bytes.pop_back();
++  file.cursor = 0;
++  Mail partial;
++  ASSERT_TRUE(partial.load(file));
++  EXPECT_EQ(32, partial.count);
++  EXPECT_FALSE(partial.replyAllowed(0));
++  EXPECT_FALSE(partial.replyAllowed(31));
++}
++
++TEST(YlgrMail, BrokenLegacyBindingsKeepTextButNeverFallBackToPrefix) {
++  MemoryFS fs;
++  auto& legacy = fs.files["/wolf_inbox.bin"];
++  legacy.append(Mail::Header{0x574F4C46, 2, 1, 0, sizeof(Mail::Entry)});
++  Mail::Entry e{};
++  e.is_direct = true;
++  e.pub_prefix[0] = 9;
++  strcpy(e.msg, "keep this");
++  legacy.append(e);
++  Mail clean;
++  clean.restore(fs);
++  EXPECT_TRUE(clean.replyAllowed(0));
++  legacy.append(uint32_t(0x59424931UL));
++  legacy.append(uint8_t(9));
++  const auto original = legacy.bytes;
++  Mail m;
++  m.restore(fs);
++  ASSERT_EQ(1, m.count);
++  EXPECT_STREQ("keep this", m.entries[m.head].msg);
++  EXPECT_FALSE(m.replyAllowed(0));
++  EXPECT_FALSE(m.bindings[m.head].present());
++  m.push();
++  ASSERT_TRUE(m.save(fs.files[Mail::path()]));
++  EXPECT_EQ(original, legacy.bytes);
++  Mail next;
++  next.restore(fs);
++  ASSERT_EQ(2, next.count);
++  EXPECT_TRUE(next.replyAllowed(0));
++  EXPECT_FALSE(next.replyAllowed(1));
++  EXPECT_STREQ("keep this", next.entries[next.index(1)].msg);
++}
++
++TEST(YlgrMail, CompleteSpareWinsOverTruncatedModernOrLegacyPrimary) {
++  MemoryFS fs;
++  Mail m;
++  m.push();
++  strcpy(m.entries[m.head].msg, "spare");
++  ASSERT_TRUE(m.save(fs.files[Mail::tempPath()]));
++  auto& primary = fs.files[Mail::path()];
++  primary = fs.files[Mail::tempPath()];
++  primary.bytes.resize(sizeof(Mail::Header) + sizeof(Mail::Entry));
++  Mail partial;
++  ASSERT_TRUE(partial.load(primary));
++  EXPECT_FALSE(partial.replyAllowed(0));
++  primary.cursor = 0;
++  Mail next;
++  next.restore(fs);
++  EXPECT_TRUE(next.staged);
++  EXPECT_TRUE(next.replyAllowed(0));
++  EXPECT_FALSE(next.recovered);
++  fs.files["/wolf_inbox.bin"] = primary;
++  fs.files["/wolf_inbox.tmp"] = fs.files[Mail::tempPath()];
++  fs.files.erase(Mail::path());
++  fs.files.erase(Mail::tempPath());
++  Mail legacy;
++  legacy.restore(fs);
++  EXPECT_FALSE(legacy.staged);
++  EXPECT_TRUE(legacy.replyAllowed(0));
++}
++
++TEST(YlgrMail, InvalidNewGenerationNeverOverwritesOrResurrectsLegacy) {
++  MemoryFS fs;
++  Mail old;
++  old.push();
++  ASSERT_TRUE(old.save(fs.files["/wolf_inbox.bin"]));
++  fs.files[Mail::tempPath()].append(uint8_t(0));
++  Mail broken;
++  broken.restore(fs);
++  EXPECT_EQ(0, broken.count);
++  EXPECT_TRUE(broken.writesBlocked);
++  broken.push();
++  EXPECT_FALSE(broken.save(fs.files[Mail::tempPath()]));
++  EXPECT_EQ(1u, fs.files[Mail::tempPath()].bytes.size());
++  EXPECT_FALSE(fs.exists(Mail::path()));
++  MemoryFS empty;
++  Mail fresh;
++  fresh.restore(empty);
++  EXPECT_FALSE(fresh.writesBlocked);
++}
++
++TEST(YlgrMail, WritesAreBoundedAcrossWrapAndFailure) {
++  ylgr::ArchiveWrites w;
++  uint32_t t = UINT32_MAX - 1000;
++  EXPECT_FALSE(w.due(t, true));
++  w.changed(true);
++  EXPECT_TRUE(w.due(t, false));
++  w.finish(t, true);
++  w.changed(false);
++  EXPECT_FALSE(w.due(t + 59999, false));
++  EXPECT_TRUE(w.due(t + 60000, false));
++  EXPECT_TRUE(w.due(t, true));
++  w.changed(true);
++  EXPECT_FALSE(w.due(t + 14999, false));
++  EXPECT_TRUE(w.due(t + 15000, false));
++  w.finish(t + 15000, false);
++  EXPECT_FALSE(w.due(t + 15001, false));
++  EXPECT_TRUE(w.due(t + 30000, false));
++}
++
++TEST(YlgrMail, SharedHistoryChecksSlotAndIdentityAndOnlyMarksViewedItem) {
++  ylgr::ChannelHistory<12> h;
++  ylgr::Binding a{{1}}, b{{2}};
++  uint8_t indices[64];
++  EXPECT_EQ(-1, h.push(39, {}, 0, "empty", false));
++  h.push(39, a, 1, "Привет", false);
++  h.push(39, a, 2, "reply", true);
++  h.push(39, b, 3, "new", false);
++  h.push(0, a, 4, "public", false);
++  EXPECT_EQ(1, h.find(39, a));
++  ASSERT_EQ(2, h.find(39, a, indices));
++  EXPECT_TRUE(h.posts[indices[0]].mine);
++  EXPECT_STREQ("Приве", h.posts[indices[1]].text);
++  h.posts[indices[1]].unread = false;
++  EXPECT_EQ(0, h.find(39, a));
++  EXPECT_EQ(1, h.find(39, b));
++  for (int i = 0; i < 62; ++i) h.push(0, a, 5 + i, "msg", false);
++  EXPECT_EQ(64, h.count);
++  EXPECT_EQ(0, h.find(39, a, indices));
++  EXPECT_EQ(63, h.find(0, a));
++  EXPECT_EQ(1, h.find(39, b));
++}
++} // namespace
++
++int main(int argc, char** argv) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/test/test_ylgr_modes/test_main.cpp b/test/test_ylgr_modes/test_main.cpp
+new file mode 100644
+index 00000000..ca58f61a
+--- /dev/null
++++ b/test/test_ylgr_modes/test_main.cpp
+@@ -0,0 +1,57 @@
++#include <gtest/gtest.h>
++#include "../../examples/companion_radio/ui-new/PagerModes.h"
++#include "../../examples/companion_radio/YlgrTrace.h"
++
++using namespace ylgr;
++
++TEST(PagerModes, EveryProfileCyclesOnceThroughAllSevenPages) {
++  for (uint8_t raw = 0; raw < ProfileCount; ++raw) {
++    auto mode = profile(raw);
++    bool seen[Count] = {};
++    auto current = FIRST;
++    for (uint8_t i = 0; i < PageCount; ++i) {
++      ASSERT_LT(current, Count);
++      ASSERT_FALSE(seen[current]);
++      seen[current] = true;
++      EXPECT_EQ(i, positionOf(mode, current));
++      current = nextPage(mode, current);
++    }
++    EXPECT_EQ(FIRST, current);
++    EXPECT_EQ(MENU, pageAt(mode, PageCount - 1));
++    EXPECT_FALSE(seen[HUB]);
++    EXPECT_FALSE(seen[SYS]);
++    EXPECT_EQ(TOOLS, nextPage(mode, HUB));
++    EXPECT_EQ(MENU, nextPage(mode, SYS));
++  }
++}
++
++TEST(PagerModes, PrioritiesAndInvalidSettings) {
++  EXPECT_EQ(Phone, profile(0xff));
++  EXPECT_EQ(Phone, profile(ProfileCount));
++  EXPECT_EQ(CHANNELS, pageAt(Phone, 2));
++  EXPECT_EQ(CONTACTS, pageAt(Standalone, 2));
++  EXPECT_EQ(AIR, nextPage(Coverage, FIRST));
++  EXPECT_EQ(TOOLS, nextPage(Coverage, AIR));
++  for (auto mode : {Phone, Standalone, Coverage}) {
++    EXPECT_EQ(Shortcut::Read, shortcut(mode, true, true));
++    EXPECT_EQ(Shortcut::Read, shortcut(mode, true, false));
++  }
++  EXPECT_EQ(Shortcut::Contacts, shortcut(Standalone, false, false));
++  EXPECT_EQ(Shortcut::Hub, shortcut(Phone, false, true));
++  EXPECT_EQ(Shortcut::Walk, shortcut(Coverage, false, true));
++  EXPECT_EQ(Shortcut::Pin, shortcut(Coverage, false, false));
++  EXPECT_EQ(Shortcut::Pin, shortcut(Phone, false, false));
++}
++
++TEST(PagerModes, ProbeNeedsOwnTagAndLiveWindowAcrossUptimeWrap) {
++  EXPECT_FALSE(traceMatches(22, 23, 100, 110));
++  EXPECT_TRUE(traceMatches(22, 22, 100, 7100));
++  EXPECT_FALSE(traceMatches(22, 22, 100, 7101));
++  EXPECT_TRUE(traceMatches(22, 22, UINT32_MAX - 100, 6899));
++  EXPECT_FALSE(traceMatches(22, 22, UINT32_MAX - 100, 6900));
++}
++
++int main(int argc, char **argv) {
++  testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/variants/heltec_v4/platformio.ini b/variants/heltec_v4/platformio.ini
+index 812d86bc..bf57b69f 100644
+--- a/variants/heltec_v4/platformio.ini
++++ b/variants/heltec_v4/platformio.ini
+@@ -30,7 +30,7 @@ build_flags =
+   -D RADIO_FEM_TXGAIN=1
+   -D AUTO_OFF_MILLIS=10000
+   -D UI_MSG_PREVIEW_SIZE=200
+-  -D FIRMWARE_VERSION='"Ylgr v8.4.7"'
++  -D FIRMWARE_VERSION='"Ylgr v9.0.0"'
+   -D LORA_TX_POWER=10 ;If it is configured as 10 here, the final output will be 22 dbm.
+   -D MAX_LORA_TX_POWER=22 ; Max SX1262 output
+   -D SX126X_REGISTER_PATCH=1       ; Patch register 0x8B5 for improved RX

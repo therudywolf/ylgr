@@ -4,6 +4,51 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- 2026-12-27 02:32 MSK | MeshCore demo with phone, standalone and coverage modes, channel history, local repeater selection and MOW reference | [Demo and tests](tools/pager_demo/README.md) | Remove the standalone demo directory to roll back | Review all three workflows before firmware changes.
+- 2026-12-27 02:07 MSK | Offline one-button pager prototype with animated notifications and simulated radio events | [Open the HTML locally](tools/pager_demo/index.html) | Remove `tools/pager_demo/` to roll back | Review the controls and display before any firmware work.
+
+## Pager v9.0.0 — 2026-12-27
+
+2026-12-27 05:31 MSK | Integrated all three pager profiles and verified the restored tree and 180 OLED views | Pager patches, overlays, reference and preview tools | Restore the previous pager image and its matching source revision | Check battery operation and BLE reconnection with a paired phone.
+
+### Added
+
+- Phone, standalone and coverage profiles with one-button navigation. The home shortcut gives unread messages priority. Changing profiles resets automatic BLE sleep and advertising timers.
+- A 32-entry archive for direct messages and mentions, 64 recent channel messages shared in RAM, read markers and 15 quick replies. The new archive imports the previous format and leaves the original files intact for rollback.
+- A repeater picker independent of SOS favourites. The remote control requires a confirmed administrator login for the selected repeater. Coverage checks stop after the first unanswered initial probe or after 30 minutes.
+- A passive view of 32 recent packets, route probes with tagged responses, a local MOW profile check and a versioned USB startup report.
+
+### Fixed
+
+- A notification can no longer hide a button action. Trace retries keep the selected identity and an unrelated path update cannot complete a pending probe.
+- A damaged archive cannot silently replace the stored history. Messages recovered without reliable bindings cannot be used to address a reply.
+
+## Pager v8.4.7 — 2026-12-27 (unreleased)
+
+2026-12-27 04:21 MSK | Local build, 79 native tests and 132 OLED preview states verified | Pager patch series, overlays and UI preview tools | Revert the two Eclipse commits in the pager clone and re-export | Check contrast and timing on hardware after approval.
+
+### Changed
+
+- Ported the Eclipse display system to the seven existing pager pages, menus, alerts and startup sequence. The home screen shows recent packet activity, BLE state, battery level and message or delivery status.
+- Added the C3/C4 wolf reaction for direct messages and personal mentions. It runs once on an already lit home screen and can be interrupted. Incoming messages leave a sleeping display off.
+- Protected confirmation prompts from overlays and separated the displayed BLE link from other connected clients.
+- Added host previews, a self-contained gallery and a pixel comparison against the offline mockup. Run `python tools/ui_preview/render.py` and `node tools/ui_preview/compare_demo.mjs`.
+
+## Pager v8.4.6 — 2026-12-27 (unreleased)
+
+2026-12-27 03:22 MSK | Local pager build and 72 native tests passed | `patches/pager`, `patches/sources.json`, `overlays/pager` | Revert the second pager patch in the clone and re-export | Hardware validation pending.
+
+### Fixed
+
+- Keep the selected destination through incoming messages and retries. Reject ambiguous contacts and replaced channels. Older archives stay readable, but channel entries without a verified binding are read-only.
+- Separate phone and pager acknowledgements. Keep the first attempt valid during a retry and reject overlapping sends that would share an outstanding acknowledgement.
+- Protect an active SOS from restarts. Distinguish a scheduled retry from a final failure, skip unconfigured channel slots and wait for queued transmissions before restoring power.
+- Match status and CLI replies to their originating requests. Reject stale replies and failed coverage starts.
+
 ## Pager v8.4.5 — 2026-12-09
 
 First public release.

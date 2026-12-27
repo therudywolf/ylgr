@@ -4,8 +4,8 @@
     "upstream": "https://github.com/meshcore-dev/MeshCore.git",
     "base": "81dbae592ffad40b4212bc0b37e82b38da08f4bc",
     "branch": "ylgr-pager",
-    "commits": 1,
-    "tree": "6f41402f5ee83ab0af8a4b82a43d6aee69800af6"
+    "commits": 5,
+    "tree": "4e8ded215adca8b04a0026e312830893eedbe339"
   },
   "repeater": {
     "dir": "MeshCoreTel-firmware",

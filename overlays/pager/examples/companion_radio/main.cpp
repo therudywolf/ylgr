@@ -10,7 +10,6 @@
 #include "WolfDiag.h"
 #if defined(DISPLAY_CLASS) && defined(HELTEC_LORA_V4)
   #include "ui-new/CyberUI.h"
-  #include "ui-new/MeshWolfIcon.h"
 #endif
 
 // ---- MeshWolf reset diagnostics (reason of every reset + boot counter + previous run length) ----
@@ -310,7 +309,7 @@ void setup() {
       snprintf(l2, sizeof(l2), "> СБРОС: %s x%lu z%lu", wolfdiag::reasonName(wolfdiag::g_rtc.reason_now),
                (unsigned long)(wolfdiag::g_rtc.boot_count > 99 ? 99 : wolfdiag::g_rtc.boot_count),
                (unsigned long)(wolfdiag::g_prev_sleeps > 99 ? 99 : wolfdiag::g_prev_sleeps));
-      cyber::boot(*disp, kMeshWolfIcon, kMeshWolfIconW, kMeshWolfIconH, "> ЗАГРУЗКА...", l2, FIRMWARE_VERSION);
+      cyber::boot(*disp, l2, FIRMWARE_VERSION);
     }
   #else
     disp->drawTextCentered(disp->width() / 2, 28, "Loading...");
@@ -483,6 +482,20 @@ void loop() {
 #endif
   rtc_clock.tick();
   board.loop();
+#if defined(HELTEC_LORA_V4) && defined(BLE_PIN_CODE) && !defined(ENABLE_USB_INTERFACE) && defined(DISPLAY_CLASS)
+  // The USB host can miss setup() during enumeration. A bounded, read-only
+  // startup report confirms that both the UI and the mesh loop are running.
+  static uint8_t startup_report = 0;
+  const uint32_t uptime = millis();
+  if (startup_report < 2 && uptime >= (startup_report ? 30000UL : 6000UL)) {
+    ++startup_report;
+    if (uptime < 60000UL && board.isExternalPowered() && Serial) {
+      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u\n", FIRMWARE_VERSION,
+                    (unsigned long)(uptime / 1000UL), (unsigned)ui_task.hasDisplay(),
+                    (unsigned)ui_task.isBluetoothEnabled());
+    }
+  }
+#endif
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
