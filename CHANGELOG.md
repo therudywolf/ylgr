@@ -13,19 +13,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Pager v9.0.0 — 2026-12-27
 
-2026-12-27 05:31 MSK | Integrated all three pager profiles and verified the restored tree and 180 OLED views | Pager patches, overlays, reference and preview tools | Restore the previous pager image and its matching source revision | Check battery operation and BLE reconnection with a paired phone.
+Ylgr v9.0.0 brings one-button messaging, repeater selection and field diagnostics to the Heltec V4 OLED pager. It includes the changes from preview builds v8.4.6 and v8.4.7.
+
+On the home screen, tap to move to the next page, hold to open an item and double-tap to go back. When the display is off, the first tap only wakes it. Choose a profile in **МЕНЮ → Сценарий**.
 
 ### Added
 
+- The Eclipse OLED interface and an animated wolf for direct messages and mentions. An incoming message leaves a sleeping display off.
 - Phone, standalone and coverage profiles with one-button navigation. The home shortcut gives unread messages priority. Changing profiles resets automatic BLE sleep and advertising timers.
 - A 32-entry archive for direct messages and mentions, 64 recent channel messages shared in RAM, read markers and 15 quick replies. The new archive imports the previous format and leaves the original files intact for rollback.
-- A repeater picker independent of SOS favourites. The remote control requires a confirmed administrator login for the selected repeater. Coverage checks stop after the first unanswered initial probe or after 30 minutes.
+- A repeater picker independent of SOS favourites. The remote control requires a confirmed administrator login for the selected repeater. A coverage test stops if the first probe times out or the test reaches 30 minutes.
 - A passive view of 32 recent packets, route probes with tagged responses, a local MOW profile check and a versioned USB startup report.
 
 ### Fixed
 
+- Quick replies and retries retain the original recipient. Acknowledgements for phone and pager messages are tracked separately.
+- An active SOS session rejects duplicate starts, skips unconfigured channels and waits for queued traffic before restoring transmit power.
 - A notification can no longer hide a button action. Trace retries keep the selected identity and an unrelated path update cannot complete a pending probe.
 - A damaged archive cannot silently replace the stored history. Messages recovered without reliable bindings cannot be used to address a reply.
+
+### Verification
+
+All 101 native tests passed. The host preview covers 180 display states. A Heltec V4.2 running a local build from the same source confirmed navigation, channel and contact sync, BLE reconnection with the display off, the transition from USB to battery and reception of LoRa packets. SOS was tested in software only. The full BLE sleep cycle, battery endurance and over-the-air delivery remain unverified.
+
+To roll back, make a backup and flash the previous pager application at `0x10000`. It reads the earlier archive. Messages received on v9 remain in a separate file.
+
+<!-- 2026-12-27 06:14 MSK | Pager v9.0.0 release notes and installation guidance | CHANGELOG.md and release workflow | Restore the previous application as described above | Next check the BLE advertising window on battery. -->
 
 ## Pager v8.4.7 — 2026-12-27 (unreleased)
 

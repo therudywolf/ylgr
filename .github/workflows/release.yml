@@ -89,7 +89,7 @@ jobs:
             echo "Write the image at 0x10000 only, over MeshCore companion (BLE) firmware for Heltec V4:"
             echo "\`python scripts/flash_safe.py --port COMx --bin ylgr-pager-heltec-v4-v$VERSION.bin --backup\`."
             echo "Never use erase_flash or merged images: they wipe the node keys, contacts and settings."
-            echo "The released image has no hub set; build your own with ylgr.local.json for the HUB page."
+            echo "No repeater is pinned by default. Choose a repeater from your contacts under **СЕРВИС → Выбор репитера**."
             echo
             echo "### Licences"
             echo
