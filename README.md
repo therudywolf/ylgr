@@ -2,15 +2,13 @@
 
 **English** · [Русский](README.ru.md)
 
-<p align="center">
-  <img src="docs/readme/cover.en.png" width="720" alt="Ylgr · a pager and a repeater on the MeshCore network">
-</p>
+[Pager v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Hub v7.3.7 · firmware](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.7)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.2 adds Eco, Normal and Turbo controls on Heltec V4.2. The latest tagged [pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.6 adds TX power diagnostics and more reliable MQTT settings. The hub is available as source only. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
+[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.2 adds Eco, Normal and Turbo controls on Heltec V4.2. The previous [pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.7 creates a unique HTTPS key and certificate on the device. [Set up the hub over USB](docs/HUB-SETUP.md) before signing into the panel. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
 
 *Ylgr* is Old Norse for "she-wolf". The project was called MeshWolf before.
 
@@ -71,7 +69,7 @@ Never power a board with its radio running and no 868 MHz antenna attached: the 
 
 ## Quick start
 
-You need Python 3.10+ and git, plus [PlatformIO](https://platformio.org/), [esptool](https://github.com/espressif/esptool) and pyserial: `python -m pip install platformio esptool pyserial` (esptool is GPL-2.0-or-later and is not part of this repo). A hub build also needs `openssl` to make its web panel certificate; on Windows the one that comes with Git will do.
+You need Python 3.10+ and git, plus [PlatformIO](https://platformio.org/), [esptool](https://github.com/espressif/esptool) and pyserial: `python -m pip install platformio esptool pyserial` (esptool is GPL-2.0-or-later and is not part of this repo).
 
 ```powershell
 python scripts/sources.py restore           # clone MeshCore and MeshCoreTel-firmware, apply patches/, check the trees
@@ -84,20 +82,20 @@ Use `scripts/flash_safe.py` for the pager or `scripts/flash_repeater_safe.py` fo
 
 Keep board settings in the ignored file `ylgr.local.json`. A build-time hub prefix is optional. Select a repeater from contacts using the pager menu. WEB_PUBLIC_HEALTH=1 enables local HTTP monitoring when the web service runs.
 
-Prebuilt pager images are on the [releases page](https://github.com/therudywolf/ylgr/releases), built by CI with `build.py pager --public`. There are no hub images: every hub build embeds the private key of its web panel's TLS certificate.
+[Releases](https://github.com/therudywolf/ylgr/releases) include separate applications for the two boards and SHA-256 checksums. Build the public hub with `python scripts/build.py repeater --public` from clean sources. A fresh hub has no shared login or Wi-Fi credentials and no MQTT broker selected.
 
 ## What is not here
 
 - the upstream clones `MeshCore/` and `MeshCoreTel-firmware/`: `sources.py restore` rebuilds them from `patches/`
 - flash dumps (`boot_nvs_ota.bin`, `spiffs*.bin`, `backups/`): they hold node keys, contacts, Wi-Fi and MQTT settings
-- hub binaries and `src/helpers/mqtt/generated/WebPanelCert.h` (TLS private key)
+- device backups, private builds and legacy generated web panel keys
 - `ylgr.local.json` with your key prefix and MAC addresses
 - Wi-Fi and MQTT credentials, BLE PINs, admin passwords: they are set on the device, not at build time
 
 ## Repository layout
 
 ```text
-patches/pager/, patches/repeater/   6 pager and 4 repeater patches, bases and trees in sources.json
+patches/pager/, patches/repeater/   7 pager and 6 repeater patches, bases and trees in sources.json
 overlays/pager/, overlays/repeater/ the changed files as they are after the patch, for reading and diffing
 scripts/                            build.py, sources.py, flash_safe.py, flash_repeater_safe.py, check.py, font and icon generators
 tools/ui_preview/                   host preview of the OLED rendering code

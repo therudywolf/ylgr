@@ -27,6 +27,9 @@ public:
   bool isWebStatsEnabled() const { return _prefs.web_stats_enabled != 0; }
 
   void formatWebStatusReply(char* reply, size_t reply_size) const;
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  void formatFingerprintReply(char* reply, size_t reply_size) const;
+#endif
   bool isPanelRunning() const { return _panel.isRunning(); }
   bool isPanelUnlocked() const { return _panel.hasSessionToken(); }
 

@@ -1,4 +1,7 @@
 #include "WebService.h"
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  #include "DeviceTls.h"
+#endif
 
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
   #include <WiFi.h>
@@ -65,12 +68,47 @@ bool WebService::setWebStatsEnabled(bool enabled) {
   return savePrefs();
 }
 
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+namespace {
+const char* tlsStatus() {
+  switch (ylgr_tls::state()) {
+    case ylgr_tls::State::Pending: return "pending";
+    case ylgr_tls::State::Ready: return "ready";
+    case ylgr_tls::State::StorageError: return "storage-error";
+    case ylgr_tls::State::Invalid: return "invalid";
+    default: return "generation-error";
+  }
+}
+}
+
+void WebService::formatFingerprintReply(char* reply, size_t reply_size) const {
+  const auto* id = ylgr_tls::active();
+  char hash[65];
+  if (id && ylgr_tls::fingerprint(*id, hash, sizeof(hash))) {
+    snprintf(reply, reply_size, "> SHA256 %s", hash);
+  } else {
+    snprintf(reply, reply_size, "> tls:%s", id ? "fingerprint-error" : tlsStatus());
+  }
+}
+#endif
+
 void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
   if (_runner == nullptr || _prefs.web_enabled == 0) {
     snprintf(reply, reply_size, "> web:off");
     return;
   }
+
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  if (!_runner->getWebAdminPassword()) {
+    snprintf(reply, reply_size, "> web:setup password via USB");
+    return;
+  }
+  if (!ylgr_tls::active()) {
+    snprintf(reply, reply_size, "> web:down tls:%s", tlsStatus());
+    return;
+  }
+#endif
 
   if (_suspended_for_ota) {
     snprintf(reply, reply_size, "> web:suspended ota");
@@ -91,7 +129,10 @@ void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
 
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
 void WebService::ensureWebServer() {
-  const bool enabled = _runner != nullptr && _prefs.web_enabled != 0 && _network != nullptr && _network->isWifiConnected();
+  bool enabled = _runner != nullptr && _prefs.web_enabled != 0 && _network != nullptr && _network->isWifiConnected();
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  enabled = enabled && _runner->getWebAdminPassword() && ylgr_tls::active();
+#endif
   _startup.update(_panel, enabled, _suspended_for_ota, millis());
 }
 #endif

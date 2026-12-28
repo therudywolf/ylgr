@@ -104,7 +104,7 @@ Ylgr v9.0.2, окружение `heltec_v4_companion_radio_ble` в `variants/hel
 
 См. [профиль MeshCoreTel для MOW](MESHCORETEL.md). Параметры радио, длина хеша и регион наблюдателя сохраняются отдельно. Включение локального профиля усилителя не выбирает регион.
 
-Ylgr v7.3.6. [Цифровой стенд](../tools/repeater_bench/README.md) проверяет код на ПК без радиомодуля и подключения к сети.
+Ylgr v7.3.7. [Первая настройка и проверка отпечатка HTTPS](HUB-SETUP.md). [Цифровой стенд](../tools/repeater_bench/README.md) проверяет код на ПК без радиомодуля и подключения к сети.
 
 База — коммит `9aec474` upstream: тег v1.2.0 и ещё два коммита после него (правка README и поддержка CAD из оригинальной прошивки, #10). Env `heltec_v4_repeater_mqtt` в `variants/eastmesh_mqtt/platformio.ini`. Основной код: `examples/simple_repeater/MyMesh.cpp`, `src/helpers/NetworkService.cpp`, `src/helpers/web/WebPanelServer.cpp`.
 
@@ -159,7 +159,7 @@ python scripts/build.py pager               # или repeater; --public для �
 python scripts/build.py pager -- -t clean   # всё после -- уходит в pio run
 ```
 
-`build.py` ставит `PLATFORMIO_CORE_DIR=~/.platformio-ylgr` и добавляет к `PLATFORMIO_BUILD_FLAGS` дату сборки, префикс ключа хаба (пейджер) и `extra_defines` из `ylgr.local.json`. С `--public` локальный конфиг не читается, а пути этого ПК в строках `__FILE__` заменяются через `-ffile-prefix-map`. Для сборки хаба нужен `openssl` (сертификат веб-панели генерируется при первой сборке; на Windows подойдёт тот, что идёт с Git).
+`build.py` ставит `PLATFORMIO_CORE_DIR=~/.platformio-ylgr` и добавляет к `PLATFORMIO_BUILD_FLAGS` дату сборки, префикс ключа хаба (пейджер) и `extra_defines` из `ylgr.local.json`. С `--public` локальный конфиг не читается, а пути этого ПК в строках `__FILE__` заменяются через `-ffile-prefix-map`. С v7.3.7 репитер Heltec V4.3 создаёт сертификат панели на самом устройстве. После перехода с прежней версии сверьте `get web.fingerprint` по USB. См. [первый запуск](HUB-SETUP.md).
 
 Нативные тесты пейджера (MeshCore, `test_empty_contact_slots` и `test_ylgr_*`) собираются хостовым g++, поэтому на Windows их проще запускать в WSL или Docker. Используйте ту же папку PlatformIO, что и для сборки. Запускайте тесты и сборку одного клона по очереди, они делят `.pio/build`.
 

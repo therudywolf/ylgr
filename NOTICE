@@ -18,8 +18,8 @@ Scott Powell / rippleradios.com and the MeshCore contributors.
 
 tools/ui_preview/glcdfont.c is the classic Adafruit GFX font, Copyright (c) 2012 Adafruit Industries, BSD licence.
 
-The pager release image combines this project's code with the upstream code and third-party libraries, LGPL-2.1
-components among them; each part keeps its own licence (see THIRD_PARTY_NOTICES.md and LICENSES/). Nothing in
+Each release image combines this project's code with the upstream code and third-party libraries, including LGPL-2.1
+and LGPL-3.0 components. Each part keeps its own licence (see THIRD_PARTY_NOTICES.md and LICENSES/). Nothing in
 the PolyForm Noncommercial licence restricts the rights those licences grant: the LGPL libraries in the image can
 be modified and relinked by rebuilding it from this repository.
 

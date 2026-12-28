@@ -1,0 +1,1349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:00:18 +0300
+Subject: [PATCH] feat(repeater): generate a persistent per-device TLS identity
+ for v7.3.7
+
+---
+ examples/simple_repeater/MyMesh.cpp   |  36 ++++++-
+ examples/simple_repeater/MyMesh.h     |  12 ++-
+ examples/simple_repeater/main.cpp     |   8 ++
+ meshcoretel-docs/custom-cli.md        |   6 ++
+ meshcoretel-docs/releases.md          |   6 +-
+ meshcoretel-docs/web-panel.md         |  10 +-
+ release-notes.yml                     |   3 +
+ src/helpers/CommonCLI.cpp             | 122 +++++++++++++++++----
+ src/helpers/CommonCLI.h               |  11 +-
+ src/helpers/YlgrPrefs.h               | 119 +++++++++++++++++++++
+ src/helpers/YlgrSetup.h               |  50 +++++++++
+ src/helpers/mqtt/MQTTPrefs.cpp        |   4 +
+ src/helpers/web/DeviceTls.cpp         | 148 ++++++++++++++++++++++++++
+ src/helpers/web/DeviceTls.h           |  37 +++++++
+ src/helpers/web/DeviceTlsEsp32.cpp    |  87 +++++++++++++++
+ src/helpers/web/WebPanelServer.cpp    |  43 ++++++--
+ src/helpers/web/WebService.cpp        |  43 +++++++-
+ src/helpers/web/WebService.h          |   3 +
+ variants/eastmesh_mqtt/platformio.ini |  14 +--
+ 19 files changed, 715 insertions(+), 47 deletions(-)
+ create mode 100644 src/helpers/YlgrPrefs.h
+ create mode 100644 src/helpers/YlgrSetup.h
+ create mode 100644 src/helpers/web/DeviceTls.cpp
+ create mode 100644 src/helpers/web/DeviceTls.h
+ create mode 100644 src/helpers/web/DeviceTlsEsp32.cpp
+
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index d9f7bb6..3de6de5 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -423,9 +423,16 @@ void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
+ 
+ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp,
+                                const uint8_t* data, size_t data_len, bool is_flood) {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  if (!YlgrSetup::configured(_prefs.password)) return 0;
++#endif
+   ClientInfo* client = NULL;
+   if (data[0] == 0) {   // blank password, just check if sender is in ACL
+     client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++    // Unknown clients must not fall through to a comparison of empty fields.
++    if (!client || (client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) return 0;
++#endif
+     if (client == NULL) {
+     #if MESH_DEBUG
+       MESH_DEBUG_PRINTLN("Login, sender not in ACL");
+@@ -1066,6 +1073,12 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx,
+     return;
+   }
+   ClientInfo* client = acl.getClientByIdx(i);
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  // Keep the ACL intact while USB setup is pending. A known peer can send
++  // commands directly, without making another login request.
++  if (!YlgrSetup::allowPeer(_prefs.password, _prefs.guest_password,
++                            (client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST)) return;
++#endif
+ 
+   if (type == PAYLOAD_TYPE_REQ) { // request (from a Known admin client!)
+     uint32_t timestamp;
+@@ -1135,7 +1148,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx,
+       if (is_retry) {
+         *reply = 0;
+       } else {
+-        handleCommand(sender_timestamp, command, reply);
++        dispatchCommand(sender_timestamp, command, reply, false);
+       }
+       int text_len = strlen(reply);
+       if (text_len > 0) {
+@@ -1307,7 +1320,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
+   StrHelper::strncpy(_prefs.node_name, ADVERT_NAME, sizeof(_prefs.node_name));
+   _prefs.node_lat = ADVERT_LAT;
+   _prefs.node_lon = ADVERT_LON;
++#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
+   StrHelper::strncpy(_prefs.password, ADMIN_PASSWORD, sizeof(_prefs.password));
++#endif
+   _prefs.freq = LORA_FREQ;
+   _prefs.sf = LORA_SF;
+   _prefs.bw = LORA_BW;
+@@ -2206,6 +2221,10 @@ void MyMesh::prepareForOTAStart() {
+ }
+ 
+ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
++  dispatchCommand(sender_timestamp, command, reply, sender_timestamp == 0);
++}
++
++void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *reply, bool usb) {
+   // The periodic health probe must not feed its read requests to a region
+   // import. Region rows start with indentation and are never matched here.
+   if (region_load_active && strcmp(command, "stats-core") && strcmp(command, "stats-radio") &&
+@@ -2275,7 +2294,11 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+         strcpy(reply, "Err - bad pubkey");
+       }
+     }
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  } else if (usb && sender_timestamp == 0 && strcmp(command, "get acl") == 0) {
++#else
+   } else if (sender_timestamp == 0 && strcmp(command, "get acl") == 0) {
++#endif
+     Serial.println("ACL:");
+     for (int i = 0; i < acl.getNumClients(); i++) {
+       auto c = acl.getClientByIdx(i);
+@@ -2296,6 +2319,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+       strcpy(reply, "OK - Discover sent");
+     }
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  } else if (usb && sender_timestamp == 0 && strcmp(command, "get web.fingerprint") == 0) {
++    web.formatFingerprintReply(reply, 160);
++#endif
+   } else if (strcmp(command, "get web.status") == 0 || strcmp(command, "get web") == 0) {
+     web.formatWebStatusReply(reply, 160);
+ #if defined(HELTEC_LORA_V4)
+@@ -2539,7 +2566,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+     }
+ #endif
+   } else{
+-    _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
++    _cli.handleCommand(sender_timestamp, command, reply, usb);  // common CLI commands
+   }
+ }
+ 
+@@ -2556,7 +2583,7 @@ void MyMesh::runWebCommand(const char* command, char* reply, size_t reply_size)
+ 
+   char command_buf[192];
+   StrHelper::strncpy(command_buf, command, sizeof(command_buf));
+-  handleCommand(0, command_buf, reply);
++  dispatchCommand(0, command_buf, reply, false);
+   reply[reply_size - 1] = 0;
+ }
+ 
+@@ -2984,6 +3011,9 @@ void MyMesh::loop() {
+     bool wifiRequired = isMqttActive();
+ #if WITH_WEB_PANEL
+     wifiRequired = wifiRequired || web.isWebEnabled();
++#endif
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++    wifiRequired = wifiRequired && network.getWifiSSID()[0] != 0;
+ #endif
+     if (_wifiAlarm.poll(now, wifiRequired, network.isWifiConnected())) {
+       sendAdminAlert(ylgr::AlertKind::Wifi, "Хаб: Wi-Fi нет 30м (LoRa OK)");
+diff --git a/examples/simple_repeater/MyMesh.h b/examples/simple_repeater/MyMesh.h
+index d8e3726..d64648f 100644
+--- a/examples/simple_repeater/MyMesh.h
++++ b/examples/simple_repeater/MyMesh.h
+@@ -35,6 +35,9 @@
+ #include <helpers/ArduinoHelpers.h>
+ #include <helpers/ClientACL.h>
+ #include <helpers/CommonCLI.h>
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  #include <helpers/YlgrSetup.h>
++#endif
+ #include <helpers/IdentityStore.h>
+ #include <helpers/SimpleMeshTables.h>
+ #include <helpers/StatsHistory.h>
+@@ -275,6 +278,7 @@ protected:
+   void onControlDataRecv(mesh::Packet* packet) override;
+ 
+   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
++  void dispatchCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb);
+ 
+ public:
+   MyMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables);
+@@ -328,7 +332,13 @@ public:
+ 
+   void handleCommand(uint32_t sender_timestamp, char* command, char* reply);
+   void runWebCommand(const char* command, char* reply, size_t reply_size) override;
+-  const char* getWebAdminPassword() const override { return _prefs.password; }
++  const char* getWebAdminPassword() const override {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++    return YlgrSetup::configured(_prefs.password);
++#else
++    return _prefs.password;
++#endif
++  }
+   bool isWebStatsEnabled() const override;
+   bool formatWebStatsSummaryJson(char* reply, size_t reply_size) override;
+   bool formatWebStatsSeriesJson(const char* series, char* reply, size_t reply_size) override;
+diff --git a/examples/simple_repeater/main.cpp b/examples/simple_repeater/main.cpp
+index dcfad3f..f10311b 100644
+--- a/examples/simple_repeater/main.cpp
++++ b/examples/simple_repeater/main.cpp
+@@ -8,6 +8,9 @@
+ #include "MyMesh.h"
+ #include <helpers/ArchiveStorage.h>
+ #include <helpers/YlgrCommand.h>
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  #include <helpers/web/DeviceTls.h>
++#endif
+ 
+ #ifdef DISPLAY_CLASS
+   #include "UITask.h"
+@@ -75,6 +78,9 @@ void setup() {
+   Serial.begin(115200);
+   delay(1000);
+ 
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  ylgr_tls::begin();  // sample hardware entropy before ADC or Wi-Fi initialization
++#endif
+   board.begin();
+   archive.begin();
+ 
+@@ -169,7 +175,9 @@ void loop() {
+     int input = Serial.read();
+     if (input < 0) break;
+     char c = static_cast<char>(input);
++#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
+     if (c != '\n' && c != 0) Serial.print(c);
++#endif
+     const auto status = command.push(c);
+     if (status == YlgrCommand::SerialLine::Pending) continue;
+ 
+diff --git a/meshcoretel-docs/custom-cli.md b/meshcoretel-docs/custom-cli.md
+index 0917770..022b78a 100644
+--- a/meshcoretel-docs/custom-cli.md
++++ b/meshcoretel-docs/custom-cli.md
+@@ -1,5 +1,11 @@
+ # Пользовательские команды CLI
+ 
++## Ylgr v7.3.7 · Первая настройка Heltec V4.3
++
++- Если пароль администратора отсутствует или остался заводским, задайте его по USB командой `password <новый_пароль>`. До этого панель и удалённые команды недоступны. Новые пароли должны различаться и содержать 8–15 печатных символов ASCII без пробелов. При успехе команда возвращает `OK` без пароля.
++- `set guest.password <пароль>` включает гостевой доступ, `set guest.password off` отключает его. Команда `get guest.password` показывает только `on` или `off`.
++- `get web.fingerprint` доступна только по USB. Перед входом в [веб-панель](web-panel.md) сравните SHA-256 сертификата с отпечатком в браузере.
++
+ ## Ylgr v7.3.6 · Передача
+ 
+ - `get tx` возвращает настройку мощности SX1262. На Heltec V4 с веб-панелью `get tx.state` показывает запрошенное значение, последнее подтверждение драйвера, текущую ошибку и число отказов с запуска. При отказе драйвера передачи ждут успешного применения мощности. Повтор через 5 секунд, когда радио свободно. Команда не измеряет мощность на антенном разъёме.
+diff --git a/meshcoretel-docs/releases.md b/meshcoretel-docs/releases.md
+index b696b3e..3471b89 100644
+--- a/meshcoretel-docs/releases.md
++++ b/meshcoretel-docs/releases.md
+@@ -1,6 +1,10 @@
+ # Загрузка и прошивка релизов
+ 
+-Релизные файлы прошивки MeshCoreTel-firmware публикуются здесь:
++## Ylgr v7.3.7 · Heltec V4.3
++
++Для `heltec_v4_repeater_mqtt` с прежней разметкой сохраните резервную копию NVS и SPIFFS и обновляйте только приложение по адресу `0x10000`. Не стирайте флеш и не используйте объединённый образ. Храните копию в закрытом месте - после [первого запуска](web-panel.md) NVS содержит закрытый ключ TLS. Перед запуском подключите антенну 868 МГц.
++
++Дальнейшие инструкции относятся только к исходным сборкам MeshCoreTel-firmware. Ссылка ниже ведёт на страницу этих релизов.
+ 
+ - <https://github.com/VBart/MeshCoreTel-firmware/releases>
+ 
+diff --git a/meshcoretel-docs/web-panel.md b/meshcoretel-docs/web-panel.md
+index 2f14b6c..018ff50 100644
+--- a/meshcoretel-docs/web-panel.md
++++ b/meshcoretel-docs/web-panel.md
+@@ -1,5 +1,11 @@
+ # Веб-панель ретранслятора
+ 
++## Ylgr v7.3.7 · HTTPS на Heltec V4.3
++
++При первом запуске без сохранённого сертификата плата создаёт ключ и самоподписанный сертификат TLS. При следующих запусках она читает их из NVS. Ключ MeshCore от этого не меняется.
++
++Если включённая панель недоступна, проверьте `get web.status` по USB. При `web:setup password via USB` [задайте пароль администратора](custom-cli.md). При `tls:pending` дождитесь завершения подготовки и повторите проверку. При ошибке чтения или повреждении записи панель остаётся выключенной, прошивка не заменяет сохранённый ключ.
++
+ ## Ylgr v7.3.4
+ 
+ Панель показывает версию из `FIRMWARE_VERSION`. Флаг сборки `WEB_PUBLIC_HEALTH=1` включает чтение `/api/health` по HTTP без пароля при активной панели и подключённом Wi-Fi. При отключении панели опрос недоступен. Если порт HTTP временно занят, HTTPS продолжает работать, а через 5 секунд прошивка повторяет запуск HTTP. Во время OTA проверку доступности приостанавливают.
+@@ -58,7 +64,7 @@
+ 1. Подключите ретранслятор к Wi-Fi.
+ 2. Узнайте его IP-адрес.
+ 3. Откройте `https://<IP-репитера>/` в браузере.
+-4. Примите предупреждение браузера о самоподписанном сертификате.
++4. На Ylgr v7.3.7 для Heltec V4.3 до принятия предупреждения браузера сравните SHA-256 сертификата с ответом `get web.fingerprint` по USB. При несовпадении прервите подключение.
+ 5. Введите пароль администратора ретранслятора.
+ 
+ Полезные команды CLI:
+@@ -343,6 +349,8 @@
+ 
+ Это ожидаемо. Панель использует самоподписанный сертификат, сгенерированный для локального использования.
+ 
++На Heltec V4.3 при переходе с Ylgr v7.3.6 на v7.3.7 отпечаток изменится. Даже после перенаправления с HTTP сверяйте новый отпечаток по USB перед вводом пароля.
++
+ ### Не могу открыть страницу
+ 
+ Проверьте:
+diff --git a/release-notes.yml b/release-notes.yml
+index af6d89f..87a6d55 100644
+--- a/release-notes.yml
++++ b/release-notes.yml
+@@ -1,3 +1,6 @@
++# Ylgr v7.3.7 (heltec_v4_repeater_mqtt) is maintained separately from the tracks below.
++# The device generates and stores its HTTPS key and certificate in NVS.
++# Set the initial admin password and verify the certificate fingerprint over USB.
+ schema_version: 1
+ tracks:
+   - companion-wifi
+diff --git a/src/helpers/CommonCLI.cpp b/src/helpers/CommonCLI.cpp
+index 6174934..973dd71 100644
+--- a/src/helpers/CommonCLI.cpp
++++ b/src/helpers/CommonCLI.cpp
+@@ -1,6 +1,9 @@
+ #include <Arduino.h>
+ #include "CommonCLI.h"
+ #include "YlgrCommand.h"
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  #include "YlgrPrefs.h"
++#endif
+ // heltec_v4_repeater_mqtt inherits the OLED variant even on the headless hub.
+ #if defined(HELTEC_LORA_V4_OLED) && defined(USE_SX1262) && defined(WITH_MQTT_UPLINK)
+   #define YLGR_SX1262_CLI
+@@ -37,6 +40,13 @@ static bool isValidName(const char *n) {
+ }
+ 
+ void CommonCLI::loadPrefs(FILESYSTEM* fs) {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  // Defer both migration and interrupted-write cleanup to the next real save.
++  _prefsFS = fs;
++  if (!fs) return;
++  const char* path = YlgrPrefs::committed(*fs);
++  if (path) loadPrefsInt(fs, path);
++#else
+   if (fs->exists("/com_prefs")) {
+     loadPrefsInt(fs, "/com_prefs");   // new filename
+   } else if (fs->exists("/node_prefs")) {
+@@ -44,15 +54,25 @@ void CommonCLI::loadPrefs(FILESYSTEM* fs) {
+     savePrefs(fs);  // save to new filename
+     fs->remove("/node_prefs");  // remove old
+   }
++#endif
+ }
+ 
+ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  YlgrPrefs::Image file;
++  if (!file.load(*fs, filename)) {
++    _prefsFS = nullptr;  // never overwrite unreadable settings with boot defaults
++    return;
++  }
++  {
++#else
+ #if defined(RP2040_PLATFORM)
+   File file = fs->open(filename, "r");
+ #else
+   File file = fs->open(filename);
+ #endif
+   if (file) {
++#endif
+     uint8_t pad[8];
+ 
+     file.read((uint8_t *)&_prefs->airtime_factor, sizeof(_prefs->airtime_factor));    // 0
+@@ -60,7 +80,11 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+     file.read(pad, 4);                                                                // 36
+     file.read((uint8_t *)&_prefs->node_lat, sizeof(_prefs->node_lat));                // 40
+     file.read((uint8_t *)&_prefs->node_lon, sizeof(_prefs->node_lon));                // 48
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++    YlgrSetup::readField(file, _prefs->password);
++#else
+     file.read((uint8_t *)&_prefs->password[0], sizeof(_prefs->password));             // 56
++#endif
+     file.read((uint8_t *)&_prefs->freq, sizeof(_prefs->freq));                        // 72
+     file.read((uint8_t *)&_prefs->tx_power_dbm, sizeof(_prefs->tx_power_dbm));        // 76
+     file.read((uint8_t *)&_prefs->disable_fwd, sizeof(_prefs->disable_fwd));          // 77
+@@ -68,7 +92,11 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+     file.read(pad, 1);                                                                // 79 : 1 byte unused (was rx_boosted_gain in v1.14.1, moved to end for upgrade compat)
+     file.read((uint8_t *)&_prefs->rx_delay_base, sizeof(_prefs->rx_delay_base));      // 80
+     file.read((uint8_t *)&_prefs->tx_delay_factor, sizeof(_prefs->tx_delay_factor));  // 84
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++    YlgrSetup::readField(file, _prefs->guest_password);
++#else
+     file.read((uint8_t *)&_prefs->guest_password[0], sizeof(_prefs->guest_password)); // 88
++#endif
+     file.read((uint8_t *)&_prefs->direct_tx_delay_factor, sizeof(_prefs->direct_tx_delay_factor)); // 104
+     file.read(pad, 4); // 108 : 4 bytes unused
+     file.read((uint8_t *)&_prefs->sf, sizeof(_prefs->sf));                                         // 112
+@@ -161,20 +189,14 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+     _prefs->fan_mode = constrain(_prefs->fan_mode, 0, 2);
+     _prefs->fan_timeout_secs = constrain(_prefs->fan_timeout_secs, 0, 600);
+ 
++#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
+     file.close();
++#endif
+   }
+ }
+ 
+-void CommonCLI::savePrefs(FILESYSTEM* fs) {
+-#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+-  fs->remove("/com_prefs");
+-  File file = fs->open("/com_prefs", FILE_O_WRITE);
+-#elif defined(RP2040_PLATFORM)
+-  File file = fs->open("/com_prefs", "w");
+-#else
+-  File file = fs->open("/com_prefs", "w", true);
+-#endif
+-  if (file) {
++template <typename Sink>
++static void writePrefsFields(Sink& file, NodePrefs* _prefs) {
+     uint8_t pad[8];
+     memset(pad, 0, sizeof(pad));
+ 
+@@ -230,12 +252,45 @@ void CommonCLI::savePrefs(FILESYSTEM* fs) {
+     file.write((uint8_t *)&_prefs->cad_enabled, sizeof(_prefs->cad_enabled));                      // 298
+     // next: 299
+ 
+-    file.close();
+-  }
+ }
+ 
+ #define MIN_LOCAL_ADVERT_INTERVAL   60
+ 
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++bool CommonCLI::persistDevicePrefs(NodePrefs& prefs) {
++  if (!_prefsFS) return false;
++  YlgrPrefs::Image file;
++  writePrefsFields(file, &prefs);
++  return file.save(*_prefsFS);
++}
++
++void CommonCLI::changePassword(const char* value, bool guest, char* reply) {
++  strcpy(reply, YlgrPrefs::change(*_prefs, value, guest, [this](NodePrefs& next) {
++    if (next.advert_interval * 2 < MIN_LOCAL_ADVERT_INTERVAL) next.advert_interval = 0;
++    return persistDevicePrefs(next);
++  }));
++}
++#endif
++
++void CommonCLI::savePrefs(FILESYSTEM* fs) {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  if (fs == _prefsFS) persistDevicePrefs(*_prefs);
++#else
++#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
++  fs->remove("/com_prefs");
++  File file = fs->open("/com_prefs", FILE_O_WRITE);
++#elif defined(RP2040_PLATFORM)
++  File file = fs->open("/com_prefs", "w");
++#else
++  File file = fs->open("/com_prefs", "w", true);
++#endif
++  if (file) {
++    writePrefsFields(file, _prefs);
++    file.close();
++  }
++#endif
++}
++
+ void CommonCLI::savePrefs() {
+   if (_prefs->advert_interval * 2 < MIN_LOCAL_ADVERT_INTERVAL) {
+     _prefs->advert_interval = 0;  // turn it off, now that device has been manually configured
+@@ -256,7 +311,16 @@ uint8_t CommonCLI::buildAdvertData(uint8_t node_type, uint8_t* app_data) {
+   }
+ }
+ 
+-void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* reply) {
++static bool serialCommand(uint32_t timestamp, bool usb) {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  return timestamp == 0 && usb;
++#else
++  (void)usb;
++  return timestamp == 0;
++#endif
++}
++
++void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb) {
+     if (memcmp(command, "poweroff", 8) == 0 || memcmp(command, "shutdown", 8) == 0) {
+       _board->powerOff();  // doesn't return
+     } else if (memcmp(command, "reboot", 6) == 0) {
+@@ -336,18 +400,26 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+       }
+     } else if (memcmp(command, "password ", 9) == 0) {
+       // change admin password
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++      if (!serialCommand(sender_timestamp, usb) && !YlgrSetup::configured(_prefs->password)) {
++        strcpy(reply, "Err - configure via USB first");
++      } else {
++        changePassword(&command[9], false, reply);
++      }
++#else
+       StrHelper::strncpy(_prefs->password, &command[9], sizeof(_prefs->password));
+       savePrefs();
+       sprintf(reply, "password now: ");
+       StrHelper::strncpy(&reply[14], _prefs->password, 160-15);   // echo back just to let admin know for sure!!
++#endif
+     } else if (memcmp(command, "clear stats", 11) == 0) {
+       _callbacks->clearStats();
+       strcpy(reply, "(OK - stats reset)");
+     } else if (memcmp(command, "get ", 4) == 0) {
+-      handleGetCmd(sender_timestamp, command, reply);
++      handleGetCmd(sender_timestamp, command, reply, usb);
+     } else if (memcmp(command, "set ", 4) == 0) {
+-      handleSetCmd(sender_timestamp, command, reply);
+-    } else if (sender_timestamp == 0 && strcmp(command, "erase") == 0) {
++      handleSetCmd(sender_timestamp, command, reply, usb);
++    } else if (serialCommand(sender_timestamp, usb) && strcmp(command, "erase") == 0) {
+       bool s = _callbacks->formatFileSystem();
+       sprintf(reply, "File system erase: %s", s ? "OK" : "Err");
+     } else if (memcmp(command, "ver", 3) == 0) {
+@@ -515,7 +587,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+     } else if (memcmp(command, "log erase", 9) == 0) {
+       _callbacks->eraseLogFile();
+       strcpy(reply, "   log erased");
+-    } else if (sender_timestamp == 0 && memcmp(command, "log", 3) == 0) {
++    } else if (serialCommand(sender_timestamp, usb) && memcmp(command, "log", 3) == 0) {
+       _callbacks->dumpLogFile();
+       strcpy(reply, "   EOF");
+     } else if (memcmp(command, "stats-packets", 13) == 0 && (command[13] == 0 || command[13] == ' ')) {
+@@ -531,7 +603,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+     }
+ }
+ 
+-void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* reply) {
++void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* reply, bool usb) {
+   const char* config = &command[4];
+   if (memcmp(config, "dutycycle ", 10) == 0) {
+     float dc = atof(&config[10]);
+@@ -590,9 +662,13 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "OK");
+     }
+   } else if (memcmp(config, "guest.password ", 15) == 0) {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++    changePassword(&config[15], true, reply);
++#else
+     StrHelper::strncpy(_prefs->guest_password, &config[15], sizeof(_prefs->guest_password));
+     savePrefs();
+     strcpy(reply, "OK");
++#endif
+   } else if (memcmp(config, "prv.key ", 8) == 0) {
+     uint8_t prv_key[PRV_KEY_SIZE];
+     bool success = mesh::Utils::fromHex(prv_key, PRV_KEY_SIZE, &config[8]);
+@@ -780,7 +856,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       _callbacks->setTxPower(_prefs->tx_power_dbm);
+       strcpy(reply, "OK");
+     }
+-  } else if (sender_timestamp == 0 && memcmp(config, "freq ", 5) == 0) {
++  } else if (serialCommand(sender_timestamp, usb) && memcmp(config, "freq ", 5) == 0) {
+     if (YlgrCommand::frequency(&config[5], _prefs->freq, kLimitSx1262)) {
+       savePrefs();
+       strcpy(reply, "OK - reboot to apply");
+@@ -855,7 +931,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+   }
+ }
+ 
+-void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* reply) {
++void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* reply, bool usb) {
+   const char* config = &command[4];
+   if (memcmp(config, "dutycycle", 9) == 0) {
+     float dc = 100.0f / (_prefs->airtime_factor + 1.0f);
+@@ -879,8 +955,12 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* rep
+   } else if (memcmp(config, "advert.interval", 15) == 0) {
+     sprintf(reply, "> %d", ((uint32_t) _prefs->advert_interval) * 2);
+   } else if (memcmp(config, "guest.password", 14) == 0) {
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++    strcpy(reply, YlgrSetup::configured(_prefs->guest_password) ? "> on" : "> off");
++#else
+     sprintf(reply, "> %s", _prefs->guest_password);
+-  } else if (sender_timestamp == 0 && memcmp(config, "prv.key", 7) == 0) {  // from serial command line only
++#endif
++  } else if (serialCommand(sender_timestamp, usb) && memcmp(config, "prv.key", 7) == 0) {  // from serial command line only
+     uint8_t prv_key[PRV_KEY_SIZE];
+     int len = _callbacks->getSelfId().writeTo(prv_key, PRV_KEY_SIZE);
+     mesh::Utils::toHex(tmp, prv_key, len);
+diff --git a/src/helpers/CommonCLI.h b/src/helpers/CommonCLI.h
+index d65fa03..ada7e75 100644
+--- a/src/helpers/CommonCLI.h
++++ b/src/helpers/CommonCLI.h
+@@ -136,10 +136,15 @@ class CommonCLI {
+   mesh::RTCClock* getRTCClock() { return _rtc; }
+   void savePrefs();
+   void loadPrefsInt(FILESYSTEM* _fs, const char* filename);
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  FILESYSTEM* _prefsFS = nullptr;
++  bool persistDevicePrefs(NodePrefs& prefs);
++  void changePassword(const char* value, bool guest, char* reply);
++#endif
+ 
+   void handleRegionCmd(char* command, char* reply);
+-  void handleGetCmd(uint32_t sender_timestamp, char* command, char* reply);
+-  void handleSetCmd(uint32_t sender_timestamp, char* command, char* reply);
++  void handleGetCmd(uint32_t sender_timestamp, char* command, char* reply, bool usb = false);
++  void handleSetCmd(uint32_t sender_timestamp, char* command, char* reply, bool usb = false);
+ 
+ public:
+   CommonCLI(mesh::MainBoard& board, mesh::RTCClock& rtc, SensorManager& sensors, RegionMap& region_map, ClientACL& acl, NodePrefs* prefs, CommonCLICallbacks* callbacks)
+@@ -147,6 +152,6 @@ public:
+ 
+   void loadPrefs(FILESYSTEM* _fs);
+   void savePrefs(FILESYSTEM* _fs);
+-  void handleCommand(uint32_t sender_timestamp, char* command, char* reply);
++  void handleCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb = false);
+   uint8_t buildAdvertData(uint8_t node_type, uint8_t* app_data);
+ };
+diff --git a/src/helpers/YlgrPrefs.h b/src/helpers/YlgrPrefs.h
+new file mode 100644
+index 0000000..3b61c39
+--- /dev/null
++++ b/src/helpers/YlgrPrefs.h
+@@ -0,0 +1,119 @@
++#pragma once
++
++#include "YlgrSetup.h"
++#include <stdint.h>
++
++namespace YlgrPrefs {
++
++constexpr const char* primary = "/com_prefs";
++constexpr const char* backup = "/com_prefs.bak";
++constexpr const char* temp = "/com_prefs.tmp";
++constexpr const char* legacy = "/node_prefs";
++
++// Only the primary rename commits a verified image. A temporary file never
++// participates in boot, even when it happens to contain a complete record.
++template <typename FS>
++const char* committed(FS& fs) {
++  if (fs.exists(primary)) return primary;
++  if (fs.exists(backup)) return backup;
++  return fs.exists(legacy) ? legacy : nullptr;
++}
++
++// Use the original field-by-field serializer, not the padded NodePrefs struct.
++// The existing reader accepts shorter legacy records with optional tail fields.
++class Image {
++  uint8_t bytes[299];
++  size_t used = 0;
++  size_t cursor = 0;
++  bool valid = true;
++
++  template <typename FS>
++  bool verify(FS& fs) const {
++    auto file = fs.open(temp);
++    if (!file) return false;
++    uint8_t check[32];
++    bool ok = file.size() == used;
++    for (size_t pos = 0; ok && pos < used; pos += sizeof(check)) {
++      const size_t count = used - pos < sizeof(check) ? used - pos : sizeof(check);
++      ok = file.read(check, count) == count && memcmp(check, bytes + pos, count) == 0;
++    }
++    file.close();
++    return ok;
++  }
++
++public:
++  void write(const uint8_t* src, size_t count) {
++    if (count > sizeof(bytes) - used) {
++      valid = false;
++      return;
++    }
++    memcpy(bytes + used, src, count);
++    used += count;
++  }
++
++  template <typename FS>
++  bool save(FS& fs) const {
++    if (!valid || used != sizeof(bytes)) return false;
++    auto file = fs.open(temp, "w", true);
++    if (!file) return false;
++    const bool written = file.write(bytes, used) == used;
++    file.close();
++    if (!written || !verify(fs)) {
++      fs.remove(temp);
++      return false;
++    }
++    // Keep an orphaned backup until a successful install. SPIFFS cannot
++    // atomically replace an existing destination.
++    const bool hadPrimary = fs.exists(primary);
++    if (hadPrimary && ((fs.exists(backup) && !fs.remove(backup)) || !fs.rename(primary, backup))) {
++      fs.remove(temp);
++      return false;
++    }
++    if (!fs.rename(temp, primary)) {
++      if (hadPrimary) fs.rename(backup, primary);  // on failure, boot still reads backup
++      fs.remove(temp);
++      return false;
++    }
++    if (fs.exists(backup)) fs.remove(backup);
++    if (fs.exists(legacy)) fs.remove(legacy);
++    return true;
++  }
++
++  template <typename FS>
++  bool load(FS& fs, const char* path) {
++    auto file = fs.open(path);
++    if (!file) return false;
++    used = file.size();
++    cursor = 0;
++    // Older files may lack optional fields, but must include the admin field.
++    valid = used >= 72 && used <= sizeof(bytes) && file.read(bytes, used) == used;
++    file.close();
++    if (!valid) used = 0;
++    return valid;
++  }
++
++  int available() const { return static_cast<int>(used - cursor); }
++  size_t read(uint8_t* dest, size_t count) {
++    if (count > used - cursor) count = used - cursor;
++    memcpy(dest, bytes + cursor, count);
++    cursor += count;
++    return count;
++  }
++};
++
++// Never expose a proposed credential to concurrent web requests before commit.
++template <typename Prefs, typename Persist>
++const char* change(Prefs& current, const char* value, bool guest, Persist persist) {
++  Prefs next = current;
++  if (guest) {
++    if (!YlgrSetup::replace(next.guest_password, value, next.password, true))
++      return "Err - use off or a unique password, 8-15 printable ASCII bytes without spaces";
++  } else if (!YlgrSetup::replace(next.password, value, next.guest_password)) {
++    return "Err - use a unique password, 8-15 printable ASCII bytes without spaces";
++  }
++  if (!persist(next)) return "Err - settings not saved";
++  current = next;
++  return "OK";
++}
++
++}  // namespace YlgrPrefs
+diff --git a/src/helpers/YlgrSetup.h b/src/helpers/YlgrSetup.h
+new file mode 100644
+index 0000000..b1cc6b7
+--- /dev/null
++++ b/src/helpers/YlgrSetup.h
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include <stddef.h>
++#include <string.h>
++
++namespace YlgrSetup {
++
++// Keep existing owner settings, including older short values. A truncated
++// field or the upstream factory value must never enable remote access.
++template <size_t N>
++inline const char* configured(const char (&value)[N]) {
++  if (!value[0] || !memchr(value, 0, N) || strcmp(value, "password") == 0) return nullptr;
++  for (const char* p = value; *p; ++p) {
++    if (static_cast<unsigned char>(*p) > ' ') return value;
++  }
++  return nullptr;
++}
++
++template <typename FileType, size_t N>
++inline void readField(FileType& file, char (&value)[N]) {
++  if (file.read(reinterpret_cast<unsigned char*>(value), N) != N || !configured(value)) {
++    memset(value, 0, N);
++  }
++}
++
++template <size_t N>
++inline bool allowPeer(const char (&admin)[N], const char (&guest)[N], bool isGuest) {
++  return configured(admin) && (!isGuest || configured(guest));
++}
++
++// New settings must fit both the 16-byte legacy fields and the radio CLI.
++// Never silently truncate a longer password or echo it in a reply.
++template <size_t N>
++inline bool replace(char (&field)[N], const char* value, const char (&other)[N], bool guest = false) {
++  if (guest && (!value[0] || strcmp(value, "off") == 0)) {
++    memset(field, 0, N);
++    return true;
++  }
++  const size_t len = strlen(value);
++  if (len < 8 || len >= N || strcmp(value, "password") == 0) return false;
++  if (configured(other) && strcmp(value, other) == 0) return false;
++  for (size_t i = 0; i < len; ++i) {
++    if (value[i] < '!' || value[i] > '~') return false;
++  }
++  memset(field, 0, N);
++  memcpy(field, value, len);
++  return true;
++}
++
++}  // namespace YlgrSetup
+diff --git a/src/helpers/mqtt/MQTTPrefs.cpp b/src/helpers/mqtt/MQTTPrefs.cpp
+index b7eebc1..c8366f8 100644
+--- a/src/helpers/mqtt/MQTTPrefs.cpp
++++ b/src/helpers/mqtt/MQTTPrefs.cpp
+@@ -40,7 +40,9 @@ ReadResult readPrefs(FILESYSTEM* fs, const char* path, MQTTPrefs& data, bool exa
+ void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
+   memset(&prefs, 0, sizeof(prefs));
+   prefs.magic = kMagic;
++#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
+   prefs.enabled_mask = 0x01;
++#endif
+   prefs.packets_enabled = 1;
+   prefs.raw_enabled = 0;
+   prefs.status_enabled = 1;
+@@ -50,12 +52,14 @@ void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
+   prefs.legacy_wifi_powersave = 0;
+   prefs.status_interval_ms = kFixedStatusIntervalMs;
+   StrHelper::strncpy(prefs.iata, MQTT_DEFAULT_IATA, sizeof(prefs.iata));
++#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
+ #ifdef WIFI_SSID
+   StrHelper::strncpy(prefs.legacy_wifi_ssid, WIFI_SSID, sizeof(prefs.legacy_wifi_ssid));
+ #endif
+ #ifdef WIFI_PWD
+   StrHelper::strncpy(prefs.legacy_wifi_pwd, WIFI_PWD, sizeof(prefs.legacy_wifi_pwd));
+ #endif
++#endif
+ }
+ 
+ bool MQTTPrefsStore::load(FILESYSTEM* fs, MQTTPrefs& prefs) {
+diff --git a/src/helpers/web/DeviceTls.cpp b/src/helpers/web/DeviceTls.cpp
+new file mode 100644
+index 0000000..3250026
+--- /dev/null
++++ b/src/helpers/web/DeviceTls.cpp
+@@ -0,0 +1,148 @@
++#include "DeviceTls.h"
++
++#if (defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS) || defined(YLGR_TLS_HOST_TEST)
++#include <string.h>
++#include <mbedtls/ctr_drbg.h>
++#include <mbedtls/pk.h>
++#include <mbedtls/platform_util.h>
++#include <mbedtls/rsa.h>
++#include <mbedtls/sha256.h>
++#include <mbedtls/x509_crt.h>
++
++namespace ylgr_tls {
++namespace {
++constexpr uint32_t kVersion = 0x594C4701;
++static_assert(sizeof(Identity) == 2344, "Unexpected TLS record layout");
++
++struct Writer {
++  mbedtls_ctr_drbg_context random;
++  mbedtls_pk_context key;
++  mbedtls_mpi serial;
++  mbedtls_x509write_cert crt;
++
++  Writer() {
++    mbedtls_ctr_drbg_init(&random);
++    mbedtls_pk_init(&key);
++    mbedtls_mpi_init(&serial);
++    mbedtls_x509write_crt_init(&crt);
++  }
++  ~Writer() {
++    mbedtls_x509write_crt_free(&crt);
++    mbedtls_mpi_free(&serial);
++    mbedtls_pk_free(&key);
++    mbedtls_ctr_drbg_free(&random);
++  }
++
++  bool create(Identity& out, Entropy entropy, void* context) {
++    const unsigned char personalization[] = "ylgr/web-panel/v1";
++    if (!entropy || mbedtls_ctr_drbg_seed(&random, entropy, context, personalization,
++                                           sizeof(personalization) - 1) != 0) return false;
++    const auto* type = mbedtls_pk_info_from_type(MBEDTLS_PK_RSA);
++    if (!type || mbedtls_pk_setup(&key, type) != 0) return false;
++    if (mbedtls_rsa_gen_key(mbedtls_pk_rsa(key), mbedtls_ctr_drbg_random,
++                            &random, 2048, 65537) != 0) return false;
++
++    unsigned char number[16];
++    if (mbedtls_ctr_drbg_random(&random, number, sizeof(number)) != 0) return false;
++    number[0] = (number[0] & 0x7f) | 1;
++    if (mbedtls_mpi_read_binary(&serial, number, sizeof(number)) != 0) return false;
++    mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
++    mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
++    mbedtls_x509write_crt_set_subject_key(&crt, &key);
++    mbedtls_x509write_crt_set_issuer_key(&crt, &key);
++    // Initial setup must also work without Wi-Fi, NTP or an external RTC.
++    if (mbedtls_x509write_crt_set_serial(&crt, &serial) != 0 ||
++        mbedtls_x509write_crt_set_subject_name(&crt, "CN=ylgr.local") != 0 ||
++        mbedtls_x509write_crt_set_issuer_name(&crt, "CN=ylgr.local") != 0 ||
++        mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20491231235959") != 0 ||
++        mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1) != 0 ||
++        mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_DIGITAL_SIGNATURE |
++                                                  MBEDTLS_X509_KU_KEY_ENCIPHERMENT) != 0) return false;
++
++    // Mbed TLS writes DER backwards from the end of each buffer.
++    const int certLen = mbedtls_x509write_crt_der(&crt, out.cert, sizeof(out.cert),
++                                                  mbedtls_ctr_drbg_random, &random);
++    const int keyLen = mbedtls_pk_write_key_der(&key, out.key, sizeof(out.key));
++    if (certLen <= 0 || keyLen <= 0) return false;
++    out.version = kVersion;
++    out.certLen = static_cast<uint16_t>(certLen);
++    out.keyLen = static_cast<uint16_t>(keyLen);
++    memmove(out.cert, out.cert + sizeof(out.cert) - certLen, certLen);
++    memset(out.cert + certLen, 0, sizeof(out.cert) - certLen);
++    memmove(out.key, out.key + sizeof(out.key) - keyLen, keyLen);
++    mbedtls_platform_zeroize(out.key + keyLen, sizeof(out.key) - keyLen);
++    return mbedtls_sha256_ret(reinterpret_cast<const uint8_t*>(&out),
++                              offsetof(Identity, digest), out.digest, 0) == 0;
++  }
++};
++
++bool intact(const Identity& id) {
++  if (id.version != kVersion || !id.certLen || !id.keyLen ||
++      id.certLen > sizeof(id.cert) || id.keyLen > sizeof(id.key)) return false;
++  unsigned char digest[32];
++  return mbedtls_sha256_ret(reinterpret_cast<const uint8_t*>(&id),
++                            offsetof(Identity, digest), digest, 0) == 0 &&
++         memcmp(id.digest, digest, sizeof(digest)) == 0;
++}
++
++State failed(Identity& id, State reason) {
++  mbedtls_platform_zeroize(&id, sizeof(id));
++  return reason;
++}
++}  // namespace
++
++bool valid(const Identity& id) {
++  if (!intact(id)) return false;
++  mbedtls_x509_crt crt;
++  mbedtls_pk_context key;
++  mbedtls_x509_crt_init(&crt);
++  mbedtls_pk_init(&key);
++  const bool ok = mbedtls_x509_crt_parse_der(&crt, id.cert, id.certLen) == 0 &&
++                  mbedtls_pk_parse_key(&key, id.key, id.keyLen, nullptr, 0) == 0 &&
++                  mbedtls_pk_can_do(&key, MBEDTLS_PK_RSA) &&
++                  mbedtls_pk_get_bitlen(&key) == 2048 &&
++                  mbedtls_pk_check_pair(&crt.pk, &key) == 0;
++  mbedtls_pk_free(&key);
++  mbedtls_x509_crt_free(&crt);
++  return ok;
++}
++
++bool fingerprint(const Identity& id, char* out, size_t capacity) {
++  if (!out || !capacity) return false;
++  out[0] = 0;
++  unsigned char hash[32];
++  if (capacity < 65 || !valid(id) || mbedtls_sha256_ret(id.cert, id.certLen, hash, 0) != 0)
++    return false;
++  constexpr char digits[] = "0123456789abcdef";
++  for (size_t i = 0; i < sizeof(hash); ++i) {
++    out[i * 2] = digits[hash[i] >> 4];
++    out[i * 2 + 1] = digits[hash[i] & 15];
++  }
++  out[64] = 0;
++  return true;
++}
++
++State provision(Storage& store, Identity& id, Entropy entropy, void* context) {
++  mbedtls_platform_zeroize(&id, sizeof(id));
++  const auto status = store.load(id);
++  if (status == Read::Error) return failed(id, State::StorageError);
++  if (status == Read::Present) {
++    // Never quietly replace a previously trusted certificate on a read error.
++    return valid(id) ? State::Ready : failed(id, State::Invalid);
++  }
++
++  {
++    Writer writer;
++    if (!writer.create(id, entropy, context)) return failed(id, State::CryptoError);
++  }
++  if (!valid(id)) return failed(id, State::CryptoError);
++  unsigned char expected[sizeof(id.digest)];
++  memcpy(expected, id.digest, sizeof(expected));
++  if (!store.save(id)) return failed(id, State::StorageError);
++  mbedtls_platform_zeroize(&id, sizeof(id));
++  if (store.load(id) != Read::Present || !intact(id) ||
++      memcmp(expected, id.digest, sizeof(expected)) != 0) return failed(id, State::StorageError);
++  return State::Ready;
++}
++}  // namespace ylgr_tls
++#endif
+diff --git a/src/helpers/web/DeviceTls.h b/src/helpers/web/DeviceTls.h
+new file mode 100644
+index 0000000..d7be0d2
+--- /dev/null
++++ b/src/helpers/web/DeviceTls.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++namespace ylgr_tls {
++
++// One versioned NVS value. DER buffers are zero padded; the server receives
++// only the exact lengths. No pointer or library context is persisted.
++struct Identity {
++  uint32_t version;
++  uint16_t keyLen;
++  uint16_t certLen;
++  uint8_t key[1280];
++  uint8_t cert[1024];
++  uint8_t digest[32];
++};
++
++enum class Read { Missing, Present, Error };
++enum class State { Pending, Ready, StorageError, Invalid, CryptoError };
++
++struct Storage {
++  virtual Read load(Identity& identity) = 0;
++  virtual bool save(const Identity& identity) = 0;
++};
++
++using Entropy = int (*)(void*, unsigned char*, size_t);
++bool valid(const Identity& identity);
++bool fingerprint(const Identity& identity, char* out, size_t capacity);
++State provision(Storage& store, Identity& identity, Entropy entropy, void* context);
++
++#if defined(ESP_PLATFORM)
++void begin();
++State state();
++const Identity* active();
++#endif
++}  // namespace ylgr_tls
+diff --git a/src/helpers/web/DeviceTlsEsp32.cpp b/src/helpers/web/DeviceTlsEsp32.cpp
+new file mode 100644
+index 0000000..3a79f14
+--- /dev/null
++++ b/src/helpers/web/DeviceTlsEsp32.cpp
+@@ -0,0 +1,87 @@
++#include "DeviceTls.h"
++
++#if defined(ESP_PLATFORM) && defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#include <atomic>
++#include <string.h>
++#include <bootloader_random.h>
++#include <esp_random.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <mbedtls/platform_util.h>
++#include <nvs.h>
++
++namespace ylgr_tls {
++namespace {
++constexpr char kNamespace[] = "ylgr_https";
++constexpr char kRecord[] = "identity";
++Identity identity{};
++std::atomic<State> result{State::Pending};
++
++class NvsStore final : public Storage {
++public:
++  Read load(Identity& id) override {
++    nvs_handle_t handle;
++    esp_err_t rc = nvs_open(kNamespace, NVS_READONLY, &handle);
++    if (rc == ESP_ERR_NVS_NOT_FOUND) return Read::Missing;
++    if (rc != ESP_OK) return Read::Error;
++    size_t size = sizeof(id);
++    rc = nvs_get_blob(handle, kRecord, &id, &size);
++    nvs_close(handle);
++    if (rc == ESP_ERR_NVS_NOT_FOUND) return Read::Missing;
++    return rc == ESP_OK && size == sizeof(id) ? Read::Present : Read::Error;
++  }
++
++  bool save(const Identity& id) override {
++    nvs_handle_t handle;
++    if (nvs_open(kNamespace, NVS_READWRITE, &handle) != ESP_OK) return false;
++    const bool saved = nvs_set_blob(handle, kRecord, &id, sizeof(id)) == ESP_OK &&
++                       nvs_commit(handle) == ESP_OK;
++    nvs_close(handle);
++    return saved;
++  }
++};
++
++// Seed the library DRBG from hardware noise before setup initializes the ADC
++// or Wi-Fi. The worker must not enable an entropy peripheral during normal RX.
++struct BootSeed {
++  unsigned char data[96];
++  size_t used;
++} seed{};
++
++int consumeSeed(void* context, unsigned char* dest, size_t count) {
++  BootSeed& source = *static_cast<BootSeed*>(context);
++  if (count > sizeof(source.data) - source.used) return -1;
++  memcpy(dest, source.data + source.used, count);
++  mbedtls_platform_zeroize(source.data + source.used, count);
++  source.used += count;
++  return 0;
++}
++
++void worker(void*) {
++  NvsStore store;
++  const State status = provision(store, identity, consumeSeed, &seed);
++  mbedtls_platform_zeroize(&seed, sizeof(seed));
++  // Once Ready, both buffers stay immutable for the life of the web server,
++  // including panel restarts after Wi-Fi loss.
++  result.store(status, std::memory_order_release);
++  vTaskDelete(nullptr);
++}
++}  // namespace
++
++void begin() {
++  // Called exactly once, from setup(). Stay at idle priority so the watchdog
++  // and the radio loop can run during variable-duration RSA generation.
++  bootloader_random_enable();
++  esp_fill_random(seed.data, sizeof(seed.data));
++  bootloader_random_disable();
++  if (xTaskCreatePinnedToCore(worker, "ylgr_tls", 16384, nullptr, tskIDLE_PRIORITY,
++                              nullptr, 0) != pdPASS) {
++    mbedtls_platform_zeroize(&seed, sizeof(seed));
++    result.store(State::CryptoError, std::memory_order_release);
++  }
++}
++
++State state() { return result.load(std::memory_order_acquire); }
++const Identity* active() { return state() == State::Ready ? &identity : nullptr; }
++}  // namespace ylgr_tls
++#endif
+diff --git a/src/helpers/web/WebPanelServer.cpp b/src/helpers/web/WebPanelServer.cpp
+index 268fb1e..5ec69b0 100644
+--- a/src/helpers/web/WebPanelServer.cpp
++++ b/src/helpers/web/WebPanelServer.cpp
+@@ -10,7 +10,11 @@
+ #include <string.h>
+ #include "Update.h"
+ 
+-#include "../mqtt/generated/WebPanelCert.h"
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  #include "DeviceTls.h"
++#else
++  #include "../mqtt/generated/WebPanelCert.h"
++#endif
+ #if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
+   #include "WebHealth.h"
+ #endif
+@@ -328,6 +332,7 @@ const char kWebPanelLoginHtml[] PROGMEM = R"HTML(
+     }
+     async function login() {
+       const pwd = document.getElementById("password").value;
++      document.getElementById("password").value = "";
+       const res = await fetch("/login", { method:"POST", body: pwd });
+       const text = await res.text();
+       if (!res.ok) {
+@@ -769,13 +774,12 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+             </div>
+           </div>
+           <div class="field-card">
+-            <label class="label" for="privateKey">Private Key</label>
++            <label class="label" for="privateKey">Replace MeshCore identity (not TLS)</label>
+             <div class="inline-actions">
+               <input id="privateKey" type="password" placeholder="64-hex-char private key">
+-              <button id="copyPrivateKeyBtn" class="iconbtn" title="Copy private key">&#x2398;</button>
+               <button class="savebtn" data-prefix="set prv.key " data-input="privateKey">Save</button>
+             </div>
+-            <p class="panel-copy">Changing the private key requires a reboot to apply.</p>
++            <p class="panel-copy">Leave empty to keep the current identity. A replacement needs a reboot.</p>
+           </div>
+           <div class="field-card">
+             <label class="label" for="ownerInfo">Owner Info</label>
+@@ -2242,8 +2246,10 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+         redirectToLogin();
+         return { ok:false, text:"Unauthorized" };
+       }
++      const sensitive = /^\s*(?:..[|])?\s*(?:password|(?:set|get)\s+(?:prv\.key|wifi\.pwd|guest\.password))(?:\s|$)/i.test(cmd);
+       const recordHistory = options.recordHistory !== false;
+-      const updateInput = options.updateInput !== false;
++      const updateInput = !sensitive && options.updateInput !== false;
++      if (sensitive) document.getElementById("command").value = "";
+       return queueCommand(async () => {
+         if (updateInput) {
+           document.getElementById("command").value = cmd;
+@@ -2256,7 +2262,8 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+         }
+         const ok = res.ok && !isCommandError(text);
+         if (recordHistory) {
+-          appendHistory(cmd, text, ok);
++          if (sensitive) appendHistory("[private setting]", ok ? "OK" : "Change failed", ok);
++          else appendHistory(cmd, text, ok);
+         }
+         return { ok, text };
+       });
+@@ -2267,6 +2274,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+       const maxLength = Number.isFinite(input.maxLength) && input.maxLength > 0 ? input.maxLength : null;
+       const value = maxLength ? input.value.slice(0, maxLength) : input.value;
+       if (value !== input.value) input.value = value;
++      if (input.type === "password") input.value = "";
+       const result = await runCommand(prefix + value);
+       if (!result.ok) return;
+       if (inputId === "mqttIata") {
+@@ -2607,7 +2615,6 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+     document.getElementById("refreshRadioBtn").onclick = () => loadRadioConfig();
+     document.getElementById("reloadRadioPresetsBtn").onclick = () => loadRadioPresets();
+     document.getElementById("copyPublicKeyBtn").onclick = () => copyToClipboard(document.getElementById("publicKey").value, "Public key copied");
+-    document.getElementById("copyPrivateKeyBtn").onclick = () => copyToClipboard(document.getElementById("privateKey").value.toUpperCase(), "Private key copied");
+     document.getElementById("syncClockBtn").onclick = () => syncClock();
+     const ghostNodeModeSlider = document.getElementById("ghostNodeMode");
+     if (ghostNodeModeSlider) {
+@@ -2796,7 +2803,6 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+           () => loadField("get name", "nodeName", null, quiet),
+           () => loadField("get lat", "nodeLat", null, quiet),
+           () => loadField("get lon", "nodeLon", null, quiet),
+-          () => loadField("get prv.key", "privateKey", "uppercase", quiet),
+           () => loadField("get owner.info", "ownerInfo", "multiline", quiet)
+         ]);
+         await loadSection("Loading radio settings...", [
+@@ -2852,6 +2858,11 @@ bool WebPanelServer::start() {
+     return _server != nullptr;
+   }
+ 
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  const auto* identity = ylgr_tls::active();
++  const char* admin = _runner->getWebAdminPassword();
++  if (!identity || !admin || !*admin) return false;
++#endif
+   noteActivity();
+ 
+   httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
+@@ -2865,6 +2876,18 @@ bool WebPanelServer::start() {
+   config.httpd.stack_size = kWebServerStackSize;
+   config.httpd.task_priority = tskIDLE_PRIORITY + 2;
+   config.httpd.core_id = 0;
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  // IDF passes these buffers and lengths to Mbed TLS, which accepts exact DER.
++  #if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 5
++    config.servercert = identity->cert;
++    config.servercert_len = identity->certLen;
++  #else
++    config.cacert_pem = identity->cert;
++    config.cacert_len = identity->certLen;
++  #endif
++  config.prvtkey_pem = identity->key;
++  config.prvtkey_len = identity->keyLen;
++#else
+ #if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 5
+   config.servercert = reinterpret_cast<const uint8_t*>(mqtt_web_panel_cert::kServerCertPem);
+   config.servercert_len = sizeof(mqtt_web_panel_cert::kServerCertPem);
+@@ -2875,6 +2898,7 @@ bool WebPanelServer::start() {
+ #endif
+   config.prvtkey_pem = reinterpret_cast<const uint8_t*>(mqtt_web_panel_cert::kServerKeyPem);
+   config.prvtkey_len = sizeof(mqtt_web_panel_cert::kServerKeyPem);
++#endif
+ 
+   esp_err_t rc = httpd_ssl_start(&_server, &config);
+   if (rc != ESP_OK) {
+@@ -3151,7 +3175,8 @@ esp_err_t WebPanelServer::handleLogin(httpd_req_t* req) {
+     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+   }
+ 
+-  if (strcmp(password, ctx->self->_runner->getWebAdminPassword()) != 0) {
++  const char* admin = ctx->self->_runner->getWebAdminPassword();
++  if (!admin || !*admin || strcmp(password, admin) != 0) {
+     freeScratchBuffer(password);
+     WEB_PANEL_LOG("login denied");
+     return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Bad password");
+diff --git a/src/helpers/web/WebService.cpp b/src/helpers/web/WebService.cpp
+index 1b94976..d8dc72b 100644
+--- a/src/helpers/web/WebService.cpp
++++ b/src/helpers/web/WebService.cpp
+@@ -1,4 +1,7 @@
+ #include "WebService.h"
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  #include "DeviceTls.h"
++#endif
+ 
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+   #include <WiFi.h>
+@@ -65,6 +68,30 @@ bool WebService::setWebStatsEnabled(bool enabled) {
+   return savePrefs();
+ }
+ 
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++namespace {
++const char* tlsStatus() {
++  switch (ylgr_tls::state()) {
++    case ylgr_tls::State::Pending: return "pending";
++    case ylgr_tls::State::Ready: return "ready";
++    case ylgr_tls::State::StorageError: return "storage-error";
++    case ylgr_tls::State::Invalid: return "invalid";
++    default: return "generation-error";
++  }
++}
++}
++
++void WebService::formatFingerprintReply(char* reply, size_t reply_size) const {
++  const auto* id = ylgr_tls::active();
++  char hash[65];
++  if (id && ylgr_tls::fingerprint(*id, hash, sizeof(hash))) {
++    snprintf(reply, reply_size, "> SHA256 %s", hash);
++  } else {
++    snprintf(reply, reply_size, "> tls:%s", id ? "fingerprint-error" : tlsStatus());
++  }
++}
++#endif
++
+ void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+   if (_runner == nullptr || _prefs.web_enabled == 0) {
+@@ -72,6 +99,17 @@ void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
+     return;
+   }
+ 
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  if (!_runner->getWebAdminPassword()) {
++    snprintf(reply, reply_size, "> web:setup password via USB");
++    return;
++  }
++  if (!ylgr_tls::active()) {
++    snprintf(reply, reply_size, "> web:down tls:%s", tlsStatus());
++    return;
++  }
++#endif
++
+   if (_suspended_for_ota) {
+     snprintf(reply, reply_size, "> web:suspended ota");
+     return;
+@@ -91,7 +129,10 @@ void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
+ 
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+ void WebService::ensureWebServer() {
+-  const bool enabled = _runner != nullptr && _prefs.web_enabled != 0 && _network != nullptr && _network->isWifiConnected();
++  bool enabled = _runner != nullptr && _prefs.web_enabled != 0 && _network != nullptr && _network->isWifiConnected();
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  enabled = enabled && _runner->getWebAdminPassword() && ylgr_tls::active();
++#endif
+   _startup.update(_panel, enabled, _suspended_for_ota, millis());
+ }
+ #endif
+diff --git a/src/helpers/web/WebService.h b/src/helpers/web/WebService.h
+index 3f436d3..e43609c 100644
+--- a/src/helpers/web/WebService.h
++++ b/src/helpers/web/WebService.h
+@@ -27,6 +27,9 @@ public:
+   bool isWebStatsEnabled() const { return _prefs.web_stats_enabled != 0; }
+ 
+   void formatWebStatusReply(char* reply, size_t reply_size) const;
++#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++  void formatFingerprintReply(char* reply, size_t reply_size) const;
++#endif
+   bool isPanelRunning() const { return _panel.isRunning(); }
+   bool isPanelUnlocked() const { return _panel.hasSessionToken(); }
+ 
+diff --git a/variants/eastmesh_mqtt/platformio.ini b/variants/eastmesh_mqtt/platformio.ini
+index 00fd963..dc16ec3 100644
+--- a/variants/eastmesh_mqtt/platformio.ini
++++ b/variants/eastmesh_mqtt/platformio.ini
+@@ -233,25 +233,25 @@ lib_deps =
+ 
+ [env:heltec_v4_repeater_mqtt]
+ extends = heltec_v4_oled
++; This environment never generates or embeds a build-machine key.
++extra_scripts = merge-bin.py
+ build_unflags =
+   -D ESP32_CPU_FREQ=80
+ build_flags =
+   ${heltec_v4_oled.build_flags}
+   -D ESP32_CPU_FREQ=160
+-  -D ADVERT_NAME='"Heltec MQTT Repeater"'
++  -D YLGR_DEVICE_TLS=1
++  -D ADVERT_NAME='"Ylgr Repeater"'
++  -D MQTT_DEBUG=0
+   -D ADVERT_LAT=0.0
+   -D ADVERT_LON=0.0
+-  -D ADMIN_PASSWORD='"password"'
+   -D MAX_NEIGHBOURS=50
+   -D WITH_MQTT_UPLINK=1
+-  -D MQTT_DEBUG=1
+-  -D WIFI_SSID='"myssid"'
+-  -D WIFI_PWD='"mypwd"'
+   -D MQTT_DEFAULT_IATA='"UNSET"'
+   -D CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=1
+   -D ARDUINO_USB_CDC_ON_BOOT=1
+-  -D FIRMWARE_VERSION='"Ylgr v7.3.6 by RudyWolf"'
+-  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.6"'
++  -D FIRMWARE_VERSION='"Ylgr v7.3.7 by RudyWolf"'
++  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.7"'
+ build_src_filter = ${heltec_v4_oled.build_src_filter}
+   +<helpers/mqtt/*.cpp>
+   +<helpers/web/*.cpp>

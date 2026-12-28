@@ -1,6 +1,6 @@
 # Third-party notices
 
-Ylgr is firmware for two Heltec V4 boards, built on top of MeshCore and MeshCoreTel-firmware. This file lists what is ours, what is upstream, and what third-party components end up inside the published pager binary.
+Ylgr is firmware for two Heltec V4 boards, built on top of MeshCore and MeshCoreTel-firmware. This file lists what is ours, what is upstream, and what third-party components end up inside the published pager and hub applications.
 
 What is ours: the changes and new files written for Ylgr are source-available under the PolyForm Noncommercial License 1.0.0 (see `LICENSE` and `NOTICE`). That licence covers only our own work. The upstream parts of every modified file stay under their original licences: MeshCore and MeshCoreTel-firmware are MIT, and their full texts with all copyright lines are in `LICENSES/MIT-MeshCore.txt` and `LICENSES/MIT-MeshCoreTel-firmware.txt`. Fixes cherry-picked from upstream MeshCore stay MIT as well.
 
@@ -100,25 +100,27 @@ The pager binary statically links these LGPL-2.1 components:
 - Arduino_LPS22HB 1.0.3
 - the Arduino-ESP32 2.0.17 core and its WiFi, FS, SPIFFS, SPI and Wire libraries
 
-The tables above give the versions inside the released binary. The upstream trees are pinned by commit in `patches/sources.json`, but some PlatformIO library dependencies are declared as version ranges, so a fresh build may pick newer versions within those ranges. On request, the author provides the complete corresponding source of each released pager binary, with the exact library versions it was built from and the build recipe needed to modify and relink the LGPL components, for at least three years from the release date of that binary. Contact: itsrudywolf@gmail.com or an issue at https://github.com/therudywolf/ylgr/issues.
+The tables above give the versions inside the released binary. The upstream trees are pinned by commit in `patches/sources.json`, but some PlatformIO library dependencies are declared as version ranges, so a fresh build may pick newer versions within those ranges. On request, the author provides the complete corresponding source of each released pager or hub binary, with the exact library versions it was built from and the build recipe needed to modify and relink the LGPL components, for at least three years from the release date of that binary. To request the corresponding source, [open an issue](https://github.com/therudywolf/ylgr/issues) and include the release tag.
 
 Anyone can also rebuild from this repository: `python scripts/sources.py restore` and `python scripts/build.py pager` fetch the libraries and produce the image. To relink with a modified LGPL library, change it in the PlatformIO library folder of the build (or point `lib_deps` at your copy) and build again.
 
 ## Hub
 
-The hub (repeater) firmware is built from MeshCoreTel-firmware (MIT; copyright lines in `LICENSES/MIT-MeshCoreTel-firmware.txt`), environment `heltec_v4_repeater_mqtt`. Only source is published; hub binaries are not. The libraries below are fetched by PlatformIO at build time and are not redistributed in this repository.
+The headless Heltec V4.3 application uses MeshCoreTel-firmware (MIT, see `LICENSES/MIT-MeshCoreTel-firmware.txt`) and the `heltec_v4_repeater_mqtt` environment. Starting with v7.3.7, the release includes a separate library source archive alongside the application. Use the same tag for the Ylgr source and the pinned upstream tree. Run `python scripts/sources.py restore repeater` and `python scripts/build.py repeater --public` in a clean checkout. For a modified library, follow the instructions in the library archive, rebuild and relink. The written source offer above also applies to the hub. Modification for personal use and debugging of changes to the LGPL components are permitted.
+
+The hub includes code under LGPL-2.1 and LGPL-3.0. See the corresponding texts in `LICENSES/`, including GPL-3.0. The archive identifies the exact versions used for the build. The table also lists dependencies which may be present during compilation but omitted from the final application by the linker.
 
 | Library | Version | SPDX licence | Copyright holder | Source |
 |---|---|---|---|---|
-| AsyncTCP | 3.6.1 | LGPL-3.0 | ESP32Async and contributors | https://github.com/ESP32Async/AsyncTCP |
-| ESPAsyncWebServer | 3.10.3 | LGPL-3.0 | ESP32Async and contributors | https://github.com/ESP32Async/ESPAsyncWebServer |
+| AsyncTCP | 3.6.1 | LGPL-3.0-or-later | ESP32Async and contributors | https://github.com/ESP32Async/AsyncTCP |
+| ESPAsyncWebServer | 3.10.3 | LGPL-3.0-or-later | ESP32Async and contributors | https://github.com/ESP32Async/ESPAsyncWebServer |
 | AsyncElegantOTA | 2.2.8 | MIT (its `Hash.h` is LGPL-2.1-or-later) | Ayush Sharma | https://github.com/ayushsharma82/AsyncElegantOTA |
 | CRC32 | 2.0.1 | MIT | Christopher Baker | https://github.com/bakercp/CRC32 |
 | RadioLib | 7.8.1 | MIT | Jan Gromeš | https://github.com/jgromes/RadioLib |
 | ArduinoJson | 7.4.3 | MIT | Benoit Blanchon | https://github.com/bblanchon/ArduinoJson |
 | esp-mqtt, mbedTLS 2.28.7, WiFiClientSecure | as in Arduino-ESP32 2.0.17 | Apache-2.0 (esp-mqtt, mbedTLS), LGPL-2.1-or-later (WiFiClientSecure) | Espressif Systems; ARM Limited; Arduino and Espressif contributors | https://github.com/espressif/arduino-esp32 |
 
-The hub also uses Crypto, CayenneLPP, RTClib and the sensor libraries from the pager table with the same versions and licences. Anyone who builds and distributes hub binaries takes over the LGPL-3.0 and LGPL-2.1 obligations of these libraries.
+The hub also uses Crypto, CayenneLPP, RTClib, MicroNMEA, Arduino_LPS22HB and sensor libraries from the pager table. Arduino-ESP32 supplies the core, FS, SPIFFS, SD, Update, Preferences, SPI, Wire and WiFi. See the additional notices for AsyncElegantOTA, ArduinoJson, CRC32, FatFs, http_parser, libb64, Adafruit, Bosch and ST in `LICENSES/`. The board generates the TLS key at runtime.
 
 ## Tools
 

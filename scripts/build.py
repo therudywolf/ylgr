@@ -84,7 +84,18 @@ def main():
     project, env_name = TARGETS[args.target]
     if not os.path.isdir(os.path.join(ROOT, project)):
         sys.exit(f"[FATAL] нет папки {project}/: сначала python scripts/sources.py restore")
-    env = dict(os.environ, PLATFORMIO_CORE_DIR=CORE_DIR)
+    if args.public:
+        # Never pass local defines, private include paths or custom hooks to a release.
+        if os.path.exists(os.path.join(ROOT, project, "platformio.local.ini")):
+            sys.exit("[FATAL] --public requires a tree without platformio.local.ini")
+        if args.pio_args:
+            sys.exit("[FATAL] --public does not accept additional PlatformIO arguments")
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith("PLATFORMIO_") and
+               k.upper() not in ("CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS", "CPATH", "PYTHONPATH")}
+        env["PLATFORMIO_CORE_DIR"] = CORE_DIR
+    else:
+        env = dict(os.environ, PLATFORMIO_CORE_DIR=CORE_DIR)
     flags = [f"-D FIRMWARE_BUILD_DATE='\"{build_date()}\"'"]
     if args.target == "pager" and not args.public:
         prefix = _localcfg.hub_prefix()

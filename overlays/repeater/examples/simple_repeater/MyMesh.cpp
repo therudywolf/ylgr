@@ -423,9 +423,16 @@ void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
 
 uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp,
                                const uint8_t* data, size_t data_len, bool is_flood) {
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  if (!YlgrSetup::configured(_prefs.password)) return 0;
+#endif
   ClientInfo* client = NULL;
   if (data[0] == 0) {   // blank password, just check if sender is in ACL
     client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+    // Unknown clients must not fall through to a comparison of empty fields.
+    if (!client || (client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) return 0;
+#endif
     if (client == NULL) {
     #if MESH_DEBUG
       MESH_DEBUG_PRINTLN("Login, sender not in ACL");
@@ -1066,6 +1073,12 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     return;
   }
   ClientInfo* client = acl.getClientByIdx(i);
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  // Keep the ACL intact while USB setup is pending. A known peer can send
+  // commands directly, without making another login request.
+  if (!YlgrSetup::allowPeer(_prefs.password, _prefs.guest_password,
+                            (client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST)) return;
+#endif
 
   if (type == PAYLOAD_TYPE_REQ) { // request (from a Known admin client!)
     uint32_t timestamp;
@@ -1135,7 +1148,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       if (is_retry) {
         *reply = 0;
       } else {
-        handleCommand(sender_timestamp, command, reply);
+        dispatchCommand(sender_timestamp, command, reply, false);
       }
       int text_len = strlen(reply);
       if (text_len > 0) {
@@ -1307,7 +1320,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   StrHelper::strncpy(_prefs.node_name, ADVERT_NAME, sizeof(_prefs.node_name));
   _prefs.node_lat = ADVERT_LAT;
   _prefs.node_lon = ADVERT_LON;
+#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
   StrHelper::strncpy(_prefs.password, ADMIN_PASSWORD, sizeof(_prefs.password));
+#endif
   _prefs.freq = LORA_FREQ;
   _prefs.sf = LORA_SF;
   _prefs.bw = LORA_BW;
@@ -2206,6 +2221,10 @@ void MyMesh::prepareForOTAStart() {
 }
 
 void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
+  dispatchCommand(sender_timestamp, command, reply, sender_timestamp == 0);
+}
+
+void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *reply, bool usb) {
   // The periodic health probe must not feed its read requests to a region
   // import. Region rows start with indentation and are never matched here.
   if (region_load_active && strcmp(command, "stats-core") && strcmp(command, "stats-radio") &&
@@ -2275,7 +2294,11 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
         strcpy(reply, "Err - bad pubkey");
       }
     }
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  } else if (usb && sender_timestamp == 0 && strcmp(command, "get acl") == 0) {
+#else
   } else if (sender_timestamp == 0 && strcmp(command, "get acl") == 0) {
+#endif
     Serial.println("ACL:");
     for (int i = 0; i < acl.getNumClients(); i++) {
       auto c = acl.getClientByIdx(i);
@@ -2296,6 +2319,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       strcpy(reply, "OK - Discover sent");
     }
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  } else if (usb && sender_timestamp == 0 && strcmp(command, "get web.fingerprint") == 0) {
+    web.formatFingerprintReply(reply, 160);
+#endif
   } else if (strcmp(command, "get web.status") == 0 || strcmp(command, "get web") == 0) {
     web.formatWebStatusReply(reply, 160);
 #if defined(HELTEC_LORA_V4)
@@ -2539,7 +2566,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     }
 #endif
   } else{
-    _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
+    _cli.handleCommand(sender_timestamp, command, reply, usb);  // common CLI commands
   }
 }
 
@@ -2556,7 +2583,7 @@ void MyMesh::runWebCommand(const char* command, char* reply, size_t reply_size) 
 
   char command_buf[192];
   StrHelper::strncpy(command_buf, command, sizeof(command_buf));
-  handleCommand(0, command_buf, reply);
+  dispatchCommand(0, command_buf, reply, false);
   reply[reply_size - 1] = 0;
 }
 
@@ -2984,6 +3011,9 @@ void MyMesh::loop() {
     bool wifiRequired = isMqttActive();
 #if WITH_WEB_PANEL
     wifiRequired = wifiRequired || web.isWebEnabled();
+#endif
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+    wifiRequired = wifiRequired && network.getWifiSSID()[0] != 0;
 #endif
     if (_wifiAlarm.poll(now, wifiRequired, network.isWifiConnected())) {
       sendAdminAlert(ylgr::AlertKind::Wifi, "Хаб: Wi-Fi нет 30м (LoRa OK)");

@@ -10,7 +10,11 @@
 #include <string.h>
 #include "Update.h"
 
-#include "../mqtt/generated/WebPanelCert.h"
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  #include "DeviceTls.h"
+#else
+  #include "../mqtt/generated/WebPanelCert.h"
+#endif
 #if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
   #include "WebHealth.h"
 #endif
@@ -328,6 +332,7 @@ const char kWebPanelLoginHtml[] PROGMEM = R"HTML(
     }
     async function login() {
       const pwd = document.getElementById("password").value;
+      document.getElementById("password").value = "";
       const res = await fetch("/login", { method:"POST", body: pwd });
       const text = await res.text();
       if (!res.ok) {
@@ -769,13 +774,12 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
             </div>
           </div>
           <div class="field-card">
-            <label class="label" for="privateKey">Private Key</label>
+            <label class="label" for="privateKey">Replace MeshCore identity (not TLS)</label>
             <div class="inline-actions">
               <input id="privateKey" type="password" placeholder="64-hex-char private key">
-              <button id="copyPrivateKeyBtn" class="iconbtn" title="Copy private key">&#x2398;</button>
               <button class="savebtn" data-prefix="set prv.key " data-input="privateKey">Save</button>
             </div>
-            <p class="panel-copy">Changing the private key requires a reboot to apply.</p>
+            <p class="panel-copy">Leave empty to keep the current identity. A replacement needs a reboot.</p>
           </div>
           <div class="field-card">
             <label class="label" for="ownerInfo">Owner Info</label>
@@ -2242,8 +2246,10 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
         redirectToLogin();
         return { ok:false, text:"Unauthorized" };
       }
+      const sensitive = /^\s*(?:..[|])?\s*(?:password|(?:set|get)\s+(?:prv\.key|wifi\.pwd|guest\.password))(?:\s|$)/i.test(cmd);
       const recordHistory = options.recordHistory !== false;
-      const updateInput = options.updateInput !== false;
+      const updateInput = !sensitive && options.updateInput !== false;
+      if (sensitive) document.getElementById("command").value = "";
       return queueCommand(async () => {
         if (updateInput) {
           document.getElementById("command").value = cmd;
@@ -2256,7 +2262,8 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
         }
         const ok = res.ok && !isCommandError(text);
         if (recordHistory) {
-          appendHistory(cmd, text, ok);
+          if (sensitive) appendHistory("[private setting]", ok ? "OK" : "Change failed", ok);
+          else appendHistory(cmd, text, ok);
         }
         return { ok, text };
       });
@@ -2267,6 +2274,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
       const maxLength = Number.isFinite(input.maxLength) && input.maxLength > 0 ? input.maxLength : null;
       const value = maxLength ? input.value.slice(0, maxLength) : input.value;
       if (value !== input.value) input.value = value;
+      if (input.type === "password") input.value = "";
       const result = await runCommand(prefix + value);
       if (!result.ok) return;
       if (inputId === "mqttIata") {
@@ -2607,7 +2615,6 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
     document.getElementById("refreshRadioBtn").onclick = () => loadRadioConfig();
     document.getElementById("reloadRadioPresetsBtn").onclick = () => loadRadioPresets();
     document.getElementById("copyPublicKeyBtn").onclick = () => copyToClipboard(document.getElementById("publicKey").value, "Public key copied");
-    document.getElementById("copyPrivateKeyBtn").onclick = () => copyToClipboard(document.getElementById("privateKey").value.toUpperCase(), "Private key copied");
     document.getElementById("syncClockBtn").onclick = () => syncClock();
     const ghostNodeModeSlider = document.getElementById("ghostNodeMode");
     if (ghostNodeModeSlider) {
@@ -2796,7 +2803,6 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
           () => loadField("get name", "nodeName", null, quiet),
           () => loadField("get lat", "nodeLat", null, quiet),
           () => loadField("get lon", "nodeLon", null, quiet),
-          () => loadField("get prv.key", "privateKey", "uppercase", quiet),
           () => loadField("get owner.info", "ownerInfo", "multiline", quiet)
         ]);
         await loadSection("Loading radio settings...", [
@@ -2852,6 +2858,11 @@ bool WebPanelServer::start() {
     return _server != nullptr;
   }
 
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  const auto* identity = ylgr_tls::active();
+  const char* admin = _runner->getWebAdminPassword();
+  if (!identity || !admin || !*admin) return false;
+#endif
   noteActivity();
 
   httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
@@ -2865,6 +2876,18 @@ bool WebPanelServer::start() {
   config.httpd.stack_size = kWebServerStackSize;
   config.httpd.task_priority = tskIDLE_PRIORITY + 2;
   config.httpd.core_id = 0;
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  // IDF passes these buffers and lengths to Mbed TLS, which accepts exact DER.
+  #if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 5
+    config.servercert = identity->cert;
+    config.servercert_len = identity->certLen;
+  #else
+    config.cacert_pem = identity->cert;
+    config.cacert_len = identity->certLen;
+  #endif
+  config.prvtkey_pem = identity->key;
+  config.prvtkey_len = identity->keyLen;
+#else
 #if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 5
   config.servercert = reinterpret_cast<const uint8_t*>(mqtt_web_panel_cert::kServerCertPem);
   config.servercert_len = sizeof(mqtt_web_panel_cert::kServerCertPem);
@@ -2875,6 +2898,7 @@ bool WebPanelServer::start() {
 #endif
   config.prvtkey_pem = reinterpret_cast<const uint8_t*>(mqtt_web_panel_cert::kServerKeyPem);
   config.prvtkey_len = sizeof(mqtt_web_panel_cert::kServerKeyPem);
+#endif
 
   esp_err_t rc = httpd_ssl_start(&_server, &config);
   if (rc != ESP_OK) {
@@ -3151,7 +3175,8 @@ esp_err_t WebPanelServer::handleLogin(httpd_req_t* req) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
   }
 
-  if (strcmp(password, ctx->self->_runner->getWebAdminPassword()) != 0) {
+  const char* admin = ctx->self->_runner->getWebAdminPassword();
+  if (!admin || !*admin || strcmp(password, admin) != 0) {
     freeScratchBuffer(password);
     WEB_PANEL_LOG("login denied");
     return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Bad password");

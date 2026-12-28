@@ -35,6 +35,9 @@
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/ClientACL.h>
 #include <helpers/CommonCLI.h>
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  #include <helpers/YlgrSetup.h>
+#endif
 #include <helpers/IdentityStore.h>
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StatsHistory.h>
@@ -275,6 +278,7 @@ protected:
   void onControlDataRecv(mesh::Packet* packet) override;
 
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
+  void dispatchCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb);
 
 public:
   MyMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables);
@@ -328,7 +332,13 @@ public:
 
   void handleCommand(uint32_t sender_timestamp, char* command, char* reply);
   void runWebCommand(const char* command, char* reply, size_t reply_size) override;
-  const char* getWebAdminPassword() const override { return _prefs.password; }
+  const char* getWebAdminPassword() const override {
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+    return YlgrSetup::configured(_prefs.password);
+#else
+    return _prefs.password;
+#endif
+  }
   bool isWebStatsEnabled() const override;
   bool formatWebStatsSummaryJson(char* reply, size_t reply_size) override;
   bool formatWebStatsSeriesJson(const char* series, char* reply, size_t reply_size) override;

@@ -1,10 +1,7 @@
 name: verify
 
-# What the project stands on: the patch series over the upstream repositories must give exactly the trees recorded
-# in patches/sources.json, the pager's native tests must pass, and both firmwares must build. No ylgr.local.json here,
-# so the pager is built without a hub, as in a release. Hub images are built only as a check: each one embeds the
-# TLS key generated for its web panel, so they are never uploaded. Documentation-only changes skip this workflow;
-# scripts/check.py still runs on them in secret-scan.yml.
+# Restore both pinned trees. Only the public hub profile is eligible for packaging.
+# Releases are published separately after checking the exact main commit and its assets.
 
 on:
   push:
@@ -52,6 +49,9 @@ jobs:
       - name: Restore the upstream clones from the patch series and compare trees
         run: python scripts/sources.py restore
 
+      - name: First boot, persistence, error handling and an in-memory TLS connection
+        run: python3 -IB tools/release_check/device_tls.py
+
       - name: Pager PA modes and packet queue on the host
         run: |
           g++ -std=c++17 -O1 -Wall -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie \
@@ -83,8 +83,18 @@ jobs:
       - name: Build the pager (no hub set, no local paths)
         run: python scripts/build.py pager --public
 
-      - name: Build the repeater hub (check only, never uploaded)
-        run: python scripts/build.py repeater --public
+      - name: Build and verify the neutral repeater application
+        run: |
+          python scripts/build.py repeater --public
+          python -IB tools/release_check/hub_release.py --package "$RUNNER_TEMP/public-hub"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: ylgr-hub-${{ github.sha }}
+          path: ${{ runner.temp }}/public-hub/
+          if-no-files-found: error
+          retention-days: 7
 
       - uses: actions/upload-artifact@v4
         with:

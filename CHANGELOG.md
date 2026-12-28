@@ -1,8 +1,24 @@
 # Changelog
 
-All notable changes to Ylgr are documented in this file. The pager and the hub have separate version numbers, so every section names its firmware. Pager releases are tagged `pager-vX.Y.Z`; the hub is never released as a binary.
+All notable changes to Ylgr are documented in this file. The pager and the hub have separate version numbers, so every section names its firmware. Pager tags use `pager-vX.Y.Z` and hub tags use `hub-vX.Y.Z`. Public hub application images start with v7.3.7.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Hub v7.3.7 — 2026-12-28
+
+### Added
+
+- First public application for the headless Heltec V4.3. The board generates a self-signed certificate and RSA-2048 key with Mbed TLS, verifies the NVS record after writing and reuses it on reboot. USB command `get web.fingerprint` reports the certificate SHA-256.
+- Host checks cover first boot, persistence, invalid records, failed saves and a TLS connection. The release includes the application, library sources, rebuild instructions, notices and checksums.
+
+### Changed
+
+- Fresh installations have no factory login, Wi-Fi credentials or enabled MQTT brokers. Set the first administrator password over USB. The panel waits for credentials and a valid key pair. Valid existing settings can be reused. Password updates verify the saved record and the web console hides sensitive commands.
+- Public builds ignore inherited PlatformIO options. The release check rejects local profiles, legacy key material and invalid application images.
+
+### Upgrade and rollback
+
+- After upgrading from a build with an embedded certificate, verify the new fingerprint over USB. See [first start](docs/HUB-SETUP.md). Keep a private backup and your former application for rollback. Hardware operation is outside the host tests.
 
 ## Pager v9.0.2 — 2026-12-28
 
@@ -10,14 +26,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Heltec V4.2 pagers with the GC1109 can switch between Eco, Normal and Turbo. Hold the PA row in the menu to cycle through them. The home screen shows the saved mode. Previous Eco and Turbo selections keep their numeric values.
 - Normal boosts only the selected outgoing text or command on retry or on a recently weak link. SOS can temporarily override all three modes without changing the saved selection.
-- The [MOW profile](docs/integrations/meshcoretel_mow.json) provides the matching receive settings for Vitnir SDR.
+- The [MOW profile](https://github.com/therudywolf/ylgr/blob/pager-v9.0.2/docs/integrations/meshcoretel_mow.json) provides the matching receive settings for Vitnir SDR.
 
 ### Fixed
 
 - A queued retry can no longer boost an unrelated packet. Failed sends, timeouts and reused packet slots cannot leak a boost request.
 - Reject invalid TX power and report failures when applying or saving changes. Preserve the previous settings file if a write fails.
 
-2026-12-28 10:45 MSK | Pager PA modes and queue, OLED preview, demo and host tests | Previous source revision 27cc709 and pager-v9.0.1 | Check the selected mode and driver status after startup.
+The public build has no preset repeater. On a device with saved preferences, the existing choice is retained.
 
 ## Hub v7.3.6 — 2026-12-28 (source only)
 
@@ -27,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - TX telemetry reports elapsed transmit time without copying signal measurements from a previous reception. A direct packet with no hops left keeps its direct route.
 - The MQTT TX switch accepts only `on` or `off`. A failed save returns an error and leaves the running setting unchanged. Writes use a verified temporary file and a recovery copy. TX publication still defaults to off.
 
-2026-12-28 09:00 MSK | Hub TX diagnostics, MQTT and host regression tests | Repeater series, bench and reference | Previous source revision a790f05 | Check TX state, retained settings and observer data after restart.
+The hub release contains source only. Each installation builds its own firmware with a unique TLS key for the web panel.
 
 ## Pager v9.0.1 — 2026-12-28
 

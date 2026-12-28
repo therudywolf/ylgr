@@ -8,6 +8,9 @@
 #include "MyMesh.h"
 #include <helpers/ArchiveStorage.h>
 #include <helpers/YlgrCommand.h>
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  #include <helpers/web/DeviceTls.h>
+#endif
 
 #ifdef DISPLAY_CLASS
   #include "UITask.h"
@@ -75,6 +78,9 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
 
+#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+  ylgr_tls::begin();  // sample hardware entropy before ADC or Wi-Fi initialization
+#endif
   board.begin();
   archive.begin();
 
@@ -169,7 +175,9 @@ void loop() {
     int input = Serial.read();
     if (input < 0) break;
     char c = static_cast<char>(input);
+#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
     if (c != '\n' && c != 0) Serial.print(c);
+#endif
     const auto status = command.push(c);
     if (status == YlgrCommand::SerialLine::Pending) continue;
 

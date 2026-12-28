@@ -7,3 +7,7 @@ overlays/** -text
 *.png binary
 *.jpg binary
 *.bin binary
+
+# Distribution archives use the text-only release guides.
+docs/readme/cover.*.png export-ignore
+docs/img/pager-screens.png export-ignore

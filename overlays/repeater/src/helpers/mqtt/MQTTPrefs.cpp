@@ -40,7 +40,9 @@ ReadResult readPrefs(FILESYSTEM* fs, const char* path, MQTTPrefs& data, bool exa
 void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
   memset(&prefs, 0, sizeof(prefs));
   prefs.magic = kMagic;
+#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
   prefs.enabled_mask = 0x01;
+#endif
   prefs.packets_enabled = 1;
   prefs.raw_enabled = 0;
   prefs.status_enabled = 1;
@@ -50,11 +52,13 @@ void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
   prefs.legacy_wifi_powersave = 0;
   prefs.status_interval_ms = kFixedStatusIntervalMs;
   StrHelper::strncpy(prefs.iata, MQTT_DEFAULT_IATA, sizeof(prefs.iata));
+#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
 #ifdef WIFI_SSID
   StrHelper::strncpy(prefs.legacy_wifi_ssid, WIFI_SSID, sizeof(prefs.legacy_wifi_ssid));
 #endif
 #ifdef WIFI_PWD
   StrHelper::strncpy(prefs.legacy_wifi_pwd, WIFI_PWD, sizeof(prefs.legacy_wifi_pwd));
+#endif
 #endif
 }
 

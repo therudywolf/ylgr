@@ -2,15 +2,13 @@
 
 [English](README.md) · **Русский**
 
-<p align="center">
-  <img src="docs/readme/cover.ru.png" width="720" alt="Ylgr · пейджер и ретранслятор в сети MeshCore">
-</p>
+[Пейджер v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Репитер v7.3.7 · прошивка](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.7)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. На пейджере v9.0.2 с Heltec V4.2 доступны режимы ЭКО, НОРМАЛ и ТУРБО. В [выпуске v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 и новее пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. В v7.3.6 добавлена диагностика мощности и улучшено сохранение настроек MQTT. Для репитера доступны только исходники. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
+Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. На пейджере v9.0.2 с Heltec V4.2 доступны режимы ЭКО, НОРМАЛ и ТУРБО. В [выпуске v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 и новее пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. Репитер v7.3.7 создаёт собственный ключ и сертификат HTTPS на плате. Перед входом в панель пройдите [первую настройку по USB](docs/HUB-SETUP.md#первый-запуск). Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
 
 *Ylgr* по-древнескандинавски «волчица». Раньше проект назывался MeshWolf.
 
@@ -71,7 +69,7 @@ flowchart TB
 
 ## Быстрый старт
 
-Нужны Python 3.10+ и git, а также [PlatformIO](https://platformio.org/), [esptool](https://github.com/espressif/esptool) и pyserial: `python -m pip install platformio esptool pyserial` (esptool под GPL-2.0-or-later, в репо его нет). Для сборки хаба нужен ещё `openssl`, им делается сертификат веб-панели; на Windows подойдёт тот, что идёт с Git.
+Нужны Python 3.10+ и git, а также [PlatformIO](https://platformio.org/), [esptool](https://github.com/espressif/esptool) и pyserial: `python -m pip install platformio esptool pyserial` (esptool под GPL-2.0-or-later, в репо его нет).
 
 ```powershell
 python scripts/sources.py restore           # клоны MeshCore и MeshCoreTel-firmware, накат patches/, сверка деревьев
@@ -84,20 +82,20 @@ python scripts/build.py pager               # или repeater
 
 Файл `ylgr.local.json` с настройками плат остаётся локальным. Префикс ключа репитера для пейджера необязателен. Выбрать узел можно в «Сервис → Выбор репитера». Флаг WEB_PUBLIC_HEALTH=1 включает локальный HTTP-опрос при работающей веб-панели.
 
-Готовые образы пейджера лежат на [странице выпусков](https://github.com/therudywolf/ylgr/releases), их собирает CI командой `build.py pager --public`. Образов хаба нет: каждая сборка хаба вшивает закрытый ключ TLS-сертификата своей веб-панели.
+В [выпусках](https://github.com/therudywolf/ylgr/releases) есть отдельные образы для двух плат и суммы SHA-256. Для публичной сборки репитера выполните `python scripts/build.py repeater --public` в чистой копии исходников. На чистой плате нет общего пароля и параметров Wi-Fi, брокеры MQTT отключены.
 
 ## Чего здесь нет
 
 - клонов upstream `MeshCore/` и `MeshCoreTel-firmware/`: `sources.py restore` поднимает их из `patches/`
 - дампов флеша (`boot_nvs_ota.bin`, `spiffs*.bin`, `backups/`): в них ключи узла, контакты, настройки Wi-Fi и MQTT
-- бинарников хаба и `src/helpers/mqtt/generated/WebPanelCert.h` (закрытый ключ TLS)
+- резервных копий плат, личных сборок и ключей прежних версий веб-панели
 - `ylgr.local.json` с вашим префиксом ключа и MAC
 - паролей Wi-Fi и MQTT, PIN BLE, паролей админа: они задаются на устройстве, а не при сборке
 
 ## Раскладка
 
 ```text
-patches/pager/, patches/repeater/   серии из 6 и 4 патчей, базы и деревья в sources.json
+patches/pager/, patches/repeater/   серии из 7 и 6 патчей, базы и деревья в sources.json
 overlays/pager/, overlays/repeater/ изменённые файлы целиком, как после патча: читать и сравнивать
 scripts/                            build.py, sources.py, flash_safe.py, flash_repeater_safe.py, check.py, генераторы шрифта и иконки
 tools/ui_preview/                   экраны OLED на ПК из реального кода C++

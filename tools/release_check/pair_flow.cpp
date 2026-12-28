@@ -85,7 +85,8 @@ struct MyMesh : Clock {
     const int used = loginReply(&user, body, n);
     return Frame(reply_data, reply_data + used);
   }
-  void handleCommand(uint32_t, char* command, char* reply) {
+  void dispatchCommand(uint32_t, char* command, char* reply, bool usb) {
+    CHECK(!usb);  // A remote frame must never acquire serial-console privileges.
     *reply = 0;
 #include "cli_command.inc"
   }
