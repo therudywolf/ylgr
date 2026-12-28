@@ -40,11 +40,26 @@ jobs:
 
       - name: Scripts compile and pass the static checks
         run: |
-          python -m py_compile scripts/*.py tools/ui_preview/*.py
+          python -m py_compile scripts/*.py tools/ui_preview/*.py tools/release_check/*.py tools/repeater_bench/*.py
           python scripts/check.py
+          python -IB tools/release_check/verify_pair.py
+
+      - name: Pager timers and paired STATUS, LOGIN and CLI on simulated hardware
+        run: |
+          python3 -IB tools/release_check/pager_power.py
+          python3 -IB tools/release_check/pair_flow.py
 
       - name: Restore the upstream clones from the patch series and compare trees
         run: python scripts/sources.py restore
+
+      - name: Pair contracts and repeater recovery, including RF disabled
+        run: |
+          g++ -std=c++17 -Wall -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie \
+            -I MeshCore/src -I MeshCore/examples/companion_radio \
+            -I MeshCoreTel-firmware/src -I MeshCoreTel-firmware/examples/simple_repeater \
+            tools/release_check/pair.cpp -o "$RUNNER_TEMP/ylgr-pair"
+          "$RUNNER_TEMP/ylgr-pair"
+          python3 -IB tools/repeater_bench/run.py --sanitize --with-rf-kill
 
       - uses: actions/cache@v4
         with:

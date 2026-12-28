@@ -1,6 +1,26 @@
 #pragma once
 
 #include <stddef.h>
+#include <string.h>
+
+namespace WebPanelText {
+
+// Only for the login and command bodies consumed as C strings. Read the
+// entire body before rejecting embedded NULs, even across receive boundaries.
+template <typename Receive>
+bool readBody(char* buffer, size_t capacity, size_t length, Receive receive) {
+  if (!buffer || length == 0 || length >= capacity) return false;
+  size_t offset = 0;
+  while (offset < length) {
+    const int count = receive(buffer + offset, length - offset);
+    if (count <= 0 || static_cast<size_t>(count) > length - offset) return false;
+    offset += static_cast<size_t>(count);
+  }
+  buffer[length] = 0;
+  return memchr(buffer, 0, length) == nullptr;
+}
+
+}  // namespace WebPanelText
 
 #if defined(ESP_PLATFORM)
   #include <WiFi.h>
@@ -40,6 +60,10 @@ public:
 
   void setCommandRunner(WebPanelCommandRunner* runner);
   bool start();
+#if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+  bool startRedirectServer();
+  bool isRedirectRunning() const { return _redirect_server != nullptr; }
+#endif
   void stop();
   void stopRedirectServer();
   bool isRunning() const;
@@ -69,7 +93,7 @@ private:
   static esp_err_t handleLogin(httpd_req_t* req);
   static esp_err_t handleCommand(httpd_req_t* req);
   static esp_err_t handleStats(httpd_req_t* req);
-#if defined(WEB_PUBLIC_HEALTH)
+#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
   static esp_err_t handleHealth(httpd_req_t* req);
 #endif
   static esp_err_t handleOtaRedirect(httpd_req_t* req);

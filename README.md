@@ -10,11 +10,11 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-Custom [MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards: a pocket pager with an OLED screen and a Cyrillic interface, and a headless repeater hub with Wi-Fi and MQTT. Both are tuned for the Moscow MeshCore network MOW ([meshcoretel.ru](https://meshcoretel.ru/)), and the repo keeps them as patch series on top of the upstream projects.
+[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.0 is a stable release. Hub v7.3.4 is a source candidate with host tests pending hardware acceptance. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
 
 *Ylgr* is Old Norse for "she-wolf". The project was called MeshWolf before.
 
-![Pager screens rendered on a PC from the real drawing code, with invented names](docs/img/pager-screens.png)
+[Pager demo](tools/pager_demo/README.md) · [Pair checks](tools/release_check/README.md) · [Repeater bench](tools/repeater_bench/README.md)
 
 ```mermaid
 flowchart TB
@@ -33,18 +33,18 @@ flowchart TB
 
 Pager, Heltec V4.2 with OLED, on MeshCore v1.18.0:
 
-- Russian text on the 128x64 screen: a generated 5x7 Cyrillic font (`scripts/gen_cyrillic_font.py`) and seven screens: home, inbox, contacts, air, hub, system, menu
-- only direct messages and `@mentions` of the node reach the screen and the LED; channel chatter still goes to the phone over BLE. The inbox keeps 16 messages in flash across reboots
+- Cyrillic OLED interface, three profiles and seven tabs. The repeater controls live under Tools and diagnostics under Menu.
+- Up to 32 direct messages and mentions in flash, 64 recent channel messages shared in RAM and 15 quick replies.
 - ESP32-S3 light sleep between packets on battery, with wake-up on a LoRa packet (DIO1) or the button
 - battery: LiPo curve, measured discharge on the system page, charger detection without USB data, power-off on a low median voltage
 - SOS session: a channel message plus direct messages to up to 3 favourites with delivery ACK and up to 3 attempts
-- hub page and LoRa remote for one repeater of yours: ping, coverage test, trace, Wi-Fi status, LNA on or off, reboot
+- Choose a repeater from the contact list on the device. Status requires at least guest access. Remote commands require administrator privileges.
 - reset diagnostics (`/wolf_rst.bin`, `/wolf_boot.txt`), a display watchdog with I2C bus recovery, fewer SPIFFS writes
 - 7 fixes cherry-picked from MeshCore 1.19.0
 
 Hub, Heltec V4.3 without a screen (KCT8103L amplifier), on [MeshCoreTel-firmware](https://github.com/VBart/MeshCoreTel-firmware) v1.2.0 (commit `9aec474`: the release plus two later upstream commits, CAD support among them):
 
-- Wi-Fi 2.4 GHz with four TX power profiles, WPA2 minimum with PMF, reconnect backoff and a watchdog for "connected but dead" links; web panel and MQTT uplink from upstream
+- Wi-Fi retries account for DHCP. MQTT reconnects independently of the local web panel. Hardware recovery tests are pending.
 - radio fixes from MeshCore v1.18.0 (LBT on preamble detection, randomised direct ACK retransmit) and 3 fixes from 1.19.0
 - Auto-LNA: bypasses the KCT8103L receive amplifier when the noise floor stays above -82 dBm for 4 minutes, and turns it back on 5 minutes later
 - a 20-minute RX watchdog that restarts the radio without a reboot, a task watchdog and a heap guard
@@ -67,7 +67,7 @@ Never power a board with its radio running and no 868 MHz antenna attached: the 
 
 ## Network profile
 
-MOW: 868.731 MHz, bandwidth 62.5 kHz, SF7, CR 4/7, 2-byte path hash (`path.hash.mode 1`). The pager's system page checks these values and offers to apply them.
+[MeshCoreTel MOW](docs/MESHCORETEL.md) uses 868.731 MHz, 62.5 kHz bandwidth, SF7, CR 4/7 and two-byte path hashes. Clean installs start with different settings. On the hub, configure the radio, hash mode and observer region separately.
 
 ## Quick start
 
@@ -76,13 +76,13 @@ You need Python 3.10+ and git, plus [PlatformIO](https://platformio.org/), [espt
 ```powershell
 python scripts/sources.py restore           # clone MeshCore and MeshCoreTel-firmware, apply patches/, check the trees
 python scripts/build.py pager               # or: repeater
-python scripts/flash_safe.py --port COM5 --backup             # pager; on Linux e.g. --port /dev/ttyACM0
-python scripts/flash_repeater_safe.py --port COM6 --backup    # hub: stays in the ROM bootloader, radio off
 ```
 
-`build.py` builds in its own PlatformIO folder `~/.platformio-ylgr`, so the toolchains of your other PlatformIO projects stay as they are. The flash scripts write only the application at `0x10000`: the bootloader, NVS (node keys) and SPIFFS (contacts, channels, settings) stay untouched, and `--backup` saves NVS and SPIFFS first. Never run `esptool erase_flash` and never write a merged image (`*_merged.bin`) at `0x0`: both wipe the node's keys, contacts and settings.
+The build uses `~/.platformio-ylgr` and does not access the board. Before installation, confirm the board role and identity, image checksum and active slot. Fit an 868 MHz antenna before starting the radio.
 
-Your own boards and hub go into `ylgr.local.json` (copy `ylgr.example.json`; the file is git-ignored): the hub's public key prefix for the pager's hub page, the boards' MAC addresses so the scripts find the right port and refuse other ESP32s, and extra build flags such as `WEB_PUBLIC_HEALTH=1` for the hub.
+Use `scripts/flash_safe.py` for the pager or `scripts/flash_repeater_safe.py` for the hub. Choose only the matching script. **With `--backup`, the script saves NVS and SPIFFS and immediately writes the application to `0x10000`.** Keep a copy of the previous application separately. Do not erase flash or use merged images. See the [update guide](docs/REFERENCE.md).
+
+Keep board settings in the ignored file `ylgr.local.json`. A build-time hub prefix is optional. Select a repeater from contacts using the pager menu. WEB_PUBLIC_HEALTH=1 enables local HTTP monitoring when the web service runs.
 
 Prebuilt pager images are on the [releases page](https://github.com/therudywolf/ylgr/releases), built by CI with `build.py pager --public`. There are no hub images: every hub build embeds the private key of its web panel's TLS certificate.
 
@@ -97,26 +97,37 @@ Prebuilt pager images are on the [releases page](https://github.com/therudywolf/
 ## Repository layout
 
 ```text
-patches/pager/, patches/repeater/   one patch each on top of the upstream base; sources.json pins base, branch and tree
+patches/pager/, patches/repeater/   5 pager and 3 repeater patches, bases and trees in sources.json
 overlays/pager/, overlays/repeater/ the changed files as they are after the patch, for reading and diffing
 scripts/                            build.py, sources.py, flash_safe.py, flash_repeater_safe.py, check.py, font and icon generators
-tools/ui_preview/                   pager screens rendered on a PC from the real CyberUI.h (Docker with g++, Pillow)
-docs/                               REFERENCE.md, HUB-HEALTH.md, ROADMAP.md (Russian)
+tools/ui_preview/                   host preview of the OLED rendering code
+tools/release_check/                pair compatibility, simulated sleep and power
+tools/repeater_bench/               offline repeater bench
+docs/                               REFERENCE.md, MESHCORETEL.md, REPEATER-AUDIT.md, HUB-HEALTH.md, ROADMAP.md
 ```
 
-After a change in a clone: commit there, then `python scripts/sources.py save` writes the patch and the overlays and updates `sources.json`.
+After committing in the clone, use `python scripts/sources.py save pager` or `python scripts/sources.py save repeater` for the changed role to refresh its patches, overlays and tree.
 
 ## Checks
 
+Run the following from the source ZIP or a Git checkout on Linux or Ubuntu WSL with Python 3 and g++.
+
 ```sh
-python scripts/check.py                               # links, control characters, font, changelog, forbidden files
-python scripts/sources.py restore --dest ../ylgr-test # patches apply to upstream and give the pinned trees
+python3 -IB tools/release_check/verify_pair.py
+python3 -IB tools/release_check/pager_power.py
+python3 -IB tools/release_check/pair_flow.py
+```
+
+After restoring the clones to the project root, run the [repeater bench](tools/repeater_bench/README.md) and the pager tests. The v9.0.0 `native` profile has 101 active tests.
+
+```sh
+python3 -IB tools/repeater_bench/run.py --sanitize --with-rf-kill
 PLATFORMIO_CORE_DIR=~/.platformio-ylgr pio test -d MeshCore -e native
 ```
 
-The last line runs 51 native tests (MeshCore's own suite plus ours) on the restored pager clone. They need g++ on the host; on Windows run them in WSL or Docker.
+In a Git checkout, also run `python scripts/check.py` for the file, link, font and version checks.
 
-CI runs `check.py` and a gitleaks scan of the full history on every push. Pushes to `main` and pull requests that change more than documentation also restore the clones from the patches, run the native tests and build both firmwares.
+CI runs `check.py` and gitleaks. Code changes on the main branch and pull requests also run the offline scenarios, check the restored sources, test the pager and build both targets.
 
 ## Disclaimer
 

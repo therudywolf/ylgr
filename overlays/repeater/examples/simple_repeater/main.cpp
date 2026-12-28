@@ -7,6 +7,7 @@
 
 #include "MyMesh.h"
 #include <helpers/ArchiveStorage.h>
+#include <helpers/YlgrCommand.h>
 
 #ifdef DISPLAY_CLASS
   #include "UITask.h"
@@ -23,7 +24,7 @@ void halt() {
   while (1) ;
 }
 
-static char command[160];
+static YlgrCommand::SerialLine command;
 
 // For power saving
 unsigned long POWERSAVING_FIRSTSLEEP_SECS = 120; // The first sleep (if enabled) from boot
@@ -132,8 +133,6 @@ void setup() {
   Serial.println("[RF-SAFE] LORA_RF_KILL=1 active: KCT8103L VFEM=0V & SX1262 TX locked OFF (antenna-less Wi-Fi test mode)");
 #endif
 
-  command[0] = 0;
-
   sensors.begin();
 
   the_mesh.begin(fs, &archive);
@@ -165,30 +164,27 @@ void loop() {
   board.updateFanControl();
 #endif
 
-  int len = strlen(command);
-  while (Serial.available() && len < sizeof(command)-1) {
-    char c = Serial.read();
-    if (c != '\n') {
-      command[len++] = c;
-      command[len] = 0;
-      Serial.print(c);
-    }
-    if (c == '\r') break;
-  }
-  if (len == sizeof(command)-1) {  // command buffer full
-    command[sizeof(command)-1] = '\r';
-  }
+  // Limit work per loop even if a terminal sends a long unterminated line.
+  for (size_t i = 0; i < sizeof(command.data) && Serial.available(); ++i) {
+    int input = Serial.read();
+    if (input < 0) break;
+    char c = static_cast<char>(input);
+    if (c != '\n' && c != 0) Serial.print(c);
+    const auto status = command.push(c);
+    if (status == YlgrCommand::SerialLine::Pending) continue;
 
-  if (len > 0 && command[len - 1] == '\r') {  // received complete line
     Serial.print('\n');
-    command[len - 1] = 0;  // replace newline with C string null terminator
-    char reply[160];
-    the_mesh.handleCommand(0, command, reply);  // NOTE: there is no sender_timestamp via serial!
+    if (status == YlgrCommand::SerialLine::Rejected) {
+      Serial.println("  -> Error, invalid or too long command");
+      break;
+    }
+    char reply[160] = {};
+    the_mesh.handleCommand(0, command.data, reply);  // no sender timestamp via serial
     if (reply[0]) {
       Serial.print("  -> "); Serial.println(reply);
     }
 
-    command[0] = 0;  // reset command buffer
+    break;
   }
 
 #if defined(PIN_USER_BTN) && defined(_SEEED_SENSECAP_SOLAR_H_)

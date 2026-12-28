@@ -1,4 +1,5 @@
 #include "WebPanelServer.h"
+#include "WebPanelStartup.h"
 
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
 
@@ -10,6 +11,15 @@
 #include "Update.h"
 
 #include "../mqtt/generated/WebPanelCert.h"
+#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
+  #include "WebHealth.h"
+#endif
+
+#ifdef FIRMWARE_VERSION
+  #define WEB_PANEL_VERSION FIRMWARE_VERSION
+#else
+  #define WEB_PANEL_VERSION ""
+#endif
 
 namespace {
 
@@ -209,109 +219,14 @@ esp_err_t sendLegacyStatsBundle(httpd_req_t* req, WebPanelCommandRunner* runner,
   return rc;
 }
 
-#if defined(WEB_PUBLIC_HEALTH)
-// Ylgr: read-only health summary for external monitoring (any script in the LAN). Served without login over plain HTTP
-// (port 80), so a poll costs no TLS handshake. Carries only the firmware version, the core/radio/packet counters and the
-// Wi-Fi link state: no SSID, no IP, no settings, no commands. Compiled in only with -D WEB_PUBLIC_HEALTH=1.
-// The whole answer is assembled first and sent with one httpd_resp_send(): sent in chunks it took ~30 small TCP writes,
-// each waiting for an ACK on a slow Wi-Fi link (measured: 2 s median and 1 timeout in 20 polls, now ~0.1 s).
-constexpr size_t kHealthJsonSize = 1024;
-
-bool healthAppend(char* out, size_t& n, const char* text) {
-  const size_t len = strlen(text);
-  if (n + len >= kHealthJsonSize) return false;
-  memcpy(out + n, text, len);
-  n += len;
-  out[n] = 0;
-  return true;
-}
-
+#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
+// One response with Content-Length. Chunked writes stalled on slow links.
 esp_err_t sendHealthJson(httpd_req_t* req, WebPanelCommandRunner* runner, char* reply) {
-  static const struct {
-    const char* key;
-    const char* command;
-  } fields[] = {
-      {"core", "stats-core"},
-      {"radio", "stats-radio"},
-      {"packets", "stats-packets"},
-  };
-
-  char* out = allocScratchBuffer(kHealthJsonSize);
-  if (out == nullptr) {
-    return httpd_resp_send_500(req);
-  }
-  size_t n = 0;
-  out[0] = 0;
-
-  // FIRMWARE_VERSION is a build constant; escape quotes and backslashes anyway
-  char fw[64];
-  size_t fi = 0;
-  for (const char* p = FIRMWARE_VERSION; *p != 0 && fi < sizeof(fw) - 2; ++p) {
-    if (*p == '"' || *p == 0x5C) fw[fi++] = 0x5C;   // 0x5C = backslash
-    fw[fi++] = *p;
-  }
-  fw[fi] = 0;
-  bool ok = healthAppend(out, n, "{\"fw\":\"") && healthAppend(out, n, fw) && healthAppend(out, n, "\"");
-
-  for (size_t i = 0; ok && i < (sizeof(fields) / sizeof(fields[0])); ++i) {
-    memset(reply, 0, kWebReplyBufferSize);
-    runner->runWebCommand(fields[i].command, reply, kWebReplyBufferSize);
-    char* json = strchr(reply, '{');   // the stats replies are JSON objects; anything else is left out
-    char* end = (json != nullptr) ? strrchr(json, '}') : nullptr;
-    if (json == nullptr || end == nullptr) {
-      continue;
-    }
-    end[1] = 0;
-    char prefix[24];
-    snprintf(prefix, sizeof(prefix), ",\"%s\":", fields[i].key);
-    ok = healthAppend(out, n, prefix) && healthAppend(out, n, json);
-  }
-
-  if (ok) {
-    // "ssid:.. status:connected ip:.. rssi:-70(fair) ..": pass on the state word and the RSSI only
-    memset(reply, 0, kWebReplyBufferSize);
-    runner->runWebCommand("get wifi.status", reply, kWebReplyBufferSize);
-    char state[16] = "unknown";
-    const char* st = strstr(reply, "status:");
-    if (st != nullptr) {
-      st += 7;
-      size_t k = 0;
-      while (st[k] != 0 && st[k] != ' ' && k < sizeof(state) - 1) {
-        const char c = st[k];
-        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-        state[k] = plain ? c : '_';
-        ++k;
-      }
-      state[k] = 0;
-    }
-    const char* rs = strstr(reply, "rssi:");
-    char tail[64];
-    snprintf(tail, sizeof(tail), ",\"wifi\":\"%s\",\"wifi_rssi\":%d", state, rs != nullptr ? atoi(rs + 5) : 0);
-    ok = healthAppend(out, n, tail);
-  }
-
-  if (ok) {
-    // real LNA state ("> on ..", "> bypass ..", "> off", "> n/a"): Auto-LNA can hold the amplifier in bypass while the pref says on
-    memset(reply, 0, kWebReplyBufferSize);
-    runner->runWebCommand("get lna.state", reply, kWebReplyBufferSize);
-    char lna[12] = "unknown";
-    if (reply[0] == '>' && reply[1] == ' ') {
-      const char* p = &reply[2];
-      size_t k = 0;
-      while (p[k] != 0 && p[k] != ' ' && k < sizeof(lna) - 1) {
-        const char c = p[k];
-        lna[k] = ((c >= 'a' && c <= 'z') || c == '/') ? c : '_';
-        ++k;
-      }
-      lna[k] = 0;
-    }
-    char tail[40];
-    snprintf(tail, sizeof(tail), ",\"lna\":\"%s\"}", lna);
-    ok = healthAppend(out, n, tail);
-  }
-
+  char* out = allocScratchBuffer(WebHealth::kJsonSize);
+  if (out == nullptr) return httpd_resp_send_500(req);
+  const size_t n = WebHealth::formatJson(*runner, WEB_PANEL_VERSION, reply, out, WebHealth::kJsonSize);
   esp_err_t rc;
-  if (ok) {
+  if (n != 0) {
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     rc = httpd_resp_send(req, out, n);   // one write with Content-Length, no chunked encoding
@@ -705,7 +620,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
           <span style="font-size:20px;font-weight:700;letter-spacing:.02em;">Ylgr</span>
           <span style="padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;background:rgba(47,143,78,.16);color:var(--accent);">by RudyWolf</span>
         </div>
-        <span id="brandMeta" style="font-size:12px;color:var(--text-muted);letter-spacing:.04em;">Hub v7.3.3 &middot; Heltec V4.3 PA</span>
+        <span id="brandMeta" style="font-size:12px;color:var(--text-muted);letter-spacing:.04em;">Hub <span id="hubVersion">)HTML" WEB_PANEL_VERSION R"HTML(</span> &middot; Heltec V4.3 PA</span>
       </div>
       <h2>Actions</h2>
       <div class="actions-bar">
@@ -1129,6 +1044,10 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
     const RADIO_PRESETS_URL = "https://api.vbart.ru/meshcore-firmware/v1/conf.json";
     const isStatsPage = window.location.pathname === "/stats";
     const PANEL_TITLE_KEY = "repeater-panel-title";
+    const versionEl = document.getElementById("hubVersion");
+    const hubVersion = versionEl.textContent.replace(/^Ylgr /, "").replace(/ by RudyWolf$/, "");
+    versionEl.textContent = hubVersion;
+    const versionSuffix = hubVersion ? " · " + hubVersion : "";
     let token = sessionStorage.getItem("repeater-token") || "";
     let commandQueue = Promise.resolve();
     let radioPresetEntries = [];
@@ -1145,7 +1064,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
       const nextTitle = trimmedName ? (trimmedName + " · Ylgr") : fallbackTitle;
       document.title = nextTitle;
       const metaEl = document.getElementById("brandMeta");
-      if (metaEl && trimmedName) metaEl.textContent = trimmedName + " · v7.3.3";
+      if (metaEl && trimmedName) metaEl.textContent = trimmedName + versionSuffix;
       if (trimmedName) {
         localStorage.setItem(PANEL_TITLE_KEY, trimmedName);
       } else {
@@ -1157,7 +1076,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
       if (cachedTitle && cachedTitle.trim()) {
         document.title = cachedTitle.trim() + " · Ylgr";
         const metaEl = document.getElementById("brandMeta");
-        if (metaEl) metaEl.textContent = cachedTitle.trim() + " · v7.3.3";
+        if (metaEl) metaEl.textContent = cachedTitle.trim() + versionSuffix;
       }
     }
     function redirectToLogin() {
@@ -2964,22 +2883,27 @@ bool WebPanelServer::start() {
     return false;
   }
 
-  httpd_uri_t index_uri = {.uri = "/", .method = HTTP_GET, .handler = &WebPanelServer::handleIndex, .user_ctx = &_route_context};
-  httpd_uri_t app_uri = {.uri = "/app", .method = HTTP_GET, .handler = &WebPanelServer::handleApp, .user_ctx = &_route_context};
-  httpd_uri_t stats_page_uri = {.uri = "/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStatsPage, .user_ctx = &_route_context};
-  httpd_uri_t login_uri = {.uri = "/login", .method = HTTP_POST, .handler = &WebPanelServer::handleLogin, .user_ctx = &_route_context};
-  httpd_uri_t command_uri = {.uri = "/api/command", .method = HTTP_POST, .handler = &WebPanelServer::handleCommand, .user_ctx = &_route_context};
-  httpd_uri_t stats_uri = {.uri = "/api/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStats, .user_ctx = &_route_context};
-  httpd_uri_t update = {.uri = "/update", .method = HTTP_GET, .handler = &WebPanelServer::handleOtaRedirect, .user_ctx = &_route_context};
-  httpd_uri_t ota_uri = { .uri = "/api/ota", .method = HTTP_POST, .handler = &WebPanelServer::handleOtaUpload, .user_ctx = &_route_context };
-  httpd_register_uri_handler(_server, &index_uri);
-  httpd_register_uri_handler(_server, &app_uri);
-  httpd_register_uri_handler(_server, &stats_page_uri);
-  httpd_register_uri_handler(_server, &login_uri);
-  httpd_register_uri_handler(_server, &command_uri);
-  httpd_register_uri_handler(_server, &stats_uri);
-  httpd_register_uri_handler(_server, &update);
-  httpd_register_uri_handler(_server, &ota_uri);
+  const httpd_uri_t routes[] = {
+    {.uri = "/", .method = HTTP_GET, .handler = &WebPanelServer::handleIndex, .user_ctx = &_route_context},
+    {.uri = "/app", .method = HTTP_GET, .handler = &WebPanelServer::handleApp, .user_ctx = &_route_context},
+    {.uri = "/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStatsPage, .user_ctx = &_route_context},
+    {.uri = "/login", .method = HTTP_POST, .handler = &WebPanelServer::handleLogin, .user_ctx = &_route_context},
+    {.uri = "/api/command", .method = HTTP_POST, .handler = &WebPanelServer::handleCommand, .user_ctx = &_route_context},
+    {.uri = "/api/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStats, .user_ctx = &_route_context},
+    {.uri = "/update", .method = HTTP_GET, .handler = &WebPanelServer::handleOtaRedirect, .user_ctx = &_route_context},
+    {.uri = "/api/ota", .method = HTTP_POST, .handler = &WebPanelServer::handleOtaUpload, .user_ctx = &_route_context},
+  };
+  if (!WebPanelStartup::registerHttps(*this, routes, [this](const httpd_uri_t& route) {
+        return httpd_register_uri_handler(_server, &route) == ESP_OK;
+      })) return false;
+
+  WEB_PANEL_LOG("server started on https://%s/", WiFi.localIP().toString().c_str());
+  return true;
+}
+
+bool WebPanelServer::startRedirectServer() {
+  if (_server == nullptr) return false;
+  if (_redirect_server != nullptr) return true;
 
   httpd_config_t redirect_config = HTTPD_DEFAULT_CONFIG();
   redirect_config.server_port = 80;
@@ -2987,7 +2911,7 @@ bool WebPanelServer::start() {
   // The redirect listener needs its own control port or startup will fail.
   redirect_config.ctrl_port = 32769;
   redirect_config.max_open_sockets = 2;
-#if defined(WEB_PUBLIC_HEALTH)
+#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
   redirect_config.max_uri_handlers = 2;
 #else
   redirect_config.max_uri_handlers = 1;
@@ -3002,20 +2926,22 @@ bool WebPanelServer::start() {
   redirect_config.core_id = 0;
   redirect_config.uri_match_fn = httpd_uri_match_wildcard;
 
-  rc = httpd_start(&_redirect_server, &redirect_config);
-  if (rc == ESP_OK) {
-#if defined(WEB_PUBLIC_HEALTH)
-    httpd_uri_t health_uri = {.uri = "/api/health", .method = HTTP_GET, .handler = &WebPanelServer::handleHealth, .user_ctx = &_route_context};
-    httpd_register_uri_handler(_redirect_server, &health_uri);   // must be registered before the catch-all redirect
-#endif
-    httpd_uri_t redirect_uri = {.uri = "/*", .method = HTTP_GET, .handler = &WebPanelServer::handleHttpRedirect, .user_ctx = &_route_context};
-    httpd_register_uri_handler(_redirect_server, &redirect_uri);
-  } else {
+  esp_err_t rc = httpd_start(&_redirect_server, &redirect_config);
+  if (rc != ESP_OK) {
     _redirect_server = nullptr;
     WEB_PANEL_LOG("redirect server start failed rc=0x%x", static_cast<unsigned>(rc));
+    return false;
   }
-
-  WEB_PANEL_LOG("server started on https://%s/", WiFi.localIP().toString().c_str());
+#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
+  // The exact route must precede the catch-all redirect.
+  httpd_uri_t health_uri = {.uri = "/api/health", .method = HTTP_GET, .handler = &WebPanelServer::handleHealth, .user_ctx = &_route_context};
+  rc = httpd_register_uri_handler(_redirect_server, &health_uri);
+#endif
+  httpd_uri_t redirect_uri = {.uri = "/*", .method = HTTP_GET, .handler = &WebPanelServer::handleHttpRedirect, .user_ctx = &_route_context};
+  if (rc != ESP_OK || httpd_register_uri_handler(_redirect_server, &redirect_uri) != ESP_OK) {
+    stopRedirectServer();
+    return false;
+  }
   return true;
 }
 
@@ -3072,13 +2998,13 @@ esp_err_t WebPanelServer::handleIndex(httpd_req_t* req) {
   return sendProgmem(req, kWebPanelLoginHtml);
 }
 
-#if defined(WEB_PUBLIC_HEALTH)
+#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
 esp_err_t WebPanelServer::handleHealth(httpd_req_t* req) {
   auto* ctx = static_cast<RouteContext*>(req->user_ctx);
   if (ctx == nullptr || ctx->self == nullptr || ctx->self->_runner == nullptr) {
     return httpd_resp_send_500(req);
   }
-  char* reply = allocScratchBuffer(kWebReplyBufferSize);
+  char* reply = allocScratchBuffer(WebHealth::kReplySize);
   if (reply == nullptr) {
     return httpd_resp_send_500(req);
   }
@@ -3324,23 +3250,10 @@ esp_err_t WebPanelServer::handleStats(httpd_req_t* req) {
 }
 
 bool WebPanelServer::readRequestBody(httpd_req_t* req, char* buffer, size_t buffer_size) const {
-  if (req == nullptr || buffer == nullptr || buffer_size == 0 || req->content_len <= 0 ||
-      req->content_len >= static_cast<int>(buffer_size)) {
-    return false;
-  }
-
-  int remaining = req->content_len;
-  int offset = 0;
-  while (remaining > 0) {
-    int read = httpd_req_recv(req, &buffer[offset], remaining);
-    if (read <= 0) {
-      return false;
-    }
-    offset += read;
-    remaining -= read;
-  }
-  buffer[offset] = 0;
-  return true;
+  if (!req) return false;
+  return WebPanelText::readBody(buffer, buffer_size, req->content_len, [req](char* dst, size_t len) {
+    return httpd_req_recv(req, dst, len);
+  });
 }
 
 void WebPanelServer::refreshToken() {

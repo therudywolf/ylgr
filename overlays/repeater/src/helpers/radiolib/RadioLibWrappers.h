@@ -15,6 +15,7 @@ protected:
   uint32_t n_recv, n_sent, n_recv_errors;
   int16_t _noise_floor, _threshold;
   bool _cad_enabled;
+  bool _sendDeferred = false;
   uint16_t _num_floor_samples;
   int32_t _floor_sample_sum;
   uint8_t _preamble_sf;
@@ -34,16 +35,14 @@ public:
   int recvRaw(uint8_t* bytes, int sz) override;
   uint32_t getEstAirtimeFor(int len_bytes) override;
   bool startSendRaw(const uint8_t* bytes, int len) override;
+  bool sendWasDeferred() const override { return _sendDeferred; }
   bool isSendComplete() override;
   void onSendFinished() override;
   bool isInRecvMode() const override;
   bool isChannelActive();
 
-  bool isReceiving() override {
-    if (isReceivingPacket()) return true;
-
-    return isChannelActive();
-  }
+  bool isReceiving() override;
+  bool tryResetAGC() override;
 
   virtual void setParams(float freq, float bw, uint8_t sf, uint8_t cr) = 0;
   uint32_t getRngSeed();

@@ -9,6 +9,7 @@
 #endif
 
 #include "NetworkPrefs.h"
+#include "YlgrWifi.h"
 
 class NetworkService : public NetworkStateProvider {
 public:
@@ -38,7 +39,7 @@ private:
 #if defined(ESP_PLATFORM)
   static wifi_ps_type_t toEspPowerSave(uint8_t mode);
   static const char* getPowerSaveLabel(uint8_t mode);
-  void applyRfProfile(uint8_t profile_idx);
+  void applyRfProfile();
   void stopSntpSafe();
   void ensureWifi(bool network_required);
   void updateTimeSync();
@@ -51,13 +52,7 @@ private:
   bool _sntp_started;
   bool _have_time_sync;
   bool _events_registered;
-  unsigned long _last_wifi_attempt;
-  unsigned long _wifi_backoff_until;
-  unsigned long _last_keepalive_ms;
-  uint8_t       _wifi_fail_count;
-  uint8_t       _preferred_profile;
-  uint8_t       _active_profile;
-  int8_t        _manual_tx_qdBm; // 0 = auto multi-profile, >0 = quarter-dBm override (34..80)
+  YlgrWifi::Retry _retry;
+  int8_t        _manual_tx_qdBm; // 0 = auto multi-profile, >0 = quarter-dBm override (34..78)
   time_t        _last_time_sync;
-  uint8_t       _backoff_level;  // Wi-Fi cool-down grows 25s -> 60s -> 120s -> 300s while the router stays unreachable
 };

@@ -6,10 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+2026-12-28 05:25 MSK | Extended offline power and paired device checks, verified local hook isolation and updated release instructions | tools/release_check, verify workflow, README and docs | Restore the previous release snapshot for source rollback | Validate the candidate on hardware before field release.
+
+### Verification
+
+- Compiled the pager power logic with a virtual clock. Covered a missed BLE advertising window, reconnection, manual radio shutdown, USB wake, simulated charger transitions and Light Sleep gates. An activity event at exactly tick zero can postpone auto-sleep until the next event.
+- Exercised the hub status response and the pager parser together, including guest status, simultaneous phone queries, stale replies, CLI access and UTF-8. Overlapping logins to one peer remain ambiguous. The shipped firmware is unchanged.
+
+2026-12-28 04:22 MSK | Compared the pager and repeater with MeshCoreTel MOW and checked their wire formats | [Regional guide](docs/MESHCORETEL.md), [pair checks](tools/release_check/README.md), pager browser test | Revert the guide and test changes independently of firmware | Confirm the saved device profiles and observer activity during hardware acceptance.
+
 ### Added
+
+- Documented the separate radio preset, path hash and observer region. Added offline checks for the STATUS layout, request matching, route limits and UTF-8 alerts. The browser test waits for the simulated button gesture to finish before checking navigation.
 
 - 2026-12-27 02:32 MSK | MeshCore demo with phone, standalone and coverage modes, channel history, local repeater selection and MOW reference | [Demo and tests](tools/pager_demo/README.md) | Remove the standalone demo directory to roll back | Review all three workflows before firmware changes.
 - 2026-12-27 02:07 MSK | Offline one-button pager prototype with animated notifications and simulated radio events | [Open the HTML locally](tools/pager_demo/index.html) | Remove `tools/pager_demo/` to roll back | Review the controls and display before any firmware work.
+
+## Hub v7.3.4 — 2026-12-27 (unreleased)
+
+2026-12-27 08:14 MSK | Local Heltec V4.3 image verified. ASan and UBSan passed 59 normal and 55 radio-disabled checks across 60 distinct scenarios | [Audit](docs/REPEATER-AUDIT.md), [bench](tools/repeater_bench/README.md), repeater patch series | Restore the previous repeater series for a source rollback | Hardware acceptance pending.
+
+2026-12-27 06:57 MSK | Repeater audit, corrections and offline test bench | Repeater sources, patch series, overlays and tools/repeater_bench | Restore the v7.3.3 tree and its matching series | Verify the local image and recovery tests before hardware validation.
+
+### Fixed
+
+- Protect the active send and pending receive interrupt during radio maintenance. Keep the priority of a packet deferred by a late receive interrupt. Apply pending power and temporary radio settings before the next transmission.
+- Keep separate 12-second repeats for boot, interference and Wi-Fi alarms. Reject partial frames and invalid route lengths before copying.
+- Validate numeric radio parameters and serial command lengths. Limit stored SX1262 drive to the same range as the CLI.
+- Retry Wi-Fi after a router restart and wait for address assignment. Retry MQTT sessions independently, including per-broker status timers. Remove the fallback that rewrote unrelated memory during teardown.
+- Derive the panel version from the firmware. Retry incomplete web startup, validate health output and reject embedded NULs in text requests.
+
+### Added
+
+- [Offline repeater bench](tools/repeater_bench/README.md) with virtual clocks, a radio simulator and Wi-Fi, MQTT and web recovery scenarios.
 
 ## Pager v9.0.0 — 2026-12-27
 

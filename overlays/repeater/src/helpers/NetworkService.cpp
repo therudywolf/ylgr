@@ -7,6 +7,7 @@
 
 #if defined(ESP_PLATFORM)
   #include <WiFi.h>
+  #include <atomic>
   #include <esp_wifi.h>
   #include <esp_sntp.h>
   #include <lwip/inet.h>
@@ -15,13 +16,9 @@
 namespace {
 
 #if defined(ESP_PLATFORM)
-constexpr unsigned long kWifiAttemptWindowMillis = 18000;   // 18s full window for all-channel scan + WPA + DHCP
-constexpr unsigned long kWifiFastRetrySettleMs   = 3000;    // Quick retry after explicit DISCONNECTED event
-// When the router stays unreachable (weak internal 2.4 GHz antenna: the bench test saw the AP at -83 dBm and AUTH_EXPIRE) the
-// cool-down grows 25s -> 60s -> 120s -> 300s (capped at the last step). Reset on connect or manual reconnect.
-constexpr unsigned long kWifiBackoffSteps[4] = { 25000UL, 60000UL, 120000UL, 300000UL };
-constexpr uint8_t       kWifiNumProfiles         = 4;
-constexpr uint8_t       kWifiMaxFastAttempts     = 4;       // Test all 4 RF profiles before silent cooldown
+using YlgrWifi::Link;
+using YlgrWifi::Action;
+using YlgrWifi::Scan;
 constexpr time_t kMinSaneEpoch = 1767225600;                // 2026-01-01T00:00:00Z
 constexpr time_t kMaxOutOfSync = 86400;                     // 24h
 
@@ -37,19 +34,26 @@ struct WifiRfProfile {
 // 1: 18.5 dBm 11b/g/n HT20 - high-power linear fallback (also live-proven 1st-try connect)
 // 2: 17.5 dBm 11b/g/n HT20 - balanced wall-penetration fallback
 // 3: 16.0 dBm 11b/g/n HT20 - close-range anti-saturation fallback
-const WifiRfProfile kRfProfiles[kWifiNumProfiles] = {
+const WifiRfProfile kRfProfiles[] = {
   {"19.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 78},
   {"18.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 74},
   {"17.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 70},
   {"16.0dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 64},
 };
+static_assert(sizeof(kRfProfiles) / sizeof(kRfProfiles[0]) == YlgrWifi::kProfiles, "Wi-Fi profile count");
 
 volatile uint8_t       g_last_disc_reason = 0;
-volatile unsigned long g_last_disc_ms = 0;
 volatile uint32_t      g_disc_count = 0;
 volatile uint32_t      g_conn_count = 0;
-volatile uint8_t       g_assoc_channel = 0;
-volatile bool          g_got_disconnect_since_attempt = false;
+// Arduino dispatches events from another task. On AUTH_EXPIRE its status()
+// can retain the previous value, so require a fresh GOT_IP as well.
+std::atomic<Link> g_link{Link::Pending};
+
+wl_status_t wifiStatus() {
+  const wl_status_t status = WiFi.status();
+  const Link link = YlgrWifi::confirmedLink(g_link.load(), status == WL_CONNECTED);
+  return status == WL_CONNECTED && link != Link::Online ? WL_DISCONNECTED : status;
+}
 
 const char* wifiReasonName(uint8_t r) {
   switch (r) {
@@ -93,7 +97,7 @@ void onWifiArduinoEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_CONNECTED: {
       const auto& c = info.wifi_sta_connected;
-      g_assoc_channel = c.channel;
+      g_link = Link::Pending;  // A new association needs time for DHCP even after a prior failure.
       Serial.printf("[WIFI] ASSOCIATED ch=%u bssid=%02X:%02X:%02X:%02X:%02X:%02X auth=%u\n",
                     c.channel, c.bssid[0], c.bssid[1], c.bssid[2], c.bssid[3], c.bssid[4], c.bssid[5],
                     (unsigned)c.authmode);
@@ -101,7 +105,7 @@ void onWifiArduinoEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     }
     case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
       g_conn_count++;
-      g_got_disconnect_since_attempt = false;
+      g_link = Link::Online;
       Serial.printf("[WIFI] GOT_IP ip=%s gw=%s rssi=%d ch=%u\n",
                     WiFi.localIP().toString().c_str(),
                     WiFi.gatewayIP().toString().c_str(),
@@ -112,13 +116,17 @@ void onWifiArduinoEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
       const uint8_t reason = info.wifi_sta_disconnected.reason;
       g_last_disc_reason = reason;
-      g_last_disc_ms = millis();
       g_disc_count++;
-      g_got_disconnect_since_attempt = true;
+      // Our own disconnect before retry/scan may arrive after the next connect.
+      g_link = reason == WIFI_REASON_ASSOC_LEAVE ? Link::Pending : Link::Failed;
       Serial.printf("[WIFI] DISCONNECTED reason=%u(%s) total_disc=%lu\n",
                     (unsigned)reason, wifiReasonName(reason), (unsigned long)g_disc_count);
       break;
     }
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+    case ARDUINO_EVENT_WIFI_STA_STOP:
+      g_link = Link::Pending;
+      break;
     default:
       break;
   }
@@ -152,9 +160,7 @@ const char* getWifiQualityLabel(int rssi_dbm) {
 
 NetworkService::NetworkService()
     : _fs(nullptr), _prefs{}, _wifi_started(false), _sntp_started(false), _have_time_sync(false),
-      _events_registered(false), _last_wifi_attempt(0), _wifi_backoff_until(0), _last_keepalive_ms(0),
-      _wifi_fail_count(0), _preferred_profile(0), _active_profile(0), _manual_tx_qdBm(0), _last_time_sync(0),
-      _backoff_level(0) {
+      _events_registered(false), _manual_tx_qdBm(0), _last_time_sync(0) {
   NetworkPrefsStore::setDefaults(_prefs);
 }
 
@@ -196,9 +202,7 @@ void NetworkService::end() {
   }
 #endif
   _wifi_started = false;
-  _last_wifi_attempt = 0;
-  _wifi_backoff_until = 0;
-  _wifi_fail_count = 0;
+  _retry.reset();
 }
 
 void NetworkService::loop(bool network_required) {
@@ -267,23 +271,22 @@ const char* NetworkService::getWifiPowerSave() const {
 
 bool NetworkService::setWifiTxPowerOverride(const char* arg, char* reply, size_t reply_size) {
 #if defined(ESP_PLATFORM)
-  if (!arg || !arg[0]) return false;
-  while (*arg == ' ') arg++;
-  if (strncmp(arg, "auto", 4) == 0) {
+  int8_t power = 0;
+  if (!YlgrWifi::parseTxPower(arg, power)) {
+    snprintf(reply, reply_size, "Err - use auto or 8.5..19.5");
+    return false;
+  }
+  if (power == 0) {
     _manual_tx_qdBm = 0;
     reconnectWifi();
     snprintf(reply, reply_size, "OK - wifi.txpower auto");
     return true;
   }
-  float dbm = strtof(arg, nullptr);
-  if (dbm < 8.5f || dbm > 19.5f) {
-    snprintf(reply, reply_size, "Err - use auto or 8.5..19.5");
+  if (_wifi_started && esp_wifi_set_max_tx_power(power) != ESP_OK) {
+    snprintf(reply, reply_size, "Err - wifi.txpower failed");
     return false;
   }
-  _manual_tx_qdBm = static_cast<int8_t>(dbm * 4.0f + 0.5f);
-  if (_wifi_started) {
-    esp_wifi_set_max_tx_power(_manual_tx_qdBm);
-  }
+  _manual_tx_qdBm = power;
   snprintf(reply, reply_size, "OK - wifi.txpower %.2fdBm", _manual_tx_qdBm * 0.25f);
   return true;
 #else
@@ -297,7 +300,8 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
 #if defined(ESP_PLATFORM)
   const char* status = "disconnected";
   const char* state = "disconnected";
-  wl_status_t wifi_status = _wifi_started ? WiFi.status() : WL_DISCONNECTED;
+  wl_status_t wifi_status = _wifi_started ? wifiStatus() : WL_DISCONNECTED;
+  const char* profile = _manual_tx_qdBm ? "manual" : kRfProfiles[_retry.profile()].label;
   if (_prefs.wifi_ssid[0] == 0) {
     status = "unconfigured";
     state = "unconfigured";
@@ -306,7 +310,7 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
     state = "connected";
   } else if (_wifi_started) {
     status = "connecting";
-  } else if (_wifi_backoff_until != 0) {
+  } else if (_retry.cooling()) {
     status = "backoff";
   }
 
@@ -317,7 +321,7 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
     case WL_CONNECTED:       state = "connected"; break;
     case WL_CONNECT_FAILED:  state = "connect_failed"; break;
     case WL_CONNECTION_LOST: state = "connection_lost"; break;
-    case WL_DISCONNECTED:    state = "disconnected"; break;
+    case WL_DISCONNECTED:    break;  // Preserve "unconfigured" when there are no credentials.
     default:                 state = "unknown"; break;
   }
 
@@ -332,17 +336,16 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
              "> ssid:%s status:%s ip:%s ch:%u rssi:%d(%s) tx:%.1fdBm prof:%s up:%lu disc:%lu(%u)",
              _prefs.wifi_ssid, status, WiFi.localIP().toString().c_str(),
              (unsigned)WiFi.channel(), rssi_dbm, getWifiQualityLabel(rssi_dbm),
-             tx_qdbm * 0.25f, kRfProfiles[_active_profile % kWifiNumProfiles].label,
+             tx_qdbm * 0.25f, profile,
              (unsigned long)g_conn_count, (unsigned long)g_disc_count, (unsigned)g_last_disc_reason);
   } else {
     snprintf(reply, reply_size,
              "> ssid:%s status:%s state:%s prof:%s try:%u rsn:%u(%s) disc:%lu bo:%u",
              _prefs.wifi_ssid[0] ? _prefs.wifi_ssid : "-",
              status, state,
-             kRfProfiles[_active_profile % kWifiNumProfiles].label,
-             (unsigned)_wifi_fail_count,
+             profile, (unsigned)_retry.failures(),
              (unsigned)g_last_disc_reason, wifiReasonName(g_last_disc_reason),
-             (unsigned long)g_disc_count, (unsigned)_backoff_level);
+             (unsigned long)g_disc_count, (unsigned)_retry.level());
   }
 #else
   snprintf(reply, reply_size, "> wifi:unsupported");
@@ -351,18 +354,22 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
 
 void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
 #if defined(ESP_PLATFORM)
-  const bool was_connected = isWifiConnected();
-  const bool started_here = !_wifi_started;
-  if (!_wifi_started) {
+  const Scan scan = _retry.beginScan(_wifi_started, isWifiConnected());
+  if (scan == Scan::Temporary) {
     WiFi.persistent(false);
-    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    if (!WiFi.mode(WIFI_STA)) {
+      WiFi.mode(WIFI_OFF);
+      snprintf(reply, reply_size, "> scan failed (STA)");
+      return;
+    }
     wifi_country_t ru_country = {};
     memcpy(ru_country.cc, "RU", 2);
     ru_country.schan = 1;
     ru_country.nchan = 13;
     ru_country.policy = WIFI_COUNTRY_POLICY_MANUAL;
     esp_wifi_set_country(&ru_country);
-  } else if (!was_connected) {
+  } else if (scan == Scan::Interrupt) {
     esp_wifi_disconnect();
     delay(50);
   }
@@ -371,10 +378,8 @@ void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
   int n = WiFi.scanNetworks(false, true, false, 120);
   if (n < 0) {
     snprintf(reply, reply_size, "> scan failed (%d)", n);
-    if (started_here) {
+    if (scan == Scan::Temporary) {
       WiFi.mode(WIFI_OFF);
-    } else if (!was_connected) {
-      _last_wifi_attempt = 0; // trigger immediate reconnect
     }
     return;
   }
@@ -420,13 +425,9 @@ void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
   }
 
   WiFi.scanDelete();
-  if (started_here) {
-    // The scan brought STA up only for itself (_wifi_started is still false): switch it off again.
-    // ensureWifi() re-inits Wi-Fi when needed; _wifi_backoff_until / _last_wifi_attempt stay untouched
-    // so an active cool-down is not cancelled.
+  if (scan == Scan::Temporary) {
+    // Keep an active cooldown intact even when the scan needed to start STA.
     WiFi.mode(WIFI_OFF);
-  } else if (!was_connected) {
-    _last_wifi_attempt = 0; // STA was already on and not connected: retry right away
   }
 #else
   snprintf(reply, reply_size, "> wifi:unsupported");
@@ -434,23 +435,12 @@ void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
 }
 
 void NetworkService::reconnectWifi() {
-  _backoff_level = 0;   // manual / watchdog reconnect starts again from the shortest cool-down
-#if defined(ESP_PLATFORM)
-  stopSntpSafe();
-  if (_wifi_started) {
-    WiFi.disconnect(true, false);
-    WiFi.mode(WIFI_OFF);
-  }
-#endif
-  _wifi_started = false;
-  _last_wifi_attempt = 0;
-  _wifi_backoff_until = 0;
-  _wifi_fail_count = 0;
+  end();  // Reset the cooldown and keep the last proven profile.
 }
 
 bool NetworkService::isWifiConnected() const {
 #if defined(ESP_PLATFORM)
-  return _wifi_started && WiFi.status() == WL_CONNECTED;
+  return _wifi_started && wifiStatus() == WL_CONNECTED;
 #else
   return false;
 #endif
@@ -489,9 +479,8 @@ const char* NetworkService::getPowerSaveLabel(uint8_t mode) {
   }
 }
 
-void NetworkService::applyRfProfile(uint8_t profile_idx) {
-  _active_profile = profile_idx % kWifiNumProfiles;
-  const WifiRfProfile& p = kRfProfiles[_active_profile];
+void NetworkService::applyRfProfile() {
+  const WifiRfProfile& p = kRfProfiles[_retry.profile()];
   esp_wifi_set_protocol(WIFI_IF_STA, p.protocol_mask);
   if (p.protocol_mask & WIFI_PROTOCOL_11N) {
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
@@ -505,85 +494,47 @@ void NetworkService::applyRfProfile(uint8_t profile_idx) {
 }
 
 void NetworkService::ensureWifi(bool network_required) {
-  if (!network_required) {
-    if (_wifi_started) {
-      stopSntpSafe();
-      WiFi.disconnect(true, false);
-      WiFi.mode(WIFI_OFF);
-      _wifi_started = false;
-    }
-    _wifi_backoff_until = 0;
-    _wifi_fail_count = 0;
+  if (!network_required || !_prefs.wifi_ssid[0]) {
+    if (_wifi_started) end();
+    else _retry.reset();
     return;
   }
 
-  if (_prefs.wifi_ssid[0] == 0) {
-    reconnectWifi();
-    return;
-  }
-
-  const unsigned long now_ms = millis();
-
-  if (_wifi_started && WiFi.status() == WL_CONNECTED) {
-    if (_wifi_fail_count != 0 || _preferred_profile != _active_profile) {
-      _preferred_profile = _active_profile; // Lock onto the RF profile that succeeded!
-    }
-    _wifi_fail_count = 0;
-    _wifi_backoff_until = 0;
-    _backoff_level = 0;
-    _last_wifi_attempt = 0; // after a later drop the first reconnect must use the proven profile, not count a failure
-    // Enforce zero modem sleep & detect silent ghost-disassociations every 30s
-    if (_last_keepalive_ms == 0 || (now_ms - _last_keepalive_ms) >= 30000UL) {
-      _last_keepalive_ms = now_ms ? now_ms : 1;
-      esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
-      if (WiFi.RSSI() == 0) {
-        Serial.println("[WIFI] Ghost association detected (RSSI=0), reconnecting...");
-        reconnectWifi();
-      }
+  const Link link = YlgrWifi::confirmedLink(g_link.load(), _wifi_started && WiFi.status() == WL_CONNECTED);
+  const Action action = _retry.poll(millis(), link, _manual_tx_qdBm != 0);
+  if (action == Action::Wait) return;
+  if (action == Action::KeepAlive) {
+    esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
+    if (WiFi.RSSI() == 0) {
+      Serial.println("[WIFI] Ghost association detected (RSSI=0), reconnecting...");
+      reconnectWifi();
     }
     return;
   }
-
-  if (_wifi_backoff_until != 0) {
-    if ((long)(now_ms - _wifi_backoff_until) < 0) {
-      return;  // Keep Wi-Fi radio completely OFF so 2.4 GHz scans don't desensitize LoRa LNA
-    }
-    _wifi_backoff_until = 0;
-    _wifi_fail_count = 0;
+  if (action == Action::PowerDown) {
+    Serial.printf("[WIFI] %u profile attempts exhausted, cooling down %lus (level %u)\n",
+                  (unsigned)_retry.failures(), (unsigned long)_retry.cooldownMs() / 1000UL,
+                  (unsigned)_retry.level());
+    stopSntpSafe();
+    if (_wifi_started) WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+    _wifi_started = false;
+    return;
   }
 
   if (_wifi_started) {
-    const unsigned long elapsed = now_ms - _last_wifi_attempt;
-    // Wait full window unless ESP-IDF explicitly emitted DISCONNECTED and settle time passed
-    const bool early_fail = g_got_disconnect_since_attempt && (elapsed >= kWifiFastRetrySettleMs);
-    if (_last_wifi_attempt != 0 && !early_fail && elapsed < kWifiAttemptWindowMillis) {
-      return;
-    }
-
-    if (_last_wifi_attempt != 0) {
-      _wifi_fail_count++;
-    }
-    if (_last_wifi_attempt != 0 && _wifi_fail_count >= kWifiMaxFastAttempts) {
-      const unsigned long cool = kWifiBackoffSteps[_backoff_level < 3 ? _backoff_level : 3];
-      Serial.printf("[WIFI] %u profile attempts exhausted, cooling down %lus (level %u)\n",
-                    (unsigned)_wifi_fail_count, cool / 1000UL, (unsigned)_backoff_level);
-      if (_backoff_level < 3) _backoff_level++;
-      stopSntpSafe();
-      WiFi.disconnect(true, false);
-      WiFi.mode(WIFI_OFF);
-      _wifi_started = false;
-      _wifi_backoff_until = (now_ms + cool) ? (now_ms + cool) : 1;
-      return;
-    }
     esp_wifi_disconnect();
-  }
-
-  if (!_wifi_started) {
+  } else {
     stopSntpSafe();
     sntp_servermode_dhcp(1);
     WiFi.persistent(false);
-    WiFi.setAutoReconnect(false); // Prevent Arduino ISR reconnect from racing our multi-profile state machine
-    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(false);
+    WiFi.setSleep(false);
+    if (!WiFi.mode(WIFI_STA)) {
+      WiFi.mode(WIFI_OFF);
+      g_link = Link::Failed;
+      return;
+    }
 
     wifi_country_t ru_country = {};
     memcpy(ru_country.cc, "RU", 2);
@@ -597,8 +548,11 @@ void NetworkService::ensureWifi(bool network_required) {
     WiFi.setMinSecurity(_prefs.wifi_pwd[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);   // refuse WPA1/TKIP, accept WPA2, WPA2/WPA3, WPA3
 
     // Initialize Arduino STA netif/DHCP without connecting yet so we can apply PMF & RF profile cleanly
-    WiFi.begin(_prefs.wifi_ssid, _prefs.wifi_pwd, 0, nullptr, false);
-
+    if (WiFi.begin(_prefs.wifi_ssid, _prefs.wifi_pwd, 0, nullptr, false) == WL_CONNECT_FAILED) {
+      WiFi.mode(WIFI_OFF);
+      g_link = Link::Failed;
+      return;
+    }
     _wifi_started = true;
   }
 
@@ -615,23 +569,21 @@ void NetworkService::ensureWifi(bool network_required) {
     esp_wifi_set_config(WIFI_IF_STA, &conf);
   }
 
-  const uint8_t next_profile = (_preferred_profile + _wifi_fail_count) % kWifiNumProfiles;
-  applyRfProfile(next_profile);
+  applyRfProfile();
 
   int8_t actual_qdbm = 0;
   esp_wifi_get_max_tx_power(&actual_qdbm);
   Serial.printf("[WIFI] Connect attempt #%u ssid='%s' profile=%s tx=%.2fdBm\n",
-                (unsigned)(_wifi_fail_count + 1), _prefs.wifi_ssid,
-                kRfProfiles[_active_profile].label, actual_qdbm * 0.25f);
+                (unsigned)(_retry.failures() + 1), _prefs.wifi_ssid,
+                _manual_tx_qdBm ? "manual" : kRfProfiles[_retry.profile()].label, actual_qdbm * 0.25f);
 
-  g_got_disconnect_since_attempt = false;
-  _last_wifi_attempt = now_ms ? now_ms : 1;
-  esp_wifi_connect();
+  g_link = Link::Pending;
+  if (esp_wifi_connect() != ESP_OK) g_link = Link::Failed;
 }
 
 void NetworkService::updateTimeSync() {
   bool prev_have_time_sync = _have_time_sync;
-  if (!_wifi_started || WiFi.status() != WL_CONNECTED) {
+  if (!isWifiConnected()) {
     _have_time_sync = false;
     return;
   }

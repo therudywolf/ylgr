@@ -22,8 +22,11 @@ const path=require('node:path');
   const shot=async()=>{if(process.argv.includes('--preview'))console.log('IMG '+(await page.screenshot({type:'jpeg',quality:84})).toString('base64'))};
   const expect=async(tab,sub='',sleep=false)=>assert.deepEqual((await state()).slice(0,3),[tab,sub,sleep]);
   const hold=async()=>{await page.keyboard.down('Space');await wait(1080);await page.keyboard.up('Space');await wait(80)};
-  const back=async()=>{await key.dblclick({delay:45});await wait(370)};
-  const tap=async()=>{await key.click();await wait(370)};
+  // The simulator resolves a click on the first frame after the 280 ms
+  // double-click window. A fixed wall-clock sleep can expire before that frame.
+  const settle=()=>page.waitForFunction(()=>owner===null&&pending===0,null,{timeout:4500});
+  const back=async()=>{await key.dblclick({delay:45});await settle()};
+  const tap=async()=>{await key.click();await settle()};
   assert.deepEqual(log,[]);await expect(0);await shot();
   await tap();await expect(1);await hold();await expect(1,'archive');
   await back();await expect(1);await back();await expect(0);
@@ -62,14 +65,14 @@ const path=require('node:path');
   await key.hover();await page.mouse.down();await wait(1100);await expect(6,'release');
   await page.mouse.up();await expect(6,'',true);await tap();await expect(0,'boot');await wait(3400);await expect(0);
   await page.click('#reset');
-  await page.keyboard.down('Space');await wait(60);await page.keyboard.up('Space');await wait(360);await expect(1);
+  await page.keyboard.down('Space');await wait(60);await page.keyboard.up('Space');await settle();await expect(1);
   await page.locator('#tabScreens').click();
   const jumps=page.locator('.jump');
   const count=await jumps.count();
   for(let i=0;i<count;i++)await jumps.nth(i).click();
   await page.click('#reset');await expect(0);
   await page.setViewportSize({width:390,height:844});await wait(140);
-  await key.tap();await wait(380);await expect(1);
+  await key.tap();await settle();await expect(1);
   await page.click('#reset');await page.click('#send');await wait(900);await shot();
   for(const width of [320,390,768,1024,1366]){
     await page.setViewportSize({width,height:768});

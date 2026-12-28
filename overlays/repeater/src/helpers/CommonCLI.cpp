@@ -1,5 +1,14 @@
 #include <Arduino.h>
 #include "CommonCLI.h"
+#include "YlgrCommand.h"
+// heltec_v4_repeater_mqtt inherits the OLED variant even on the headless hub.
+#if defined(HELTEC_LORA_V4_OLED) && defined(USE_SX1262) && defined(WITH_MQTT_UPLINK)
+  #define YLGR_SX1262_CLI
+  #include "YlgrPower.h"
+  constexpr bool kLimitSx1262 = true;
+#else
+  constexpr bool kLimitSx1262 = false;
+#endif
 #include "TxtDataHelpers.h"
 #include "AdvertDataHelpers.h"
 #include "TxtDataHelpers.h"
@@ -123,7 +132,11 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
     _prefs->bw = constrain(_prefs->bw, 7.8f, 500.0f);
     _prefs->sf = constrain(_prefs->sf, 5, 12);
     _prefs->cr = constrain(_prefs->cr, 5, 8);
+#ifdef YLGR_SX1262_CLI
+    _prefs->tx_power_dbm = YlgrPower::fromPrefs(_prefs->tx_power_dbm);
+#else
     _prefs->tx_power_dbm = constrain(_prefs->tx_power_dbm, -9, 30);
+#endif
     _prefs->multi_acks = constrain(_prefs->multi_acks, 0, 1);
     _prefs->adc_multiplier = constrain(_prefs->adc_multiplier, 0.0f, 10.0f);
     _prefs->path_hash_mode = constrain(_prefs->path_hash_mode, 0, 2);   // NOTE: mode 3 reserved for future
@@ -310,17 +323,14 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
         strcpy(reply, "ERR: bad pubkey");
       }
     } else if (memcmp(command, "tempradio ", 10) == 0) {
-      strcpy(tmp, &command[10]);
-      const char *parts[5];
-      int num = mesh::Utils::parseTextParts(tmp, parts, 5);
-      float freq  = num > 0 ? strtof(parts[0], nullptr) : 0.0f;
-      float bw    = num > 1 ? strtof(parts[1], nullptr) : 0.0f;
-      uint8_t sf  = num > 2 ? atoi(parts[2]) : 0;
-      uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
-      int temp_timeout_mins  = num > 4 ? atoi(parts[4]) : 0;
-      if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f && temp_timeout_mins > 0) {
-        _callbacks->applyTempRadioParams(freq, bw, sf, cr, temp_timeout_mins);
-        sprintf(reply, "OK - temp params for %d mins", temp_timeout_mins);
+      if (!YlgrCommand::copyArgs(tmp, &command[10])) {
+        strcpy(reply, "Error, arguments too long");
+        return;
+      }
+      YlgrCommand::RadioParams p;
+      if (YlgrCommand::parseRadio(tmp, true, p, kLimitSx1262)) {
+        _callbacks->applyTempRadioParams(p.freq, p.bw, p.sf, p.cr, p.minutes);
+        sprintf(reply, "OK - temp params for %d mins", p.minutes);
       } else {
         strcpy(reply, "Error, invalid params");
       }
@@ -353,7 +363,10 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
         strcpy(reply, "null");
       }
     } else if (memcmp(command, "sensor set ", 11) == 0) {
-      strcpy(tmp, &command[11]);
+      if (!YlgrCommand::copyArgs(tmp, &command[11])) {
+        strcpy(reply, "Error, arguments too long");
+        return;
+      }
       const char *parts[2];
       int num = mesh::Utils::parseTextParts(tmp, parts, 2, ' ');
       const char *key = (num > 0) ? parts[0] : "";
@@ -635,18 +648,16 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
       strcpy(reply, "Error: state must be on or off");
     }
   } else if (memcmp(config, "radio ", 6) == 0) {
-    strcpy(tmp, &config[6]);
-    const char *parts[4];
-    int num = mesh::Utils::parseTextParts(tmp, parts, 4);
-    float freq  = num > 0 ? strtof(parts[0], nullptr) : 0.0f;
-    float bw    = num > 1 ? strtof(parts[1], nullptr) : 0.0f;
-    uint8_t sf  = num > 2 ? atoi(parts[2]) : 0;
-    uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
-    if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f) {
-      _prefs->sf = sf;
-      _prefs->cr = cr;
-      _prefs->freq = freq;
-      _prefs->bw = bw;
+    if (!YlgrCommand::copyArgs(tmp, &config[6])) {
+      strcpy(reply, "Error, arguments too long");
+      return;
+    }
+    YlgrCommand::RadioParams p;
+    if (YlgrCommand::parseRadio(tmp, false, p, kLimitSx1262)) {
+      _prefs->sf = p.sf;
+      _prefs->cr = p.cr;
+      _prefs->freq = p.freq;
+      _prefs->bw = p.bw;
       _callbacks->savePrefs();
       strcpy(reply, "OK - reboot to apply");
     } else {
@@ -755,8 +766,13 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
       strcpy(reply, "OK");
     }
   } else if (memcmp(config, "tx ", 3) == 0) {
+#ifdef YLGR_SX1262_CLI
+    int8_t tx_dbm;
+    if (!YlgrPower::parse(&config[3], tx_dbm)) {
+#else
     int tx_dbm = atoi(&config[3]);
     if (tx_dbm < -9 || tx_dbm > 22) {   // SX1262 range
+#endif
       strcpy(reply, "Error, tx must be -9..22 dBm");
     } else {
       _prefs->tx_power_dbm = tx_dbm;
@@ -765,9 +781,12 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
       strcpy(reply, "OK");
     }
   } else if (sender_timestamp == 0 && memcmp(config, "freq ", 5) == 0) {
-    _prefs->freq = atof(&config[5]);
-    savePrefs();
-    strcpy(reply, "OK - reboot to apply");
+    if (YlgrCommand::frequency(&config[5], _prefs->freq, kLimitSx1262)) {
+      savePrefs();
+      strcpy(reply, "OK - reboot to apply");
+    } else {
+      strcpy(reply, "Error, invalid frequency");
+    }
 #ifdef WITH_BRIDGE
   } else if (memcmp(config, "bridge.enabled ", 15) == 0) {
     _prefs->bridge_enabled = memcmp(&config[15], "on", 2) == 0;

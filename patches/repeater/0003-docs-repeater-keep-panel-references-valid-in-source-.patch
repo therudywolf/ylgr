@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:20:39 +0300
+Subject: [PATCH] docs(repeater): keep panel references valid in source
+ overlays
+
+---
+ meshcoretel-docs/web-panel.md | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/meshcoretel-docs/web-panel.md b/meshcoretel-docs/web-panel.md
+index 7ebf94d..2f14b6c 100644
+--- a/meshcoretel-docs/web-panel.md
++++ b/meshcoretel-docs/web-panel.md
+@@ -34,13 +34,13 @@
+ 
+ ### Скриншот `/app`
+ 
+-![Обзор веб-панели ретранслятора `/app`](./_assets/repeater_web_panel_app_light.webp#only-light)
+-![Обзор веб-панели ретранслятора `/app`](./_assets/repeater_web_panel_app_dark.webp#only-dark)
++![Обзор веб-панели ретранслятора `/app`](https://raw.githubusercontent.com/VBart/MeshCoreTel-firmware/9aec4745065bab2fcdd51a90332e441dca6b8c29/meshcoretel-docs/_assets/repeater_web_panel_app_light.webp#only-light)
++![Обзор веб-панели ретранслятора `/app`](https://raw.githubusercontent.com/VBart/MeshCoreTel-firmware/9aec4745065bab2fcdd51a90332e441dca6b8c29/meshcoretel-docs/_assets/repeater_web_panel_app_dark.webp#only-dark)
+ 
+ ### Скриншот `/stats`
+ 
+-![Обзор веб-панели ретранслятора `/stats`](./_assets/repeater_web_panel_stats_light.webp#only-light)
+-![Обзор веб-панели ретранслятора `/stats`](./_assets/repeater_web_panel_stats_dark.webp#only-dark)
++![Обзор веб-панели ретранслятора `/stats`](https://raw.githubusercontent.com/VBart/MeshCoreTel-firmware/9aec4745065bab2fcdd51a90332e441dca6b8c29/meshcoretel-docs/_assets/repeater_web_panel_stats_light.webp#only-light)
++![Обзор веб-панели ретранслятора `/stats`](https://raw.githubusercontent.com/VBart/MeshCoreTel-firmware/9aec4745065bab2fcdd51a90332e441dca6b8c29/meshcoretel-docs/_assets/repeater_web_panel_stats_dark.webp#only-dark)
+ 
+ ## Требования
+ 
+@@ -394,5 +394,5 @@
+ ## Связанная документация
+ 
+ - [Пользовательские команды CLI](./custom-cli.md)
+-- [Загрузка и прошивка релизов](./releases.md)
+-- [Локальная сборка с помощью uv](./local-builds.md)
++- [Загрузка и прошивка релизов](https://github.com/VBart/MeshCoreTel-firmware/blob/9aec4745065bab2fcdd51a90332e441dca6b8c29/meshcoretel-docs/releases.md)
++- [Локальная сборка с помощью uv](https://github.com/VBart/MeshCoreTel-firmware/blob/9aec4745065bab2fcdd51a90332e441dca6b8c29/meshcoretel-docs/local-builds.md)

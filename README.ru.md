@@ -10,11 +10,11 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-Свои прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4: карманный пейджер с OLED-экраном и русским интерфейсом и репитер-хаб без экрана, с Wi-Fi и MQTT. Обе настроены под московскую сеть MeshCore MOW ([meshcoretel.ru](https://meshcoretel.ru/)) и хранятся в репо патчами поверх upstream.
+Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. Пейджер v9.0.0 выпущен. Для репитера v7.3.4 подготовлены исходники и стенд. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
 
 *Ylgr* по-древнескандинавски «волчица». Раньше проект назывался MeshWolf.
 
-![Экраны пейджера, отрисованные на ПК настоящим кодом прошивки, имена выдуманные](docs/img/pager-screens.png)
+[Макет пейджера](tools/pager_demo/README.md) · [Проверка пары](tools/release_check/README.md) · [Стенд репитера](tools/repeater_bench/README.md)
 
 ```mermaid
 flowchart TB
@@ -33,18 +33,18 @@ flowchart TB
 
 Пейджер, Heltec V4.2 с OLED, основа MeshCore v1.18.0:
 
-- русский текст на экране 128x64: шрифт 5x7 генерирует `scripts/gen_cyrillic_font.py`; семь экранов: дом, личные, контакты, эфир, хаб, система, меню
-- на экран и светодиод попадают только личные сообщения и `@упоминания` узла, болтовня каналов уходит в телефон по BLE; архив на 16 сообщений во флеше переживает перезагрузки
+- OLED 128×64 с кириллицей, три сценария и семь вкладок. Пульт доступен через «Сервис», диагностика через «Меню».
+- До 32 личных сообщений и упоминаний во флеше, до 64 сообщений всех каналов в общей истории в RAM, 15 быстрых ответов.
 - Light Sleep ESP32-S3 на батарее между пакетами, пробуждение по LoRa-пакету (DIO1) и по кнопке
 - батарея: кривая LiPo, измеренный расход на странице «СИС», определение зарядки без данных по USB, выключение по низкой медиане напряжения
 - SOS-сеанс: сообщение в канал и ЛС до 3 избранных с подтверждением доставки (ACK), до 3 попыток
-- страница и LoRa-пульт одного своего хаба: пинг, тест покрытия, трасса, статус Wi-Fi, LNA вкл/выкл, перезагрузка
+- Закрепление репитера из контактов прямо на пейджере. Для ответа на пробу нужен доступ как минимум уровня гостя. Пульт проверяет роль администратора.
 - диагностика сбросов (`/wolf_rst.bin`, `/wolf_boot.txt`), сторож экрана с восстановлением шины I2C, меньше записей в SPIFFS
 - 7 исправлений, перенесённых из MeshCore 1.19.0
 
 Хаб, Heltec V4.3 без экрана (усилитель KCT8103L), основа [MeshCoreTel-firmware](https://github.com/VBart/MeshCoreTel-firmware) v1.2.0 (коммит `9aec474`: выпуск и ещё два коммита upstream после него, среди них поддержка CAD):
 
-- Wi-Fi 2.4 ГГц с четырьмя профилями мощности, минимум WPA2 с PMF, паузы между попытками переподключения и сторож «подключён, но мёртв»; веб-панель и MQTT от upstream
+- Профили Wi-Fi с ожиданием DHCP. Отказ брокера MQTT не должен отключать локальную веб-панель. Восстановление на плате ещё предстоит проверить.
 - радиоисправления из MeshCore v1.18.0 (LBT по детектору преамбулы, случайная задержка пересылки Direct ACK) и 3 исправления из 1.19.0
 - Auto-LNA: обходит приёмный усилитель KCT8103L, если шум держится выше -82 дБм 4 минуты, и включает его обратно через 5 минут
 - 20-минутный сторож приёма перезапускает радио без перезагрузки; сторож задач и защита по куче
@@ -67,7 +67,7 @@ flowchart TB
 
 ## Профиль сети
 
-MOW: 868.731 МГц, полоса 62.5 кГц, SF7, CR 4/7, хеш пути 2 байта (`path.hash.mode 1`). Страница «СИС» пейджера сверяет эти значения и предлагает их применить.
+[MeshCoreTel MOW](docs/MESHCORETEL.md) использует 868.731 МГц, BW 62.5 кГц, SF7, CR 4/7 и хеш 2 байта. На чистых устройствах начальные параметры другие. Для репитера отдельно проверьте радио, режим хеша и регион наблюдателя.
 
 ## Быстрый старт
 
@@ -76,13 +76,13 @@ MOW: 868.731 МГц, полоса 62.5 кГц, SF7, CR 4/7, хеш пути 2 б
 ```powershell
 python scripts/sources.py restore           # клоны MeshCore и MeshCoreTel-firmware, накат patches/, сверка деревьев
 python scripts/build.py pager               # или repeater
-python scripts/flash_safe.py --port COM5 --backup             # пейджер; в Linux, например, --port /dev/ttyACM0
-python scripts/flash_repeater_safe.py --port COM6 --backup    # хаб: остаётся в загрузчике ROM, радио выключено
 ```
 
-`build.py` собирает в своей папке PlatformIO `~/.platformio-ylgr`, тулчейны других ваших проектов PlatformIO он не трогает. Скрипты прошивки пишут только приложение в `0x10000`: загрузчик, NVS (ключи узла) и SPIFFS (контакты, каналы, настройки) остаются как были, а `--backup` перед записью сохраняет NVS и SPIFFS. Никогда не запускайте `esptool erase_flash` и не пишите склеенный образ (`*_merged.bin`) с адреса `0x0`: это сотрёт ключи узла, контакты и настройки.
+Сборка использует изолированный каталог `~/.platformio-ylgr` и не пишет в плату. Перед установкой сверьте роль, аппаратный идентификатор платы, контрольную сумму образа и активный слот. Рабочее радио включайте только с установленной антенной 868 МГц.
 
-Свои платы и хаб описываются в `ylgr.local.json` (копия `ylgr.example.json`, в git не попадает): префикс публичного ключа хаба для страницы хаба в пейджере, MAC плат, чтобы скрипты нашли нужный порт и не тронули другие ESP32, и доп. флаги сборки, например `WEB_PUBLIC_HEALTH=1` для хаба.
+Для пейджера предназначен `scripts/flash_safe.py`, для хаба - `scripts/flash_repeater_safe.py`. Выберите только свой скрипт. **Флаг `--backup` сохраняет NVS и SPIFFS, затем сразу записывает приложение в `0x10000`.** Сохраните прежнее приложение отдельно. Не стирайте флеш и не применяйте объединённые образы. [Инструкция по обновлению](docs/REFERENCE.md).
+
+Файл `ylgr.local.json` с настройками плат остаётся локальным. Префикс ключа репитера для пейджера необязателен. Выбрать узел можно в «Сервис → Выбор репитера». Флаг WEB_PUBLIC_HEALTH=1 включает локальный HTTP-опрос при работающей веб-панели.
 
 Готовые образы пейджера лежат на [странице выпусков](https://github.com/therudywolf/ylgr/releases), их собирает CI командой `build.py pager --public`. Образов хаба нет: каждая сборка хаба вшивает закрытый ключ TLS-сертификата своей веб-панели.
 
@@ -97,26 +97,37 @@ python scripts/flash_repeater_safe.py --port COM6 --backup    # хаб: оста
 ## Раскладка
 
 ```text
-patches/pager/, patches/repeater/   по одному патчу поверх базы upstream; sources.json фиксирует базу, ветку и дерево
+patches/pager/, patches/repeater/   серии из 5 и 3 патчей, базы и деревья в sources.json
 overlays/pager/, overlays/repeater/ изменённые файлы целиком, как после патча: читать и сравнивать
 scripts/                            build.py, sources.py, flash_safe.py, flash_repeater_safe.py, check.py, генераторы шрифта и иконки
-tools/ui_preview/                   экраны пейджера на ПК из настоящего CyberUI.h (Docker с g++, Pillow)
-docs/                               REFERENCE.md, HUB-HEALTH.md, ROADMAP.md
+tools/ui_preview/                   экраны OLED на ПК из реального кода C++
+tools/release_check/                совместимость пары, виртуальный сон и питание
+tools/repeater_bench/               цифровой стенд без платы и сети
+docs/                               REFERENCE.md, MESHCORETEL.md, REPEATER-AUDIT.md, HUB-HEALTH.md, ROADMAP.md
 ```
 
-После правки в клоне: коммит там же, затем `python scripts/sources.py save` выгружает патч и overlays и обновляет `sources.json`.
+После коммита в клоне выполните `python scripts/sources.py save pager` или `python scripts/sources.py save repeater` для изменённой роли. Команда обновит серию, копии изменённых файлов и контрольное дерево.
 
 ## Проверки
 
+Из распакованного архива исходников или Git-клона запустите в Linux или Ubuntu WSL с Python 3 и g++ следующие команды.
+
 ```sh
-python scripts/check.py                               # ссылки, управляющие символы, шрифт, CHANGELOG, запретные файлы
-python scripts/sources.py restore --dest ../ylgr-test # патчи ложатся на upstream и дают зафиксированные деревья
+python3 -IB tools/release_check/verify_pair.py
+python3 -IB tools/release_check/pager_power.py
+python3 -IB tools/release_check/pair_flow.py
+```
+
+После восстановления клонов в корень проекта можно запустить [стенд репитера](tools/repeater_bench/README.md) и нативные тесты пейджера. В профиле `native` версии v9.0.0 активен 101 тест.
+
+```sh
+python3 -IB tools/repeater_bench/run.py --sanitize --with-rf-kill
 PLATFORMIO_CORE_DIR=~/.platformio-ylgr pio test -d MeshCore -e native
 ```
 
-Последняя строка гоняет 51 нативный тест (набор MeshCore и наши) на восстановленном клоне пейджера. Им нужен g++ на хосте; на Windows запускайте их в WSL или Docker.
+В Git-клоне запустите также `python scripts/check.py` для проверки файлов, ссылок, шрифта и версий.
 
-CI на каждый push гоняет `check.py` и gitleaks по всей истории. Push в `main` и pull request, где изменена не только документация, ещё поднимают клоны из патчей, гоняют нативные тесты и собирают обе прошивки.
+Проверки CI включают `check.py` и gitleaks. Для изменений кода в основной ветке и pull request предусмотрены восстановление исходников, автономные сценарии, нативные тесты и обе сборки.
 
 ## Отказ от ответственности
 

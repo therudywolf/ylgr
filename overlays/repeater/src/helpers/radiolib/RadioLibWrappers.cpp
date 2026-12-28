@@ -75,10 +75,17 @@ void RadioLibWrapper::doResetAGC() {
 }
 
 void RadioLibWrapper::resetAGC() {
-  // never sleep the radio mid-transmit
-  if ((state & ~STATE_INT_READY) == STATE_TX_WAIT) return;
-  // make sure we're not mid-receive of packet!
-  if ((state & STATE_INT_READY) != 0 || isReceivingPacket()) return;
+  tryResetAGC();
+}
+
+static bool packetInFlight() {
+  const uint8_t snapshot = state;
+  return (snapshot & STATE_INT_READY) || (snapshot & ~STATE_INT_READY) == STATE_TX_WAIT;
+}
+
+bool RadioLibWrapper::tryResetAGC() {
+  // Unlike isReceiving(), this never performs CAD or restarts RX.
+  if (packetInFlight() || isReceivingPacket() || packetInFlight()) return false;
 
   doResetAGC();
   state = STATE_IDLE;   // trigger a startReceive()
@@ -90,6 +97,7 @@ void RadioLibWrapper::resetAGC() {
   _noise_floor = 0;
   _num_floor_samples = 0;
   _floor_sample_sum = 0;
+  return true;
 }
 
 void RadioLibWrapper::loop() {
@@ -136,6 +144,7 @@ int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
   (void)sz;
   return 0;
 #endif
+  if ((state & ~STATE_INT_READY) == STATE_TX_WAIT) return 0;
   int len = 0;
   if (state & STATE_INT_READY) {
     len = _radio->getPacketLength();
@@ -173,6 +182,7 @@ uint32_t RadioLibWrapper::getEstAirtimeFor(int len_bytes) {
 }
 
 bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
+  _sendDeferred = false;
 #if defined(LORA_RF_KILL) && LORA_RF_KILL
   (void)bytes;
   (void)len;
@@ -180,10 +190,15 @@ bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
   state = STATE_IDLE;
   return false;
 #endif
+  if (packetInFlight()) {
+    _sendDeferred = true;
+    return false;
+  }
   _board->onBeforeTransmit();
+  // Completion can be signaled before startTransmit() returns.
+  state = STATE_TX_WAIT;
   int err = _radio->startTransmit((uint8_t *) bytes, len);
   if (err == RADIOLIB_ERR_NONE) {
-    state = STATE_TX_WAIT;
     return true;
   }
   MESH_DEBUG_PRINTLN("RadioLibWrapper: error: startTransmit(%d)", err);
@@ -193,7 +208,7 @@ bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
 }
 
 bool RadioLibWrapper::isSendComplete() {
-  if (state & STATE_INT_READY) {
+  if (state == (STATE_TX_WAIT | STATE_INT_READY)) {
     state = STATE_IDLE;
     n_sent++;
     return true;
@@ -214,12 +229,18 @@ int16_t RadioLibWrapper::performChannelScan() {
   return _radio->scanChannel();
 }
 
+bool RadioLibWrapper::isReceiving() {
+  return packetInFlight() || isReceivingPacket() || isChannelActive();
+}
+
 bool RadioLibWrapper::isChannelActive() {
+  if (packetInFlight()) return true;
   // int.thresh: RSSI-based interference detection (relative to noise floor)
   if (_threshold != 0 && getCurrentRSSI() > _noise_floor + _threshold) return true;
 
   // cad: hardware channel activity detection
   if (_cad_enabled) {
+    if (packetInFlight()) return true;
     int16_t result = performChannelScan();
     // scanChannel() triggers DIO interrupt (CAD done) which sets STATE_INT_READY
     // via setFlag() ISR. Clear it before restarting RX so recvRaw() doesn't
@@ -250,7 +271,7 @@ static float snr_threshold[] = {
 };
   
 float RadioLibWrapper::packetScoreInt(float snr, int sf, int packet_len) {
-  if (sf < 7) return 0.0f;
+  if (sf < 7 || sf > 12) return 0.0f;
   
   if (snr < snr_threshold[sf - 7]) return 0.0f;    // Below threshold, no chance of success
 
@@ -265,7 +286,7 @@ PacketMillis RadioLibWrapper::calcMaxPacketMillis(uint8_t sf, float bw, uint8_t 
   uint32_t sfCoeff1_x4 = (sf == 5 || sf == 6) ? 25 : 17;
   uint32_t preamble_us = (((preambleSymbols + 8) * 4 + sfCoeff1_x4) * tsym_us) / 4;
   uint32_t total_us   = _radio->getTimeOnAir(MAX_TRANS_UNIT);
-  uint32_t payload_us = total_us > preamble_us ? total_us - preamble_us : 4000 - preamble_us;
+  uint32_t payload_us = total_us > preamble_us ? total_us - preamble_us : 4000;
   if (cr >= 5 && cr < 8) { payload_us = (payload_us * 8) / cr; }
   return PacketMillis {(preamble_us + 999) / 1000, (payload_us + 999) / 1000};
 }

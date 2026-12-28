@@ -904,21 +904,15 @@ bool MyMesh::isVipAdminPacket(const mesh::Packet* packet) const {
   return false;
 }
 
-void MyMesh::sendAdminAlert(const char* text) {
+void MyMesh::sendAdminAlert(ylgr::AlertKind kind, const char* text) {
 #if defined(LORA_RF_KILL) && LORA_RF_KILL
   (void)text;
   return;
 #endif
   if (!text || !text[0]) return;
   uint32_t ts = getRTCClock()->getCurrentTimeUnique();
-  // One blind repeat 12 s later. The same timestamp and text give a byte-identical packet (same packet hash), so a pager
-  // that already got the first copy drops the second as a duplicate, and one that missed it gets another chance.
-  strncpy(_alert_retry_text, text, sizeof(_alert_retry_text) - 1);
-  _alert_retry_text[sizeof(_alert_retry_text) - 1] = 0;
-  _alert_retry_ts = ts;
-  _alert_retry_at_ms = millis() + 12000UL;
-  if (_alert_retry_at_ms == 0) _alert_retry_at_ms = 1;
-  sendAdminAlertPackets(text, ts);
+  const auto& alert = _alerts.schedule(kind, text, ts, millis());
+  sendAdminAlertPackets(alert.text, alert.timestamp);
 }
 
 void MyMesh::sendAdminAlertPackets(const char* text, uint32_t ts, bool force_flood) {
@@ -1279,23 +1273,11 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   next_battery_sample_ms = 0;
   next_history_sample_ms = 0;
   next_local_advert = next_flood_advert = 0;
-  _last_rx_count = 0;
-  _last_rx_activity_ms = 0;
   _next_health_check_ms = 0;
-  _lna_high_nf_ticks = 0;
-  _auto_lna_bypassed = false;
-  _agc_reset_pending = false;
-  _lna_bypass_until_ms = 0;
-  _alert_retry_text[0] = 0;
-  _alert_retry_ts = 0;
-  _alert_retry_at_ms = 0;
   _low_heap_mins = 0;
-  _wifi_offline_since_ms = 0;
   _boot_alert_sent = false;
-  _last_wifi_alert_ms = 0;
   _last_lna_alert_ms = 0;
   dirty_contacts_expiry = 0;
-  set_radio_at = revert_radio_at = 0;
   _logging = false;
   _archive_neighbours_dirty = false;
   _battery_sample_valid = false;
@@ -1374,7 +1356,7 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
   last_millis = millis();
   // load persisted prefs
   _cli.loadPrefs(_fs);
-#if defined(ESP32) && defined(YLGR_HUB_PROFILE)
+#if defined(ESP32) && defined(YLGR_HUB_PROFILE) && YLGR_HUB_PROFILE
   // Ylgr one-shot tuning for a Heltec V4.3 hub (KCT8103L PA), opt-in with -D YLGR_HUB_PROFILE=1. It runs once, on the
   // first boot after flashing (marker file /wolf_rep_v4), and raises the SX1262 drive to 21 dBm: about 28 dBm at the PA
   // output, well above the upstream default. Check what your local rules allow before you enable it.
@@ -1498,8 +1480,7 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
   applyGpsPrefs();
 #endif
 
-  _last_rx_count = radio_driver.getPacketsRecv();
-  _last_rx_activity_ms = millis();
+  _radioTasks.noteRx(millis(), radio_driver.getPacketsRecv());
   next_history_sample_ms = futureMillis(1000);
 }
 
@@ -1527,13 +1508,13 @@ uint16_t MyMesh::getBatteryMilliVolts(bool force_refresh) {
 }
 
 void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) {
-  set_radio_at = futureMillis(2000); // give CLI reply some time to be sent back, before applying temp radio params
+  if (timeout_mins <= 0 || timeout_mins > 35791) return;
   pending_freq = freq;
   pending_bw = bw;
   pending_sf = sf;
   pending_cr = cr;
 
-  revert_radio_at = futureMillis(2000 + timeout_mins * 60 * 1000); // schedule when to revert radio params
+  _radioTasks.schedule(millis(), static_cast<uint32_t>(timeout_mins));
 }
 
 bool MyMesh::formatFileSystem() {
@@ -1601,12 +1582,14 @@ void MyMesh::dumpLogFile() {
 }
 
 void MyMesh::setTxPower(int8_t power_dbm) {
-  radio_driver.setTxPower(power_dbm);
+  _prefs.tx_power_dbm = power_dbm;
+  _radioTasks.configPending = true;
 }
 
 #if defined(USE_SX1262) || defined(USE_SX1268)
 void MyMesh::setRxBoostedGain(bool enable) {
-  radio_driver.setRxBoostedGainMode(enable);
+  _prefs.rx_boosted_gain = enable;
+  _radioTasks.configPending = true;
 }
 #endif
 
@@ -2204,7 +2187,11 @@ void MyMesh::prepareForOTAStart() {
 }
 
 void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
-  if (region_load_active) {
+  // The periodic health probe must not feed its read requests to a region
+  // import. Region rows start with indentation and are never matched here.
+  if (region_load_active && strcmp(command, "stats-core") && strcmp(command, "stats-radio") &&
+      strcmp(command, "stats-packets") && strcmp(command, "get wifi.status") &&
+      strcmp(command, "get lna.state")) {
     if (StrHelper::isBlank(command)) {  // empty/blank line, signal to terminate 'load' operation
       region_map = temp_map;  // copy over the temp instance as new current map
       region_load_active = false;
@@ -2298,11 +2285,11 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       strcpy(reply, "> n/a");
     } else if (!_prefs.radio_fem_rxgain) {
       strcpy(reply, "> off");
-    } else if (_auto_lna_bypassed) {
+    } else if (_lna.bypass) {
       sprintf(reply, "> bypass nf:%d reprobe:%lds", (int)_radio->getNoiseFloor(),
-              (long)((long)(_lna_bypass_until_ms - millis()) / 1000L));
+              (long)_lna.remaining(millis()));
     } else {
-      sprintf(reply, "> on nf:%d high:%u/16", (int)_radio->getNoiseFloor(), (unsigned)_lna_high_nf_ticks);
+      sprintf(reply, "> on nf:%d high:%u/16", (int)_radio->getNoiseFloor(), (unsigned)_lna.high);
     }
   } else if (strcmp(command, "get web.stats.status") == 0) {
     snprintf(reply, 160,
@@ -2902,39 +2889,30 @@ void MyMesh::loop() {
 
   mesh::Mesh::loop();
 
-  if (_alert_retry_at_ms != 0 && (long)(now - _alert_retry_at_ms) >= 0) {   // second copy of the last admin alert
-    _alert_retry_at_ms = 0;
-    // The repeat goes out as flood: the stored direct path may be stale, and the packet hash does not depend on the route.
-    sendAdminAlertPackets(_alert_retry_text, _alert_retry_ts, true);
-  }
+  // Take a fresh time after the dispatcher: processing a command may have
+  // armed a timer in this very iteration.
+  const uint32_t radioNow = millis();
+  _alerts.poll(radioNow, [this](const char* text, uint32_t ts, bool flood) {
+    sendAdminAlertPackets(text, ts, flood);
+  });
 
-  // Deferred AGC reset after an Auto-LNA switch: never while a packet waits for TX or is being received
-  if (_agc_reset_pending && _mgr->getOutboundTotal() == 0 && !_radio->isReceiving()) {
-    _agc_reset_pending = false;
-    _radio->resetAGC();
-  }
-
-  // Non-destructive 20-minute Radio RX Watchdog (heals silent SX1262 / FEM glitches without MCU reboot)
-  {
-    const uint32_t curr_rx = radio_driver.getPacketsRecv();
-    if (curr_rx != _last_rx_count) {
-      _last_rx_count = curr_rx;
-      _last_rx_activity_ms = now;
-    } else if ((unsigned long)(now - _last_rx_activity_ms) >= 1200000UL &&
-               _mgr->getOutboundTotal() == 0 &&
-               !_radio->isReceiving() &&
-               (_radio->isInRecvMode() || (_err_flags & ERR_EVENT_STARTRX_TIMEOUT))) {
-      _radio->resetAGC();
-      if (revert_radio_at != 0 && set_radio_at == 0) {   // a temporary radio profile is active: stay on it
-        radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
-      } else {
-        radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
-      }
+  const auto work = _radioTasks.poll(*_radio, radioNow, radio_driver.getPacketsRecv(),
+                                    hasActiveTransmission(), _mgr->getOutboundTotal() != 0,
+                                    (_err_flags & ERR_EVENT_STARTRX_TIMEOUT) != 0);
+  if (work != ylgr::RadioTasks::None) {
+    if (work == ylgr::RadioTasks::Temporary) {
+      radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
+    } else if (work == ylgr::RadioTasks::Restore) {
+      radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+    }
+    if (work != ylgr::RadioTasks::Reset || _radioTasks.configPending) {
       radio_driver.setTxPower(_prefs.tx_power_dbm);
       radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
-      board.setLoRaFemLnaEnabled(_prefs.radio_fem_rxgain && !_auto_lna_bypassed);   // do not undo an active Auto-LNA bypass
+      _radioTasks.configPending = false;
+    }
+    if (work != ylgr::RadioTasks::Reset) {
+      board.setLoRaFemLnaEnabled(_prefs.radio_fem_rxgain && !_lna.bypass);
       _err_flags &= ~(ERR_EVENT_STARTRX_TIMEOUT | ERR_EVENT_CAD_TIMEOUT);
-      _last_rx_activity_ms = now;
     }
   }
 
@@ -2947,72 +2925,34 @@ void MyMesh::loop() {
       _boot_alert_sent = true;
       char msg[64];
       snprintf(msg, sizeof(msg), "Хаб запущен: %s", board.getResetReasonString(board.getResetReason()));
-      sendAdminAlert(msg);
+      sendAdminAlert(ylgr::AlertKind::Boot, msg);
     }
 
     // 2. Dynamic Auto-LNA Anti-Overload for KCT8103L. Trips only on a real jump of the noise floor (above -82 dBm for 4 min):
     //    the normal urban floor with the LNA on is about -92..-88 dBm, so the old -90 dBm / 2 min rule cut the LNA (-17..-20 dB RX) far too easily.
-    if (_prefs.radio_fem_rxgain && board.canControlLoRaFemLna()) {
-      int nf = _radio->getNoiseFloor();
-      if (!_auto_lna_bypassed) {
-        if (nf < 0 && nf > -82) {
-          _lna_high_nf_ticks++;
-          if (_lna_high_nf_ticks >= 16) { // 4 minutes continuously above -82 dBm (jammer / front-end overload)
-            board.setLoRaFemLnaEnabled(false);
-            _agc_reset_pending = true;   // done in loop() as soon as no TX is queued
-            _auto_lna_bypassed = true;
-            _lna_bypass_until_ms = now + 300000UL; // Re-probe LNA in 5 minutes
-            _lna_high_nf_ticks = 0;
-            if (_last_lna_alert_ms == 0 || (now - _last_lna_alert_ms) > 21600000UL) {
-              _last_lna_alert_ms = now;
-              char msg[64];
-              snprintf(msg, sizeof(msg), "Хаб: помеха NF=%dдБ, LNA->Bypass", nf);
-              sendAdminAlert(msg);
-            }
-          }
-        } else {
-          _lna_high_nf_ticks = 0;
-        }
-      } else if ((long)(now - _lna_bypass_until_ms) >= 0) {
-        board.setLoRaFemLnaEnabled(true);
-        _agc_reset_pending = true;
-        _auto_lna_bypassed = false;
-        _lna_high_nf_ticks = 0;
+    const int nf = _radio->getNoiseFloor();
+    const auto action = _lna.sample(now, nf, _prefs.radio_fem_rxgain && board.canControlLoRaFemLna());
+    if (action != ylgr::AutoLna::Keep) {
+      board.setLoRaFemLnaEnabled(action == ylgr::AutoLna::Enable);
+      _radioTasks.agcPending = true;
+      if (action == ylgr::AutoLna::Bypass &&
+          (!_lnaAlertSent || now - _last_lna_alert_ms >= 21600000U)) {
+        _lnaAlertSent = true;
+        _last_lna_alert_ms = now;
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Хаб: помеха NF=%dдБ, LNA->Bypass", nf);
+        sendAdminAlert(ylgr::AlertKind::Interference, msg);
       }
     }
 
 #if defined(ESP32)
-    // 3. Wi-Fi Zombie-Link Watchdog + offline > 30 min alert to Admin pager
-    static uint8_t zombie_wifi_ticks = 0;
-    static uint8_t zombie_kicks = 0;       // consecutive kicks that did not bring MQTT back
-    static bool wifi_was_up = false;       // Wi-Fi connected at least once since boot
-    if (network.isWifiConnected()) {
-      wifi_was_up = true;
-      _wifi_offline_since_ms = 0;
-      if (isMqttActive() && !isMqttConnected()) {
-        // Wi-Fi claims connected but MQTT is dead: kick Wi-Fi after 3 min, then back off (6, 12, 24, 30 min).
-        // A broker or internet outage must not flap the Wi-Fi link (and drop the web panel) every 3 minutes.
-        uint16_t need = 12;
-        for (uint8_t k = 0; k < zombie_kicks && need < 120; k++) need *= 2;
-        if (need > 120) need = 120;
-        if (++zombie_wifi_ticks >= need) {
-          zombie_wifi_ticks = 0;
-          if (zombie_kicks < 6) zombie_kicks++;
-          network.reconnectWifi();
-        }
-      } else {
-        zombie_wifi_ticks = 0;
-        if (isMqttConnected()) zombie_kicks = 0;
-      }
-    } else {
-      zombie_wifi_ticks = 0;
-      if (_wifi_offline_since_ms == 0) _wifi_offline_since_ms = now ? now : 1;
-      // A hub whose Wi-Fi never came up since boot (weak 2.4 GHz link) gets ONE alert, not one every 6 hours.
-      if ((now - _wifi_offline_since_ms) > 1800000UL &&
-          (_last_wifi_alert_ms == 0 || (wifi_was_up && (now - _last_wifi_alert_ms) > 21600000UL))) {
-        _last_wifi_alert_ms = now;
-        sendAdminAlert("Хаб: Wi-Fi/MQTT нет >30м (LoRa OK)");
-      }
+    // 3. MQTT retries are handled per broker. Keep the local panel reachable.
+    bool wifiRequired = isMqttActive();
+#if WITH_WEB_PANEL
+    wifiRequired = wifiRequired || web.isWebEnabled();
+#endif
+    if (_wifiAlarm.poll(now, wifiRequired, network.isWifiConnected())) {
+      sendAdminAlert(ylgr::AlertKind::Wifi, "Хаб: Wi-Fi нет 30м (LoRa OK)");
     }
 
     // 4. Internal SRAM fragmentation guard: check MALLOC_CAP_INTERNAL (not 2 MB PSRAM!) for Wi-Fi/TLS health
@@ -3042,18 +2982,6 @@ void MyMesh::loop() {
     if (pkt) sendZeroHop(pkt);
 
     updateAdvertTimer(); // schedule next local advert
-  }
-
-  if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
-    set_radio_at = 0;                                     // clear timer
-    radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
-    MESH_DEBUG_PRINTLN("Temp radio params");
-  }
-
-  if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
-    revert_radio_at = 0;                                        // clear timer
-    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
-    MESH_DEBUG_PRINTLN("Radio params restored");
   }
 
   // is pending dirty contacts write needed?
@@ -3107,5 +3035,5 @@ bool MyMesh::hasPendingWork() const {
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
   if (web.isWebEnabled()) return true;
 #endif
-  return _mgr->getOutboundTotal() > 0;
+  return hasActiveTransmission() || _mgr->getOutboundTotal() > 0 || _radioTasks.configPending;
 }

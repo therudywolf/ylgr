@@ -1,0 +1,3191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:18:37 +0300
+Subject: [PATCH] fix(repeater): harden radio and network recovery for Ylgr
+ v7.3.4
+
+---
+ examples/simple_repeater/MyMesh.cpp       | 192 ++++++-----------
+ examples/simple_repeater/MyMesh.h         |  25 +--
+ examples/simple_repeater/YlgrRepeater.h   | 145 +++++++++++++
+ examples/simple_repeater/main.cpp         |  38 ++--
+ meshcoretel-docs/custom-cli.md            |   7 +
+ meshcoretel-docs/web-panel.md             |   4 +
+ src/Dispatcher.cpp                        |  56 ++---
+ src/Dispatcher.h                          |  15 ++
+ src/Mesh.cpp                              |   8 +-
+ src/Packet.cpp                            |  39 ++--
+ src/Packet.h                              |  11 +
+ src/helpers/CommonCLI.cpp                 |  73 ++++---
+ src/helpers/NetworkService.cpp            | 240 +++++++++-------------
+ src/helpers/NetworkService.h              |  13 +-
+ src/helpers/StaticPoolPacketManager.cpp   |   3 +-
+ src/helpers/StaticPoolPacketManager.h     |   7 +-
+ src/helpers/YlgrCommand.h                 | 134 ++++++++++++
+ src/helpers/YlgrPower.h                   |  34 +++
+ src/helpers/YlgrWifi.h                    | 101 +++++++++
+ src/helpers/mqtt/BrokerSession.h          |  96 +++++++++
+ src/helpers/mqtt/MQTTUplink.cpp           | 214 ++++---------------
+ src/helpers/mqtt/MQTTUplink.h             |  13 +-
+ src/helpers/radiolib/RadioLibWrappers.cpp |  37 +++-
+ src/helpers/radiolib/RadioLibWrappers.h   |   9 +-
+ src/helpers/web/WebHealth.h               | 116 +++++++++++
+ src/helpers/web/WebPanelServer.cpp        | 215 ++++++-------------
+ src/helpers/web/WebPanelServer.h          |  26 ++-
+ src/helpers/web/WebPanelStartup.h         |  38 ++++
+ src/helpers/web/WebService.cpp            |  13 +-
+ src/helpers/web/WebService.h              |   2 +
+ variants/eastmesh_mqtt/platformio.ini     |   4 +-
+ 31 files changed, 1157 insertions(+), 771 deletions(-)
+ create mode 100644 examples/simple_repeater/YlgrRepeater.h
+ create mode 100644 src/helpers/YlgrCommand.h
+ create mode 100644 src/helpers/YlgrPower.h
+ create mode 100644 src/helpers/YlgrWifi.h
+ create mode 100644 src/helpers/mqtt/BrokerSession.h
+ create mode 100644 src/helpers/web/WebHealth.h
+ create mode 100644 src/helpers/web/WebPanelStartup.h
+
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index 5bbe926..19de832 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -904,21 +904,15 @@ bool MyMesh::isVipAdminPacket(const mesh::Packet* packet) const {
+   return false;
+ }
+ 
+-void MyMesh::sendAdminAlert(const char* text) {
++void MyMesh::sendAdminAlert(ylgr::AlertKind kind, const char* text) {
+ #if defined(LORA_RF_KILL) && LORA_RF_KILL
+   (void)text;
+   return;
+ #endif
+   if (!text || !text[0]) return;
+   uint32_t ts = getRTCClock()->getCurrentTimeUnique();
+-  // One blind repeat 12 s later. The same timestamp and text give a byte-identical packet (same packet hash), so a pager
+-  // that already got the first copy drops the second as a duplicate, and one that missed it gets another chance.
+-  strncpy(_alert_retry_text, text, sizeof(_alert_retry_text) - 1);
+-  _alert_retry_text[sizeof(_alert_retry_text) - 1] = 0;
+-  _alert_retry_ts = ts;
+-  _alert_retry_at_ms = millis() + 12000UL;
+-  if (_alert_retry_at_ms == 0) _alert_retry_at_ms = 1;
+-  sendAdminAlertPackets(text, ts);
++  const auto& alert = _alerts.schedule(kind, text, ts, millis());
++  sendAdminAlertPackets(alert.text, alert.timestamp);
+ }
+ 
+ void MyMesh::sendAdminAlertPackets(const char* text, uint32_t ts, bool force_flood) {
+@@ -1279,23 +1273,11 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
+   next_battery_sample_ms = 0;
+   next_history_sample_ms = 0;
+   next_local_advert = next_flood_advert = 0;
+-  _last_rx_count = 0;
+-  _last_rx_activity_ms = 0;
+   _next_health_check_ms = 0;
+-  _lna_high_nf_ticks = 0;
+-  _auto_lna_bypassed = false;
+-  _agc_reset_pending = false;
+-  _lna_bypass_until_ms = 0;
+-  _alert_retry_text[0] = 0;
+-  _alert_retry_ts = 0;
+-  _alert_retry_at_ms = 0;
+   _low_heap_mins = 0;
+-  _wifi_offline_since_ms = 0;
+   _boot_alert_sent = false;
+-  _last_wifi_alert_ms = 0;
+   _last_lna_alert_ms = 0;
+   dirty_contacts_expiry = 0;
+-  set_radio_at = revert_radio_at = 0;
+   _logging = false;
+   _archive_neighbours_dirty = false;
+   _battery_sample_valid = false;
+@@ -1374,7 +1356,7 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   last_millis = millis();
+   // load persisted prefs
+   _cli.loadPrefs(_fs);
+-#if defined(ESP32) && defined(YLGR_HUB_PROFILE)
++#if defined(ESP32) && defined(YLGR_HUB_PROFILE) && YLGR_HUB_PROFILE
+   // Ylgr one-shot tuning for a Heltec V4.3 hub (KCT8103L PA), opt-in with -D YLGR_HUB_PROFILE=1. It runs once, on the
+   // first boot after flashing (marker file /wolf_rep_v4), and raises the SX1262 drive to 21 dBm: about 28 dBm at the PA
+   // output, well above the upstream default. Check what your local rules allow before you enable it.
+@@ -1498,8 +1480,7 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   applyGpsPrefs();
+ #endif
+ 
+-  _last_rx_count = radio_driver.getPacketsRecv();
+-  _last_rx_activity_ms = millis();
++  _radioTasks.noteRx(millis(), radio_driver.getPacketsRecv());
+   next_history_sample_ms = futureMillis(1000);
+ }
+ 
+@@ -1527,13 +1508,13 @@ uint16_t MyMesh::getBatteryMilliVolts(bool force_refresh) {
+ }
+ 
+ void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) {
+-  set_radio_at = futureMillis(2000); // give CLI reply some time to be sent back, before applying temp radio params
++  if (timeout_mins <= 0 || timeout_mins > 35791) return;
+   pending_freq = freq;
+   pending_bw = bw;
+   pending_sf = sf;
+   pending_cr = cr;
+ 
+-  revert_radio_at = futureMillis(2000 + timeout_mins * 60 * 1000); // schedule when to revert radio params
++  _radioTasks.schedule(millis(), static_cast<uint32_t>(timeout_mins));
+ }
+ 
+ bool MyMesh::formatFileSystem() {
+@@ -1601,12 +1582,14 @@ void MyMesh::dumpLogFile() {
+ }
+ 
+ void MyMesh::setTxPower(int8_t power_dbm) {
+-  radio_driver.setTxPower(power_dbm);
++  _prefs.tx_power_dbm = power_dbm;
++  _radioTasks.configPending = true;
+ }
+ 
+ #if defined(USE_SX1262) || defined(USE_SX1268)
+ void MyMesh::setRxBoostedGain(bool enable) {
+-  radio_driver.setRxBoostedGainMode(enable);
++  _prefs.rx_boosted_gain = enable;
++  _radioTasks.configPending = true;
+ }
+ #endif
+ 
+@@ -2204,7 +2187,11 @@ void MyMesh::prepareForOTAStart() {
+ }
+ 
+ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
+-  if (region_load_active) {
++  // The periodic health probe must not feed its read requests to a region
++  // import. Region rows start with indentation and are never matched here.
++  if (region_load_active && strcmp(command, "stats-core") && strcmp(command, "stats-radio") &&
++      strcmp(command, "stats-packets") && strcmp(command, "get wifi.status") &&
++      strcmp(command, "get lna.state")) {
+     if (StrHelper::isBlank(command)) {  // empty/blank line, signal to terminate 'load' operation
+       region_map = temp_map;  // copy over the temp instance as new current map
+       region_load_active = false;
+@@ -2298,11 +2285,11 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+       strcpy(reply, "> n/a");
+     } else if (!_prefs.radio_fem_rxgain) {
+       strcpy(reply, "> off");
+-    } else if (_auto_lna_bypassed) {
++    } else if (_lna.bypass) {
+       sprintf(reply, "> bypass nf:%d reprobe:%lds", (int)_radio->getNoiseFloor(),
+-              (long)((long)(_lna_bypass_until_ms - millis()) / 1000L));
++              (long)_lna.remaining(millis()));
+     } else {
+-      sprintf(reply, "> on nf:%d high:%u/16", (int)_radio->getNoiseFloor(), (unsigned)_lna_high_nf_ticks);
++      sprintf(reply, "> on nf:%d high:%u/16", (int)_radio->getNoiseFloor(), (unsigned)_lna.high);
+     }
+   } else if (strcmp(command, "get web.stats.status") == 0) {
+     snprintf(reply, 160,
+@@ -2902,39 +2889,30 @@ void MyMesh::loop() {
+ 
+   mesh::Mesh::loop();
+ 
+-  if (_alert_retry_at_ms != 0 && (long)(now - _alert_retry_at_ms) >= 0) {   // second copy of the last admin alert
+-    _alert_retry_at_ms = 0;
+-    // The repeat goes out as flood: the stored direct path may be stale, and the packet hash does not depend on the route.
+-    sendAdminAlertPackets(_alert_retry_text, _alert_retry_ts, true);
+-  }
+-
+-  // Deferred AGC reset after an Auto-LNA switch: never while a packet waits for TX or is being received
+-  if (_agc_reset_pending && _mgr->getOutboundTotal() == 0 && !_radio->isReceiving()) {
+-    _agc_reset_pending = false;
+-    _radio->resetAGC();
+-  }
++  // Take a fresh time after the dispatcher: processing a command may have
++  // armed a timer in this very iteration.
++  const uint32_t radioNow = millis();
++  _alerts.poll(radioNow, [this](const char* text, uint32_t ts, bool flood) {
++    sendAdminAlertPackets(text, ts, flood);
++  });
+ 
+-  // Non-destructive 20-minute Radio RX Watchdog (heals silent SX1262 / FEM glitches without MCU reboot)
+-  {
+-    const uint32_t curr_rx = radio_driver.getPacketsRecv();
+-    if (curr_rx != _last_rx_count) {
+-      _last_rx_count = curr_rx;
+-      _last_rx_activity_ms = now;
+-    } else if ((unsigned long)(now - _last_rx_activity_ms) >= 1200000UL &&
+-               _mgr->getOutboundTotal() == 0 &&
+-               !_radio->isReceiving() &&
+-               (_radio->isInRecvMode() || (_err_flags & ERR_EVENT_STARTRX_TIMEOUT))) {
+-      _radio->resetAGC();
+-      if (revert_radio_at != 0 && set_radio_at == 0) {   // a temporary radio profile is active: stay on it
+-        radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
+-      } else {
+-        radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-      }
++  const auto work = _radioTasks.poll(*_radio, radioNow, radio_driver.getPacketsRecv(),
++                                    hasActiveTransmission(), _mgr->getOutboundTotal() != 0,
++                                    (_err_flags & ERR_EVENT_STARTRX_TIMEOUT) != 0);
++  if (work != ylgr::RadioTasks::None) {
++    if (work == ylgr::RadioTasks::Temporary) {
++      radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
++    } else if (work == ylgr::RadioTasks::Restore) {
++      radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++    }
++    if (work != ylgr::RadioTasks::Reset || _radioTasks.configPending) {
+       radio_driver.setTxPower(_prefs.tx_power_dbm);
+       radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
+-      board.setLoRaFemLnaEnabled(_prefs.radio_fem_rxgain && !_auto_lna_bypassed);   // do not undo an active Auto-LNA bypass
++      _radioTasks.configPending = false;
++    }
++    if (work != ylgr::RadioTasks::Reset) {
++      board.setLoRaFemLnaEnabled(_prefs.radio_fem_rxgain && !_lna.bypass);
+       _err_flags &= ~(ERR_EVENT_STARTRX_TIMEOUT | ERR_EVENT_CAD_TIMEOUT);
+-      _last_rx_activity_ms = now;
+     }
+   }
+ 
+@@ -2947,72 +2925,34 @@ void MyMesh::loop() {
+       _boot_alert_sent = true;
+       char msg[64];
+       snprintf(msg, sizeof(msg), "Хаб запущен: %s", board.getResetReasonString(board.getResetReason()));
+-      sendAdminAlert(msg);
++      sendAdminAlert(ylgr::AlertKind::Boot, msg);
+     }
+ 
+     // 2. Dynamic Auto-LNA Anti-Overload for KCT8103L. Trips only on a real jump of the noise floor (above -82 dBm for 4 min):
+     //    the normal urban floor with the LNA on is about -92..-88 dBm, so the old -90 dBm / 2 min rule cut the LNA (-17..-20 dB RX) far too easily.
+-    if (_prefs.radio_fem_rxgain && board.canControlLoRaFemLna()) {
+-      int nf = _radio->getNoiseFloor();
+-      if (!_auto_lna_bypassed) {
+-        if (nf < 0 && nf > -82) {
+-          _lna_high_nf_ticks++;
+-          if (_lna_high_nf_ticks >= 16) { // 4 minutes continuously above -82 dBm (jammer / front-end overload)
+-            board.setLoRaFemLnaEnabled(false);
+-            _agc_reset_pending = true;   // done in loop() as soon as no TX is queued
+-            _auto_lna_bypassed = true;
+-            _lna_bypass_until_ms = now + 300000UL; // Re-probe LNA in 5 minutes
+-            _lna_high_nf_ticks = 0;
+-            if (_last_lna_alert_ms == 0 || (now - _last_lna_alert_ms) > 21600000UL) {
+-              _last_lna_alert_ms = now;
+-              char msg[64];
+-              snprintf(msg, sizeof(msg), "Хаб: помеха NF=%dдБ, LNA->Bypass", nf);
+-              sendAdminAlert(msg);
+-            }
+-          }
+-        } else {
+-          _lna_high_nf_ticks = 0;
+-        }
+-      } else if ((long)(now - _lna_bypass_until_ms) >= 0) {
+-        board.setLoRaFemLnaEnabled(true);
+-        _agc_reset_pending = true;
+-        _auto_lna_bypassed = false;
+-        _lna_high_nf_ticks = 0;
++    const int nf = _radio->getNoiseFloor();
++    const auto action = _lna.sample(now, nf, _prefs.radio_fem_rxgain && board.canControlLoRaFemLna());
++    if (action != ylgr::AutoLna::Keep) {
++      board.setLoRaFemLnaEnabled(action == ylgr::AutoLna::Enable);
++      _radioTasks.agcPending = true;
++      if (action == ylgr::AutoLna::Bypass &&
++          (!_lnaAlertSent || now - _last_lna_alert_ms >= 21600000U)) {
++        _lnaAlertSent = true;
++        _last_lna_alert_ms = now;
++        char msg[64];
++        snprintf(msg, sizeof(msg), "Хаб: помеха NF=%dдБ, LNA->Bypass", nf);
++        sendAdminAlert(ylgr::AlertKind::Interference, msg);
+       }
+     }
+ 
+ #if defined(ESP32)
+-    // 3. Wi-Fi Zombie-Link Watchdog + offline > 30 min alert to Admin pager
+-    static uint8_t zombie_wifi_ticks = 0;
+-    static uint8_t zombie_kicks = 0;       // consecutive kicks that did not bring MQTT back
+-    static bool wifi_was_up = false;       // Wi-Fi connected at least once since boot
+-    if (network.isWifiConnected()) {
+-      wifi_was_up = true;
+-      _wifi_offline_since_ms = 0;
+-      if (isMqttActive() && !isMqttConnected()) {
+-        // Wi-Fi claims connected but MQTT is dead: kick Wi-Fi after 3 min, then back off (6, 12, 24, 30 min).
+-        // A broker or internet outage must not flap the Wi-Fi link (and drop the web panel) every 3 minutes.
+-        uint16_t need = 12;
+-        for (uint8_t k = 0; k < zombie_kicks && need < 120; k++) need *= 2;
+-        if (need > 120) need = 120;
+-        if (++zombie_wifi_ticks >= need) {
+-          zombie_wifi_ticks = 0;
+-          if (zombie_kicks < 6) zombie_kicks++;
+-          network.reconnectWifi();
+-        }
+-      } else {
+-        zombie_wifi_ticks = 0;
+-        if (isMqttConnected()) zombie_kicks = 0;
+-      }
+-    } else {
+-      zombie_wifi_ticks = 0;
+-      if (_wifi_offline_since_ms == 0) _wifi_offline_since_ms = now ? now : 1;
+-      // A hub whose Wi-Fi never came up since boot (weak 2.4 GHz link) gets ONE alert, not one every 6 hours.
+-      if ((now - _wifi_offline_since_ms) > 1800000UL &&
+-          (_last_wifi_alert_ms == 0 || (wifi_was_up && (now - _last_wifi_alert_ms) > 21600000UL))) {
+-        _last_wifi_alert_ms = now;
+-        sendAdminAlert("Хаб: Wi-Fi/MQTT нет >30м (LoRa OK)");
+-      }
++    // 3. MQTT retries are handled per broker. Keep the local panel reachable.
++    bool wifiRequired = isMqttActive();
++#if WITH_WEB_PANEL
++    wifiRequired = wifiRequired || web.isWebEnabled();
++#endif
++    if (_wifiAlarm.poll(now, wifiRequired, network.isWifiConnected())) {
++      sendAdminAlert(ylgr::AlertKind::Wifi, "Хаб: Wi-Fi нет 30м (LoRa OK)");
+     }
+ 
+     // 4. Internal SRAM fragmentation guard: check MALLOC_CAP_INTERNAL (not 2 MB PSRAM!) for Wi-Fi/TLS health
+@@ -3044,18 +2984,6 @@ void MyMesh::loop() {
+     updateAdvertTimer(); // schedule next local advert
+   }
+ 
+-  if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
+-    set_radio_at = 0;                                     // clear timer
+-    radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
+-    MESH_DEBUG_PRINTLN("Temp radio params");
+-  }
+-
+-  if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
+-    revert_radio_at = 0;                                        // clear timer
+-    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-    MESH_DEBUG_PRINTLN("Radio params restored");
+-  }
+-
+   // is pending dirty contacts write needed?
+   if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
+     acl.save(_fs);
+@@ -3107,5 +3035,5 @@ bool MyMesh::hasPendingWork() const {
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+   if (web.isWebEnabled()) return true;
+ #endif
+-  return _mgr->getOutboundTotal() > 0;
++  return hasActiveTransmission() || _mgr->getOutboundTotal() > 0 || _radioTasks.configPending;
+ }
+diff --git a/examples/simple_repeater/MyMesh.h b/examples/simple_repeater/MyMesh.h
+index 9266bb3..c4676ac 100644
+--- a/examples/simple_repeater/MyMesh.h
++++ b/examples/simple_repeater/MyMesh.h
+@@ -43,6 +43,7 @@
+ #include <helpers/TxtDataHelpers.h>
+ #include <helpers/RegionMap.h>
+ #include "RateLimiter.h"
++#include "YlgrRepeater.h"
+ 
+ #ifdef WITH_BRIDGE
+ extern AbstractBridge* bridge;
+@@ -133,21 +134,16 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
+   unsigned long next_battery_sample_ms;
+   unsigned long next_history_sample_ms;
+   unsigned long next_local_advert, next_flood_advert;
+-  uint32_t _last_rx_count;
+-  unsigned long _last_rx_activity_ms;
+-  unsigned long _next_health_check_ms;
+-  uint8_t _lna_high_nf_ticks;
+-  bool _auto_lna_bypassed;
+-  bool _agc_reset_pending;   // Auto-LNA switched the front end: reset AGC once the TX queue is empty
+-  unsigned long _lna_bypass_until_ms;
+-  char _alert_retry_text[116];        // last admin alert: repeated once in case the first copy was lost on air
+-  uint32_t _alert_retry_ts;
+-  unsigned long _alert_retry_at_ms;   // 0 = nothing pending
++  uint32_t _next_health_check_ms;
++  ylgr::RadioTasks _radioTasks;
++  bool settingsPending() const override { return _radioTasks.settingsPending(millis()); }
++  ylgr::AutoLna _lna;
++  ylgr::Alerts _alerts;
++  ylgr::WifiAlarm _wifiAlarm;
+   uint8_t _low_heap_mins;
+-  unsigned long _wifi_offline_since_ms;
+   bool _boot_alert_sent;
+-  unsigned long _last_wifi_alert_ms;
+-  unsigned long _last_lna_alert_ms;
++  bool _lnaAlertSent = false;
++  uint32_t _last_lna_alert_ms;
+   bool _logging;
+   bool _archive_neighbours_dirty;
+   bool _battery_sample_valid;
+@@ -173,7 +169,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
+   NeighbourInfo neighbours[MAX_NEIGHBOURS];
+ #endif
+   CayenneLPP telemetry;
+-  unsigned long set_radio_at, revert_radio_at;
+   float pending_freq;
+   float pending_bw;
+   uint8_t pending_sf;
+@@ -228,7 +223,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
+   File openAppend(const char* fname);
+   bool isLooped(const mesh::Packet* packet, const uint8_t max_counters[]);
+   bool isVipAdminPacket(const mesh::Packet* packet) const;
+-  void sendAdminAlert(const char* text);
++  void sendAdminAlert(ylgr::AlertKind kind, const char* text);
+   void sendAdminAlertPackets(const char* text, uint32_t ts, bool force_flood = false);
+ 
+ protected:
+diff --git a/examples/simple_repeater/YlgrRepeater.h b/examples/simple_repeater/YlgrRepeater.h
+new file mode 100644
+index 0000000..eab7239
+--- /dev/null
++++ b/examples/simple_repeater/YlgrRepeater.h
+@@ -0,0 +1,145 @@
++#pragma once
++#include <stdint.h>
++#include <string.h>
++
++namespace ylgr {
++
++// The dispatcher removes the last packet from the queue before TX starts.
++// A quiet queue is not proof of an idle radio. tryResetAGC() is the final
++// driver-level interlock and never does a channel scan.
++struct RadioTasks {
++  enum Action { None, Reset, Restore, Temporary };
++  bool agcPending = false;
++  bool configPending = false;
++  bool active = false;
++  bool scheduled = false;
++  uint32_t requested = 0, duration = 0;
++  uint32_t lastRx = 0, received = 0;
++
++  void noteRx(uint32_t now, uint32_t count) {
++    received = count;
++    lastRx = now;
++  }
++
++  void schedule(uint32_t now, uint32_t minutes) {
++    requested = now;
++    duration = 2000U + minutes * 60000U;
++    scheduled = true;
++  }
++
++  bool settingsPending(uint32_t now) const {
++    const uint32_t elapsed = now - requested;
++    return configPending || (scheduled && elapsed >= 2000U) || (active && elapsed >= duration);
++  }
++
++  template<class Radio>
++  Action poll(Radio& driver, uint32_t now, uint32_t count, bool sending,
++              bool queued, bool rxFault) {
++    if (count != received) noteRx(now, count);
++    if (sending) return None;
++
++    const uint32_t elapsed = now - requested;
++    const bool expire = (active || scheduled) && elapsed >= duration;
++    const bool apply = scheduled && elapsed >= 2000U && !expire;
++    const bool watchdog = !scheduled && now - lastRx >= 1200000U &&
++                          (driver.isInRecvMode() || rxFault);
++    if (!expire && !apply && !configPending && (queued || (!watchdog && !agcPending))) return None;
++    if (!driver.tryResetAGC()) return None;
++    agcPending = false;
++    if (expire || apply) {
++      scheduled = false;
++      active = apply;
++      lastRx = now;
++      return active ? Temporary : Restore;
++    }
++    if (!watchdog) return Reset;
++    lastRx = now;
++    return active ? Temporary : Restore;
++  }
++};
++
++struct AutoLna {
++  enum Action { Keep, Bypass, Enable };
++  uint8_t high = 0;
++  bool bypass = false;
++  uint32_t since = 0;
++
++  Action sample(uint32_t now, int noise, bool enabled) {
++    if (!enabled) {
++      bypass = false;
++      high = 0;
++      return Keep;
++    }
++    if (bypass) {
++      if (now - since < 300000U) return Keep;
++      bypass = false;
++      return Enable;
++    }
++    if (noise >= 0 || noise <= -82) high = 0;
++    else if (++high >= 16) {
++      high = 0;
++      since = now;
++      bypass = true;
++      return Bypass;
++    }
++    return Keep;
++  }
++
++  uint32_t remaining(uint32_t now) const {
++    const uint32_t age = now - since;
++    return bypass && age < 300000U ? (300000U - age) / 1000U : 0U;
++  }
++};
++
++// Independent causes can be reported on the same health tick. Keep one
++// retry per source, with the original timestamp and exact UTF-8 bytes.
++enum class AlertKind : uint8_t { Boot, Interference, Wifi, Count };
++struct Alerts {
++  struct Entry {
++    char text[115] = {};
++    uint32_t timestamp = 0, sent = 0;
++  };
++  Entry slots[static_cast<unsigned>(AlertKind::Count)]{};
++
++  const Entry& schedule(AlertKind kind, const char* text, uint32_t stamp, uint32_t now) {
++    Entry& e = slots[static_cast<unsigned>(kind)];
++    size_t n = strnlen(text, sizeof(e.text) - 1);
++    while (n && (static_cast<uint8_t>(text[n]) & 0xC0) == 0x80) --n;
++    memcpy(e.text, text, n);
++    e.text[n] = 0;
++    e.timestamp = stamp;
++    e.sent = now;
++    return e;
++  }
++
++  template<class Send>
++  void poll(uint32_t now, Send send) {
++    for (auto& e : slots) {
++      if (!e.text[0] || now - e.sent < 12000U) continue;
++      send(e.text, e.timestamp, true);
++      e.text[0] = 0;
++    }
++  }
++};
++
++// Wi-Fi loss and broker downtime are separate events. The MQTT client owns
++// transport retries. It must not bring down Wi-Fi and the local web panel.
++struct WifiAlarm {
++  bool offline = false, alerted = false, everOnline = false;
++  uint32_t since = 0, lastAlert = 0;
++
++  bool poll(uint32_t now, bool required, bool connected) {
++    if (!required || connected) {
++      offline = false;
++      if (connected) everOnline = true;
++      return false;
++    }
++    if (!offline) { offline = true; since = now; }
++    if (now - since < 1800000U) return false;
++    if (alerted && (!everOnline || now - lastAlert < 21600000U)) return false;
++    alerted = true;
++    lastAlert = now;
++    return true;
++  }
++};
++}  // namespace ylgr
+diff --git a/examples/simple_repeater/main.cpp b/examples/simple_repeater/main.cpp
+index 3b37bed..dcfad3f 100644
+--- a/examples/simple_repeater/main.cpp
++++ b/examples/simple_repeater/main.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "MyMesh.h"
+ #include <helpers/ArchiveStorage.h>
++#include <helpers/YlgrCommand.h>
+ 
+ #ifdef DISPLAY_CLASS
+   #include "UITask.h"
+@@ -23,7 +24,7 @@ void halt() {
+   while (1) ;
+ }
+ 
+-static char command[160];
++static YlgrCommand::SerialLine command;
+ 
+ // For power saving
+ unsigned long POWERSAVING_FIRSTSLEEP_SECS = 120; // The first sleep (if enabled) from boot
+@@ -132,8 +133,6 @@ void setup() {
+   Serial.println("[RF-SAFE] LORA_RF_KILL=1 active: KCT8103L VFEM=0V & SX1262 TX locked OFF (antenna-less Wi-Fi test mode)");
+ #endif
+ 
+-  command[0] = 0;
+-
+   sensors.begin();
+ 
+   the_mesh.begin(fs, &archive);
+@@ -165,30 +164,27 @@ void loop() {
+   board.updateFanControl();
+ #endif
+ 
+-  int len = strlen(command);
+-  while (Serial.available() && len < sizeof(command)-1) {
+-    char c = Serial.read();
+-    if (c != '\n') {
+-      command[len++] = c;
+-      command[len] = 0;
+-      Serial.print(c);
+-    }
+-    if (c == '\r') break;
+-  }
+-  if (len == sizeof(command)-1) {  // command buffer full
+-    command[sizeof(command)-1] = '\r';
+-  }
++  // Limit work per loop even if a terminal sends a long unterminated line.
++  for (size_t i = 0; i < sizeof(command.data) && Serial.available(); ++i) {
++    int input = Serial.read();
++    if (input < 0) break;
++    char c = static_cast<char>(input);
++    if (c != '\n' && c != 0) Serial.print(c);
++    const auto status = command.push(c);
++    if (status == YlgrCommand::SerialLine::Pending) continue;
+ 
+-  if (len > 0 && command[len - 1] == '\r') {  // received complete line
+     Serial.print('\n');
+-    command[len - 1] = 0;  // replace newline with C string null terminator
+-    char reply[160];
+-    the_mesh.handleCommand(0, command, reply);  // NOTE: there is no sender_timestamp via serial!
++    if (status == YlgrCommand::SerialLine::Rejected) {
++      Serial.println("  -> Error, invalid or too long command");
++      break;
++    }
++    char reply[160] = {};
++    the_mesh.handleCommand(0, command.data, reply);  // no sender timestamp via serial
+     if (reply[0]) {
+       Serial.print("  -> "); Serial.println(reply);
+     }
+ 
+-    command[0] = 0;  // reset command buffer
++    break;
+   }
+ 
+ #if defined(PIN_USER_BTN) && defined(_SEEED_SENSECAP_SOLAR_H_)
+diff --git a/meshcoretel-docs/custom-cli.md b/meshcoretel-docs/custom-cli.md
+index 78a5f4b..021185e 100644
+--- a/meshcoretel-docs/custom-cli.md
++++ b/meshcoretel-docs/custom-cli.md
+@@ -1,5 +1,12 @@
+ # Пользовательские команды CLI
+ 
++## Ylgr v7.3.4 · Heltec V4.3
++
++- `set tx` принимает целое число от -9 до 22 дБм. При чтении старых настроек значение ограничивается тем же диапазоном. Это мощность SX1262 до внешнего усилителя.
++- `set radio` и `tempradio` проверяют все числовые поля до применения. Профиль SX1262 принимает частоту 150–960 МГц и поддерживаемую полосу. Временный профиль ждёт 2 с для отправки ответа. При занятом радио переход откладывается до конца передачи.
++- Строка USB заканчивается CR и содержит максимум 158 байт до него. При переполнении или нулевом байте вся строка отбрасывается до CR.
++- `get wifi.status` показывает состояние после получения адреса. Повтор подключения к MQTT идёт независимо от Wi-Fi.
++
+ На этой странице описаны толко специфичные для MeshCoreTel-firmware команды CLI, добавленные в этой прошивке.
+ 
+ Она не пытается повторить весь интерфейс CLI оригинального MeshCore.  Документацией по остальным командам смотрите на официальном сайте MeshCore:
+diff --git a/meshcoretel-docs/web-panel.md b/meshcoretel-docs/web-panel.md
+index a50a075..7ebf94d 100644
+--- a/meshcoretel-docs/web-panel.md
++++ b/meshcoretel-docs/web-panel.md
+@@ -1,5 +1,9 @@
+ # Веб-панель ретранслятора
+ 
++## Ylgr v7.3.4
++
++Панель показывает версию из `FIRMWARE_VERSION`. Флаг сборки `WEB_PUBLIC_HEALTH=1` включает чтение `/api/health` по HTTP без пароля при активной панели и подключённом Wi-Fi. При отключении панели опрос недоступен. Если порт HTTP временно занят, HTTPS продолжает работать, а через 5 секунд прошивка повторяет запуск HTTP. Во время OTA проверку доступности приостанавливают.
++
+ Эта страница предназначена для конечных пользователей, использующих сборку MeshCoreTel-firmware с включённой локальной веб-панелью.
+ 
+ Здесь описано, как открыть панель, за что отвечает каждый раздел и чего ожидать при использовании на компьютере или мобильном устройстве.
+diff --git a/src/Dispatcher.cpp b/src/Dispatcher.cpp
+index 98cb5d4..77766e2 100644
+--- a/src/Dispatcher.cpp
++++ b/src/Dispatcher.cpp
+@@ -109,7 +109,7 @@ void Dispatcher::loop() {
+       }
+ 
+       _radio->onSendFinished();
+-      logTx(outbound, 2 + outbound->getPathByteLen() + outbound->payload_len);
++      logTx(outbound, outbound->getRawLength());
+       if (outbound->isRouteFlood()) {
+         n_sent_flood++;
+       } else {
+@@ -121,7 +121,7 @@ void Dispatcher::loop() {
+       MESH_DEBUG_PRINTLN("%s Dispatcher::loop(): WARNING: outbound packed send timed out!", getLogDateTime());
+ 
+       _radio->onSendFinished();
+-      logTxFail(outbound, 2 + outbound->getPathByteLen() + outbound->payload_len);
++      logTxFail(outbound, outbound->getRawLength());
+ 
+       releasePacket(outbound);  // return to pool
+       outbound = NULL;
+@@ -150,45 +150,12 @@ void Dispatcher::loop() {
+ }
+ 
+ bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
+-  int i = 0;
+-
+-  pkt->header = raw[i++];
+-  if (pkt->getPayloadVer() > PAYLOAD_VER_1) {
+-    MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(): unsupported packet version", getLogDateTime());
+-    return false;
+-  }
+-
+-  if (pkt->hasTransportCodes()) {
+-    memcpy(&pkt->transport_codes[0], &raw[i], 2); i += 2;
+-    memcpy(&pkt->transport_codes[1], &raw[i], 2); i += 2;
+-  } else {
+-    pkt->transport_codes[0] = pkt->transport_codes[1] = 0;
+-  }
+-
+-  pkt->path_len = raw[i++];
+-  uint8_t path_mode = pkt->path_len >> 6;  // upper 2 bits (legacy firmware: 00)
+-  if (path_mode == 3) {   // Reserved for future
+-    MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(): unsupported path mode: 3", getLogDateTime());
+-    return false;
+-  }
+-
+-  uint8_t path_byte_len = (pkt->path_len & 63) * pkt->getPathHashSize();
+-  if (path_byte_len > MAX_PATH_SIZE || i + path_byte_len > len) {
++  // Check the signed radio/bridge length before narrowing it to a byte.
++  if (!pkt || len <= 0 || len > MAX_TRANS_UNIT || !pkt->readFrom(raw, static_cast<uint8_t>(len))) {
+     MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(): partial or corrupt packet received, len=%d", getLogDateTime(), len);
+     return false;
+   }
+-
+-  memcpy(pkt->path, &raw[i], path_byte_len); i += path_byte_len;
+-
+-  pkt->payload_len = len - i;  // payload is remainder
+-  if (pkt->payload_len > sizeof(pkt->payload)) {
+-    MESH_DEBUG_PRINTLN("%s Dispatcher::checkRecv(): packet payload too big, payload_len=%d", getLogDateTime(), (uint32_t)pkt->payload_len);
+-    return false;
+-  }
+-
+-  memcpy(pkt->payload, &raw[i], pkt->payload_len);
+-
+-  return true;  // success
++  return true;
+ }
+ 
+ void Dispatcher::checkRecv() {
+@@ -198,7 +165,7 @@ void Dispatcher::checkRecv() {
+   {
+     uint8_t raw[MAX_TRANS_UNIT+1];
+     int len = _radio->recvRaw(raw, MAX_TRANS_UNIT);
+-    if (len > 0) {
++    if (len > 0 && len <= MAX_TRANS_UNIT) {
+       logRxRaw(_radio->getLastSNR(), _radio->getLastRSSI(), raw, len);
+ 
+       pkt = _mgr->allocNew();
+@@ -276,6 +243,9 @@ void Dispatcher::processRecvPacket(Packet* pkt) {
+ }
+ 
+ void Dispatcher::checkSend() {
++  // Finish the active packet first, then let the owner apply the new radio
++  // settings before another packet can leave the queue.
++  if (settingsPending()) return;
+   if (_mgr->getOutboundCount(_ms->getMillis()) == 0) return;
+   
+   updateTxBudget();
+@@ -307,7 +277,8 @@ void Dispatcher::checkSend() {
+   }
+   cad_busy_start = 0;  // reset busy state
+ 
+-  outbound = _mgr->getNextOutbound(_ms->getMillis());
++  uint8_t priority = 0;
++  outbound = _mgr->takeOutbound(_ms->getMillis(), priority);
+   if (outbound) {
+     int len = 0;
+     uint8_t raw[MAX_TRANS_UNIT];
+@@ -331,6 +302,11 @@ void Dispatcher::checkSend() {
+       outbound_start = _ms->getMillis();
+       bool success = _radio->startSendRaw(raw, len);
+       if (!success) {
++        if (_radio->sendWasDeferred()) {
++          _mgr->queueOutbound(outbound, priority, futureMillis(getCADFailRetryDelay()));
++          outbound = NULL;
++          return;
++        }
+         MESH_DEBUG_PRINTLN("%s Dispatcher::loop(): ERROR: send start failed!", getLogDateTime());
+ 
+         logTxFail(outbound, outbound->getRawLength());
+diff --git a/src/Dispatcher.h b/src/Dispatcher.h
+index aad6cba..d99301c 100644
+--- a/src/Dispatcher.h
++++ b/src/Dispatcher.h
+@@ -45,6 +45,8 @@ public:
+    * \returns true if successfully started
+   */
+   virtual bool startSendRaw(const uint8_t* bytes, int len) = 0;
++  // Distinguish a late RX interrupt from a failed hardware transmit.
++  virtual bool sendWasDeferred() const { return false; }
+ 
+   /**
+    * \returns true if the previous 'startSendRaw()' completed successfully.
+@@ -68,6 +70,12 @@ public:
+   virtual void setCADEnabled(bool enable) { }
+ 
+   virtual void resetAGC() { }
++  // Returns false if maintenance must be retried after the current packet.
++  virtual bool tryResetAGC() {
++    if (isReceiving()) return false;
++    resetAGC();
++    return true;
++  }
+ 
+   virtual bool isInRecvMode() const = 0;
+ 
+@@ -91,6 +99,10 @@ public:
+ 
+   virtual void queueOutbound(Packet* packet, uint8_t priority, uint32_t scheduled_for) = 0;
+   virtual Packet* getNextOutbound(uint32_t now) = 0;    // by priority
++  virtual Packet* takeOutbound(uint32_t now, uint8_t& priority) {
++    priority = 0;
++    return getNextOutbound(now);
++  }
+   virtual int getOutboundCount(uint32_t now) const = 0;
+   virtual int getOutboundTotal() const = 0;
+   virtual int getFreeCount() const = 0;
+@@ -133,6 +145,9 @@ class Dispatcher {
+   void updateTxBudget();
+ 
+ protected:
++  // getOutboundTotal() counts queued packets only, not the one already on air.
++  bool hasActiveTransmission() const { return outbound != nullptr; }
++  virtual bool settingsPending() const { return false; }
+   PacketManager* _mgr;
+   Radio* _radio;
+   MillisecondClock* _ms;
+diff --git a/src/Mesh.cpp b/src/Mesh.cpp
+index f73da71..1c8894d 100644
+--- a/src/Mesh.cpp
++++ b/src/Mesh.cpp
+@@ -39,8 +39,10 @@ int Mesh::searchChannelsByHash(const uint8_t* hash, GroupChannel channels[], int
+ }
+ 
+ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
++  if (!pkt->payload_len || (pkt->getPayloadType() == PAYLOAD_TYPE_ACK && pkt->payload_len < 4))
++    return ACTION_RELEASE;
+   if (pkt->isRouteDirect() && pkt->getPayloadType() == PAYLOAD_TYPE_TRACE) {
+-    if (pkt->path_len < MAX_PATH_SIZE) {
++    if (pkt->validTrace()) {
+       uint8_t i = 0;
+       uint32_t trace_tag;
+       memcpy(&trace_tag, &pkt->payload[i], 4); i += 4;
+@@ -334,7 +336,7 @@ void Mesh::removeSelfFromPath(Packet* pkt) {
+ DispatcherAction Mesh::routeRecvPacket(Packet* packet) {
+   uint8_t n = packet->getPathHashCount();
+   if (packet->isRouteFlood() && !packet->isMarkedDoNotRetransmit()
+-    && (n + 1)*packet->getPathHashSize() <= MAX_PATH_SIZE && allowPacketForward(packet)) {
++    && packet->canAppendHop() && allowPacketForward(packet)) {
+     // append this node's hash to 'path'
+     self_id.copyHashTo(&packet->path[n * packet->getPathHashSize()], packet->getPathHashSize());
+     packet->setPathHashCount(n + 1);
+@@ -727,4 +729,4 @@ void Mesh::sendZeroHop(Packet* packet, uint16_t* transport_codes, uint32_t delay
+   sendPacket(packet, 0, delay_millis);
+ }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/src/Packet.cpp b/src/Packet.cpp
+index aad3e2f..fc40569 100644
+--- a/src/Packet.cpp
++++ b/src/Packet.cpp
+@@ -63,25 +63,30 @@ uint8_t Packet::writeTo(uint8_t dest[]) const {
+ }
+ 
+ bool Packet::readFrom(const uint8_t src[], uint8_t len) {
+-  uint8_t i = 0;
+-  header = src[i++];
+-  if (hasTransportCodes()) {
+-    memcpy(&transport_codes[0], &src[i], 2); i += 2;
+-    memcpy(&transport_codes[1], &src[i], 2); i += 2;
++  // Validate the entire frame before copying into a (possibly reused) packet.
++  if (!src || len < 2 || (src[0] >> PH_VER_SHIFT) != PAYLOAD_VER_1) return false;
++  const uint8_t route = src[0] & PH_ROUTE_MASK;
++  const bool transport = route == ROUTE_TYPE_TRANSPORT_FLOOD || route == ROUTE_TYPE_TRANSPORT_DIRECT;
++  const size_t path_offset = 2 + (transport ? sizeof(transport_codes) : 0);
++  if (len <= path_offset) return false;
++
++  const uint8_t encoded = src[path_offset - 1];
++  if (!isValidPathLen(encoded)) return false;
++  const size_t path_bytes = (encoded & 63) * ((encoded >> 6) + 1);
++  const size_t payload_offset = path_offset + path_bytes;
++  if (len <= payload_offset || len - payload_offset > sizeof(payload)) return false;
++
++  header = src[0];
++  if (transport) {
++    memcpy(transport_codes, src + 1, sizeof(transport_codes));
+   } else {
+     transport_codes[0] = transport_codes[1] = 0;
+   }
+-  path_len = src[i++];
+-  if (!isValidPathLen(path_len)) return false;   // bad encoding
+-
+-  uint8_t bl = getPathByteLen();
+-  memcpy(path, &src[i], bl); i += bl;
+-
+-  if (i >= len) return false;   // bad encoding
+-  payload_len = len - i;
+-  if (payload_len > sizeof(payload)) return false;  // bad encoding
+-  memcpy(payload, &src[i], payload_len); //i += payload_len;
+-  return true;   // success
++  path_len = encoded;
++  memcpy(path, src + path_offset, path_bytes);
++  payload_len = len - payload_offset;
++  memcpy(payload, src + payload_offset, payload_len);
++  return true;
+ }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/src/Packet.h b/src/Packet.h
+index 0886a06..e949c2f 100644
+--- a/src/Packet.h
++++ b/src/Packet.h
+@@ -79,6 +79,17 @@ public:
+   uint8_t getPathHashSize() const { return (path_len >> 6) + 1; }
+   uint8_t getPathHashCount() const { return path_len & 63; }
+   uint8_t getPathByteLen() const { return getPathHashCount() * getPathHashSize(); }
++  bool canAppendHop() const {
++    return getPathHashCount() < 63 &&
++           (getPathHashCount() + 1) * getPathHashSize() <= MAX_PATH_SIZE;
++  }
++  // TRACE uses one SNR byte per hop, and a separate list of target hashes.
++  bool validTrace() const {
++    if (payload_len < 9 || path_len > 63) return false;
++    const unsigned width = 1U << (payload[8] & 3);
++    const unsigned bytes = payload_len - 9;
++    return bytes % width == 0 && bytes / width <= 63 && path_len <= bytes / width;
++  }
+   void setPathHashCount(uint8_t n) { path_len &= ~63; path_len |= n; }
+   void setPathHashSizeAndCount(uint8_t sz, uint8_t n) { path_len = ((sz - 1) << 6) | (n & 63); }
+ 
+diff --git a/src/helpers/CommonCLI.cpp b/src/helpers/CommonCLI.cpp
+index 856126e..6174934 100644
+--- a/src/helpers/CommonCLI.cpp
++++ b/src/helpers/CommonCLI.cpp
+@@ -1,5 +1,14 @@
+ #include <Arduino.h>
+ #include "CommonCLI.h"
++#include "YlgrCommand.h"
++// heltec_v4_repeater_mqtt inherits the OLED variant even on the headless hub.
++#if defined(HELTEC_LORA_V4_OLED) && defined(USE_SX1262) && defined(WITH_MQTT_UPLINK)
++  #define YLGR_SX1262_CLI
++  #include "YlgrPower.h"
++  constexpr bool kLimitSx1262 = true;
++#else
++  constexpr bool kLimitSx1262 = false;
++#endif
+ #include "TxtDataHelpers.h"
+ #include "AdvertDataHelpers.h"
+ #include "TxtDataHelpers.h"
+@@ -123,7 +132,11 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+     _prefs->bw = constrain(_prefs->bw, 7.8f, 500.0f);
+     _prefs->sf = constrain(_prefs->sf, 5, 12);
+     _prefs->cr = constrain(_prefs->cr, 5, 8);
++#ifdef YLGR_SX1262_CLI
++    _prefs->tx_power_dbm = YlgrPower::fromPrefs(_prefs->tx_power_dbm);
++#else
+     _prefs->tx_power_dbm = constrain(_prefs->tx_power_dbm, -9, 30);
++#endif
+     _prefs->multi_acks = constrain(_prefs->multi_acks, 0, 1);
+     _prefs->adc_multiplier = constrain(_prefs->adc_multiplier, 0.0f, 10.0f);
+     _prefs->path_hash_mode = constrain(_prefs->path_hash_mode, 0, 2);   // NOTE: mode 3 reserved for future
+@@ -310,17 +323,14 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+         strcpy(reply, "ERR: bad pubkey");
+       }
+     } else if (memcmp(command, "tempradio ", 10) == 0) {
+-      strcpy(tmp, &command[10]);
+-      const char *parts[5];
+-      int num = mesh::Utils::parseTextParts(tmp, parts, 5);
+-      float freq  = num > 0 ? strtof(parts[0], nullptr) : 0.0f;
+-      float bw    = num > 1 ? strtof(parts[1], nullptr) : 0.0f;
+-      uint8_t sf  = num > 2 ? atoi(parts[2]) : 0;
+-      uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
+-      int temp_timeout_mins  = num > 4 ? atoi(parts[4]) : 0;
+-      if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f && temp_timeout_mins > 0) {
+-        _callbacks->applyTempRadioParams(freq, bw, sf, cr, temp_timeout_mins);
+-        sprintf(reply, "OK - temp params for %d mins", temp_timeout_mins);
++      if (!YlgrCommand::copyArgs(tmp, &command[10])) {
++        strcpy(reply, "Error, arguments too long");
++        return;
++      }
++      YlgrCommand::RadioParams p;
++      if (YlgrCommand::parseRadio(tmp, true, p, kLimitSx1262)) {
++        _callbacks->applyTempRadioParams(p.freq, p.bw, p.sf, p.cr, p.minutes);
++        sprintf(reply, "OK - temp params for %d mins", p.minutes);
+       } else {
+         strcpy(reply, "Error, invalid params");
+       }
+@@ -353,7 +363,10 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+         strcpy(reply, "null");
+       }
+     } else if (memcmp(command, "sensor set ", 11) == 0) {
+-      strcpy(tmp, &command[11]);
++      if (!YlgrCommand::copyArgs(tmp, &command[11])) {
++        strcpy(reply, "Error, arguments too long");
++        return;
++      }
+       const char *parts[2];
+       int num = mesh::Utils::parseTextParts(tmp, parts, 2, ' ');
+       const char *key = (num > 0) ? parts[0] : "";
+@@ -635,18 +648,16 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "Error: state must be on or off");
+     }
+   } else if (memcmp(config, "radio ", 6) == 0) {
+-    strcpy(tmp, &config[6]);
+-    const char *parts[4];
+-    int num = mesh::Utils::parseTextParts(tmp, parts, 4);
+-    float freq  = num > 0 ? strtof(parts[0], nullptr) : 0.0f;
+-    float bw    = num > 1 ? strtof(parts[1], nullptr) : 0.0f;
+-    uint8_t sf  = num > 2 ? atoi(parts[2]) : 0;
+-    uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
+-    if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f) {
+-      _prefs->sf = sf;
+-      _prefs->cr = cr;
+-      _prefs->freq = freq;
+-      _prefs->bw = bw;
++    if (!YlgrCommand::copyArgs(tmp, &config[6])) {
++      strcpy(reply, "Error, arguments too long");
++      return;
++    }
++    YlgrCommand::RadioParams p;
++    if (YlgrCommand::parseRadio(tmp, false, p, kLimitSx1262)) {
++      _prefs->sf = p.sf;
++      _prefs->cr = p.cr;
++      _prefs->freq = p.freq;
++      _prefs->bw = p.bw;
+       _callbacks->savePrefs();
+       strcpy(reply, "OK - reboot to apply");
+     } else {
+@@ -755,8 +766,13 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "OK");
+     }
+   } else if (memcmp(config, "tx ", 3) == 0) {
++#ifdef YLGR_SX1262_CLI
++    int8_t tx_dbm;
++    if (!YlgrPower::parse(&config[3], tx_dbm)) {
++#else
+     int tx_dbm = atoi(&config[3]);
+     if (tx_dbm < -9 || tx_dbm > 22) {   // SX1262 range
++#endif
+       strcpy(reply, "Error, tx must be -9..22 dBm");
+     } else {
+       _prefs->tx_power_dbm = tx_dbm;
+@@ -765,9 +781,12 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "OK");
+     }
+   } else if (sender_timestamp == 0 && memcmp(config, "freq ", 5) == 0) {
+-    _prefs->freq = atof(&config[5]);
+-    savePrefs();
+-    strcpy(reply, "OK - reboot to apply");
++    if (YlgrCommand::frequency(&config[5], _prefs->freq, kLimitSx1262)) {
++      savePrefs();
++      strcpy(reply, "OK - reboot to apply");
++    } else {
++      strcpy(reply, "Error, invalid frequency");
++    }
+ #ifdef WITH_BRIDGE
+   } else if (memcmp(config, "bridge.enabled ", 15) == 0) {
+     _prefs->bridge_enabled = memcmp(&config[15], "on", 2) == 0;
+diff --git a/src/helpers/NetworkService.cpp b/src/helpers/NetworkService.cpp
+index 7367e50..a00c17e 100644
+--- a/src/helpers/NetworkService.cpp
++++ b/src/helpers/NetworkService.cpp
+@@ -7,6 +7,7 @@
+ 
+ #if defined(ESP_PLATFORM)
+   #include <WiFi.h>
++  #include <atomic>
+   #include <esp_wifi.h>
+   #include <esp_sntp.h>
+   #include <lwip/inet.h>
+@@ -15,13 +16,9 @@
+ namespace {
+ 
+ #if defined(ESP_PLATFORM)
+-constexpr unsigned long kWifiAttemptWindowMillis = 18000;   // 18s full window for all-channel scan + WPA + DHCP
+-constexpr unsigned long kWifiFastRetrySettleMs   = 3000;    // Quick retry after explicit DISCONNECTED event
+-// When the router stays unreachable (weak internal 2.4 GHz antenna: the bench test saw the AP at -83 dBm and AUTH_EXPIRE) the
+-// cool-down grows 25s -> 60s -> 120s -> 300s (capped at the last step). Reset on connect or manual reconnect.
+-constexpr unsigned long kWifiBackoffSteps[4] = { 25000UL, 60000UL, 120000UL, 300000UL };
+-constexpr uint8_t       kWifiNumProfiles         = 4;
+-constexpr uint8_t       kWifiMaxFastAttempts     = 4;       // Test all 4 RF profiles before silent cooldown
++using YlgrWifi::Link;
++using YlgrWifi::Action;
++using YlgrWifi::Scan;
+ constexpr time_t kMinSaneEpoch = 1767225600;                // 2026-01-01T00:00:00Z
+ constexpr time_t kMaxOutOfSync = 86400;                     // 24h
+ 
+@@ -37,19 +34,26 @@ struct WifiRfProfile {
+ // 1: 18.5 dBm 11b/g/n HT20 - high-power linear fallback (also live-proven 1st-try connect)
+ // 2: 17.5 dBm 11b/g/n HT20 - balanced wall-penetration fallback
+ // 3: 16.0 dBm 11b/g/n HT20 - close-range anti-saturation fallback
+-const WifiRfProfile kRfProfiles[kWifiNumProfiles] = {
++const WifiRfProfile kRfProfiles[] = {
+   {"19.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 78},
+   {"18.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 74},
+   {"17.5dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 70},
+   {"16.0dBm_bgn", WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N, 64},
+ };
++static_assert(sizeof(kRfProfiles) / sizeof(kRfProfiles[0]) == YlgrWifi::kProfiles, "Wi-Fi profile count");
+ 
+ volatile uint8_t       g_last_disc_reason = 0;
+-volatile unsigned long g_last_disc_ms = 0;
+ volatile uint32_t      g_disc_count = 0;
+ volatile uint32_t      g_conn_count = 0;
+-volatile uint8_t       g_assoc_channel = 0;
+-volatile bool          g_got_disconnect_since_attempt = false;
++// Arduino dispatches events from another task. On AUTH_EXPIRE its status()
++// can retain the previous value, so require a fresh GOT_IP as well.
++std::atomic<Link> g_link{Link::Pending};
++
++wl_status_t wifiStatus() {
++  const wl_status_t status = WiFi.status();
++  const Link link = YlgrWifi::confirmedLink(g_link.load(), status == WL_CONNECTED);
++  return status == WL_CONNECTED && link != Link::Online ? WL_DISCONNECTED : status;
++}
+ 
+ const char* wifiReasonName(uint8_t r) {
+   switch (r) {
+@@ -93,7 +97,7 @@ void onWifiArduinoEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+   switch (event) {
+     case ARDUINO_EVENT_WIFI_STA_CONNECTED: {
+       const auto& c = info.wifi_sta_connected;
+-      g_assoc_channel = c.channel;
++      g_link = Link::Pending;  // A new association needs time for DHCP even after a prior failure.
+       Serial.printf("[WIFI] ASSOCIATED ch=%u bssid=%02X:%02X:%02X:%02X:%02X:%02X auth=%u\n",
+                     c.channel, c.bssid[0], c.bssid[1], c.bssid[2], c.bssid[3], c.bssid[4], c.bssid[5],
+                     (unsigned)c.authmode);
+@@ -101,7 +105,7 @@ void onWifiArduinoEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+     }
+     case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
+       g_conn_count++;
+-      g_got_disconnect_since_attempt = false;
++      g_link = Link::Online;
+       Serial.printf("[WIFI] GOT_IP ip=%s gw=%s rssi=%d ch=%u\n",
+                     WiFi.localIP().toString().c_str(),
+                     WiFi.gatewayIP().toString().c_str(),
+@@ -112,13 +116,17 @@ void onWifiArduinoEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+       const uint8_t reason = info.wifi_sta_disconnected.reason;
+       g_last_disc_reason = reason;
+-      g_last_disc_ms = millis();
+       g_disc_count++;
+-      g_got_disconnect_since_attempt = true;
++      // Our own disconnect before retry/scan may arrive after the next connect.
++      g_link = reason == WIFI_REASON_ASSOC_LEAVE ? Link::Pending : Link::Failed;
+       Serial.printf("[WIFI] DISCONNECTED reason=%u(%s) total_disc=%lu\n",
+                     (unsigned)reason, wifiReasonName(reason), (unsigned long)g_disc_count);
+       break;
+     }
++    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
++    case ARDUINO_EVENT_WIFI_STA_STOP:
++      g_link = Link::Pending;
++      break;
+     default:
+       break;
+   }
+@@ -152,9 +160,7 @@ const char* getWifiQualityLabel(int rssi_dbm) {
+ 
+ NetworkService::NetworkService()
+     : _fs(nullptr), _prefs{}, _wifi_started(false), _sntp_started(false), _have_time_sync(false),
+-      _events_registered(false), _last_wifi_attempt(0), _wifi_backoff_until(0), _last_keepalive_ms(0),
+-      _wifi_fail_count(0), _preferred_profile(0), _active_profile(0), _manual_tx_qdBm(0), _last_time_sync(0),
+-      _backoff_level(0) {
++      _events_registered(false), _manual_tx_qdBm(0), _last_time_sync(0) {
+   NetworkPrefsStore::setDefaults(_prefs);
+ }
+ 
+@@ -196,9 +202,7 @@ void NetworkService::end() {
+   }
+ #endif
+   _wifi_started = false;
+-  _last_wifi_attempt = 0;
+-  _wifi_backoff_until = 0;
+-  _wifi_fail_count = 0;
++  _retry.reset();
+ }
+ 
+ void NetworkService::loop(bool network_required) {
+@@ -267,23 +271,22 @@ const char* NetworkService::getWifiPowerSave() const {
+ 
+ bool NetworkService::setWifiTxPowerOverride(const char* arg, char* reply, size_t reply_size) {
+ #if defined(ESP_PLATFORM)
+-  if (!arg || !arg[0]) return false;
+-  while (*arg == ' ') arg++;
+-  if (strncmp(arg, "auto", 4) == 0) {
++  int8_t power = 0;
++  if (!YlgrWifi::parseTxPower(arg, power)) {
++    snprintf(reply, reply_size, "Err - use auto or 8.5..19.5");
++    return false;
++  }
++  if (power == 0) {
+     _manual_tx_qdBm = 0;
+     reconnectWifi();
+     snprintf(reply, reply_size, "OK - wifi.txpower auto");
+     return true;
+   }
+-  float dbm = strtof(arg, nullptr);
+-  if (dbm < 8.5f || dbm > 19.5f) {
+-    snprintf(reply, reply_size, "Err - use auto or 8.5..19.5");
++  if (_wifi_started && esp_wifi_set_max_tx_power(power) != ESP_OK) {
++    snprintf(reply, reply_size, "Err - wifi.txpower failed");
+     return false;
+   }
+-  _manual_tx_qdBm = static_cast<int8_t>(dbm * 4.0f + 0.5f);
+-  if (_wifi_started) {
+-    esp_wifi_set_max_tx_power(_manual_tx_qdBm);
+-  }
++  _manual_tx_qdBm = power;
+   snprintf(reply, reply_size, "OK - wifi.txpower %.2fdBm", _manual_tx_qdBm * 0.25f);
+   return true;
+ #else
+@@ -297,7 +300,8 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
+ #if defined(ESP_PLATFORM)
+   const char* status = "disconnected";
+   const char* state = "disconnected";
+-  wl_status_t wifi_status = _wifi_started ? WiFi.status() : WL_DISCONNECTED;
++  wl_status_t wifi_status = _wifi_started ? wifiStatus() : WL_DISCONNECTED;
++  const char* profile = _manual_tx_qdBm ? "manual" : kRfProfiles[_retry.profile()].label;
+   if (_prefs.wifi_ssid[0] == 0) {
+     status = "unconfigured";
+     state = "unconfigured";
+@@ -306,7 +310,7 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
+     state = "connected";
+   } else if (_wifi_started) {
+     status = "connecting";
+-  } else if (_wifi_backoff_until != 0) {
++  } else if (_retry.cooling()) {
+     status = "backoff";
+   }
+ 
+@@ -317,7 +321,7 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
+     case WL_CONNECTED:       state = "connected"; break;
+     case WL_CONNECT_FAILED:  state = "connect_failed"; break;
+     case WL_CONNECTION_LOST: state = "connection_lost"; break;
+-    case WL_DISCONNECTED:    state = "disconnected"; break;
++    case WL_DISCONNECTED:    break;  // Preserve "unconfigured" when there are no credentials.
+     default:                 state = "unknown"; break;
+   }
+ 
+@@ -332,17 +336,16 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
+              "> ssid:%s status:%s ip:%s ch:%u rssi:%d(%s) tx:%.1fdBm prof:%s up:%lu disc:%lu(%u)",
+              _prefs.wifi_ssid, status, WiFi.localIP().toString().c_str(),
+              (unsigned)WiFi.channel(), rssi_dbm, getWifiQualityLabel(rssi_dbm),
+-             tx_qdbm * 0.25f, kRfProfiles[_active_profile % kWifiNumProfiles].label,
++             tx_qdbm * 0.25f, profile,
+              (unsigned long)g_conn_count, (unsigned long)g_disc_count, (unsigned)g_last_disc_reason);
+   } else {
+     snprintf(reply, reply_size,
+              "> ssid:%s status:%s state:%s prof:%s try:%u rsn:%u(%s) disc:%lu bo:%u",
+              _prefs.wifi_ssid[0] ? _prefs.wifi_ssid : "-",
+              status, state,
+-             kRfProfiles[_active_profile % kWifiNumProfiles].label,
+-             (unsigned)_wifi_fail_count,
++             profile, (unsigned)_retry.failures(),
+              (unsigned)g_last_disc_reason, wifiReasonName(g_last_disc_reason),
+-             (unsigned long)g_disc_count, (unsigned)_backoff_level);
++             (unsigned long)g_disc_count, (unsigned)_retry.level());
+   }
+ #else
+   snprintf(reply, reply_size, "> wifi:unsupported");
+@@ -351,18 +354,22 @@ void NetworkService::formatWifiStatusReply(char* reply, size_t reply_size) const
+ 
+ void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
+ #if defined(ESP_PLATFORM)
+-  const bool was_connected = isWifiConnected();
+-  const bool started_here = !_wifi_started;
+-  if (!_wifi_started) {
++  const Scan scan = _retry.beginScan(_wifi_started, isWifiConnected());
++  if (scan == Scan::Temporary) {
+     WiFi.persistent(false);
+-    WiFi.mode(WIFI_STA);
++    WiFi.setSleep(false);
++    if (!WiFi.mode(WIFI_STA)) {
++      WiFi.mode(WIFI_OFF);
++      snprintf(reply, reply_size, "> scan failed (STA)");
++      return;
++    }
+     wifi_country_t ru_country = {};
+     memcpy(ru_country.cc, "RU", 2);
+     ru_country.schan = 1;
+     ru_country.nchan = 13;
+     ru_country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+     esp_wifi_set_country(&ru_country);
+-  } else if (!was_connected) {
++  } else if (scan == Scan::Interrupt) {
+     esp_wifi_disconnect();
+     delay(50);
+   }
+@@ -371,10 +378,8 @@ void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
+   int n = WiFi.scanNetworks(false, true, false, 120);
+   if (n < 0) {
+     snprintf(reply, reply_size, "> scan failed (%d)", n);
+-    if (started_here) {
++    if (scan == Scan::Temporary) {
+       WiFi.mode(WIFI_OFF);
+-    } else if (!was_connected) {
+-      _last_wifi_attempt = 0; // trigger immediate reconnect
+     }
+     return;
+   }
+@@ -420,13 +425,9 @@ void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
+   }
+ 
+   WiFi.scanDelete();
+-  if (started_here) {
+-    // The scan brought STA up only for itself (_wifi_started is still false): switch it off again.
+-    // ensureWifi() re-inits Wi-Fi when needed; _wifi_backoff_until / _last_wifi_attempt stay untouched
+-    // so an active cool-down is not cancelled.
++  if (scan == Scan::Temporary) {
++    // Keep an active cooldown intact even when the scan needed to start STA.
+     WiFi.mode(WIFI_OFF);
+-  } else if (!was_connected) {
+-    _last_wifi_attempt = 0; // STA was already on and not connected: retry right away
+   }
+ #else
+   snprintf(reply, reply_size, "> wifi:unsupported");
+@@ -434,23 +435,12 @@ void NetworkService::formatWifiScanReply(char* reply, size_t reply_size) {
+ }
+ 
+ void NetworkService::reconnectWifi() {
+-  _backoff_level = 0;   // manual / watchdog reconnect starts again from the shortest cool-down
+-#if defined(ESP_PLATFORM)
+-  stopSntpSafe();
+-  if (_wifi_started) {
+-    WiFi.disconnect(true, false);
+-    WiFi.mode(WIFI_OFF);
+-  }
+-#endif
+-  _wifi_started = false;
+-  _last_wifi_attempt = 0;
+-  _wifi_backoff_until = 0;
+-  _wifi_fail_count = 0;
++  end();  // Reset the cooldown and keep the last proven profile.
+ }
+ 
+ bool NetworkService::isWifiConnected() const {
+ #if defined(ESP_PLATFORM)
+-  return _wifi_started && WiFi.status() == WL_CONNECTED;
++  return _wifi_started && wifiStatus() == WL_CONNECTED;
+ #else
+   return false;
+ #endif
+@@ -489,9 +479,8 @@ const char* NetworkService::getPowerSaveLabel(uint8_t mode) {
+   }
+ }
+ 
+-void NetworkService::applyRfProfile(uint8_t profile_idx) {
+-  _active_profile = profile_idx % kWifiNumProfiles;
+-  const WifiRfProfile& p = kRfProfiles[_active_profile];
++void NetworkService::applyRfProfile() {
++  const WifiRfProfile& p = kRfProfiles[_retry.profile()];
+   esp_wifi_set_protocol(WIFI_IF_STA, p.protocol_mask);
+   if (p.protocol_mask & WIFI_PROTOCOL_11N) {
+     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+@@ -505,85 +494,47 @@ void NetworkService::applyRfProfile(uint8_t profile_idx) {
+ }
+ 
+ void NetworkService::ensureWifi(bool network_required) {
+-  if (!network_required) {
+-    if (_wifi_started) {
+-      stopSntpSafe();
+-      WiFi.disconnect(true, false);
+-      WiFi.mode(WIFI_OFF);
+-      _wifi_started = false;
+-    }
+-    _wifi_backoff_until = 0;
+-    _wifi_fail_count = 0;
+-    return;
+-  }
+-
+-  if (_prefs.wifi_ssid[0] == 0) {
+-    reconnectWifi();
++  if (!network_required || !_prefs.wifi_ssid[0]) {
++    if (_wifi_started) end();
++    else _retry.reset();
+     return;
+   }
+ 
+-  const unsigned long now_ms = millis();
+-
+-  if (_wifi_started && WiFi.status() == WL_CONNECTED) {
+-    if (_wifi_fail_count != 0 || _preferred_profile != _active_profile) {
+-      _preferred_profile = _active_profile; // Lock onto the RF profile that succeeded!
+-    }
+-    _wifi_fail_count = 0;
+-    _wifi_backoff_until = 0;
+-    _backoff_level = 0;
+-    _last_wifi_attempt = 0; // after a later drop the first reconnect must use the proven profile, not count a failure
+-    // Enforce zero modem sleep & detect silent ghost-disassociations every 30s
+-    if (_last_keepalive_ms == 0 || (now_ms - _last_keepalive_ms) >= 30000UL) {
+-      _last_keepalive_ms = now_ms ? now_ms : 1;
+-      esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
+-      if (WiFi.RSSI() == 0) {
+-        Serial.println("[WIFI] Ghost association detected (RSSI=0), reconnecting...");
+-        reconnectWifi();
+-      }
++  const Link link = YlgrWifi::confirmedLink(g_link.load(), _wifi_started && WiFi.status() == WL_CONNECTED);
++  const Action action = _retry.poll(millis(), link, _manual_tx_qdBm != 0);
++  if (action == Action::Wait) return;
++  if (action == Action::KeepAlive) {
++    esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
++    if (WiFi.RSSI() == 0) {
++      Serial.println("[WIFI] Ghost association detected (RSSI=0), reconnecting...");
++      reconnectWifi();
+     }
+     return;
+   }
+-
+-  if (_wifi_backoff_until != 0) {
+-    if ((long)(now_ms - _wifi_backoff_until) < 0) {
+-      return;  // Keep Wi-Fi radio completely OFF so 2.4 GHz scans don't desensitize LoRa LNA
+-    }
+-    _wifi_backoff_until = 0;
+-    _wifi_fail_count = 0;
++  if (action == Action::PowerDown) {
++    Serial.printf("[WIFI] %u profile attempts exhausted, cooling down %lus (level %u)\n",
++                  (unsigned)_retry.failures(), (unsigned long)_retry.cooldownMs() / 1000UL,
++                  (unsigned)_retry.level());
++    stopSntpSafe();
++    if (_wifi_started) WiFi.disconnect(true, false);
++    WiFi.mode(WIFI_OFF);
++    _wifi_started = false;
++    return;
+   }
+ 
+   if (_wifi_started) {
+-    const unsigned long elapsed = now_ms - _last_wifi_attempt;
+-    // Wait full window unless ESP-IDF explicitly emitted DISCONNECTED and settle time passed
+-    const bool early_fail = g_got_disconnect_since_attempt && (elapsed >= kWifiFastRetrySettleMs);
+-    if (_last_wifi_attempt != 0 && !early_fail && elapsed < kWifiAttemptWindowMillis) {
+-      return;
+-    }
+-
+-    if (_last_wifi_attempt != 0) {
+-      _wifi_fail_count++;
+-    }
+-    if (_last_wifi_attempt != 0 && _wifi_fail_count >= kWifiMaxFastAttempts) {
+-      const unsigned long cool = kWifiBackoffSteps[_backoff_level < 3 ? _backoff_level : 3];
+-      Serial.printf("[WIFI] %u profile attempts exhausted, cooling down %lus (level %u)\n",
+-                    (unsigned)_wifi_fail_count, cool / 1000UL, (unsigned)_backoff_level);
+-      if (_backoff_level < 3) _backoff_level++;
+-      stopSntpSafe();
+-      WiFi.disconnect(true, false);
+-      WiFi.mode(WIFI_OFF);
+-      _wifi_started = false;
+-      _wifi_backoff_until = (now_ms + cool) ? (now_ms + cool) : 1;
+-      return;
+-    }
+     esp_wifi_disconnect();
+-  }
+-
+-  if (!_wifi_started) {
++  } else {
+     stopSntpSafe();
+     sntp_servermode_dhcp(1);
+     WiFi.persistent(false);
+-    WiFi.setAutoReconnect(false); // Prevent Arduino ISR reconnect from racing our multi-profile state machine
+-    WiFi.mode(WIFI_STA);
++    WiFi.setAutoReconnect(false);
++    WiFi.setSleep(false);
++    if (!WiFi.mode(WIFI_STA)) {
++      WiFi.mode(WIFI_OFF);
++      g_link = Link::Failed;
++      return;
++    }
+ 
+     wifi_country_t ru_country = {};
+     memcpy(ru_country.cc, "RU", 2);
+@@ -597,8 +548,11 @@ void NetworkService::ensureWifi(bool network_required) {
+     WiFi.setMinSecurity(_prefs.wifi_pwd[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);   // refuse WPA1/TKIP, accept WPA2, WPA2/WPA3, WPA3
+ 
+     // Initialize Arduino STA netif/DHCP without connecting yet so we can apply PMF & RF profile cleanly
+-    WiFi.begin(_prefs.wifi_ssid, _prefs.wifi_pwd, 0, nullptr, false);
+-
++    if (WiFi.begin(_prefs.wifi_ssid, _prefs.wifi_pwd, 0, nullptr, false) == WL_CONNECT_FAILED) {
++      WiFi.mode(WIFI_OFF);
++      g_link = Link::Failed;
++      return;
++    }
+     _wifi_started = true;
+   }
+ 
+@@ -615,23 +569,21 @@ void NetworkService::ensureWifi(bool network_required) {
+     esp_wifi_set_config(WIFI_IF_STA, &conf);
+   }
+ 
+-  const uint8_t next_profile = (_preferred_profile + _wifi_fail_count) % kWifiNumProfiles;
+-  applyRfProfile(next_profile);
++  applyRfProfile();
+ 
+   int8_t actual_qdbm = 0;
+   esp_wifi_get_max_tx_power(&actual_qdbm);
+   Serial.printf("[WIFI] Connect attempt #%u ssid='%s' profile=%s tx=%.2fdBm\n",
+-                (unsigned)(_wifi_fail_count + 1), _prefs.wifi_ssid,
+-                kRfProfiles[_active_profile].label, actual_qdbm * 0.25f);
++                (unsigned)(_retry.failures() + 1), _prefs.wifi_ssid,
++                _manual_tx_qdBm ? "manual" : kRfProfiles[_retry.profile()].label, actual_qdbm * 0.25f);
+ 
+-  g_got_disconnect_since_attempt = false;
+-  _last_wifi_attempt = now_ms ? now_ms : 1;
+-  esp_wifi_connect();
++  g_link = Link::Pending;
++  if (esp_wifi_connect() != ESP_OK) g_link = Link::Failed;
+ }
+ 
+ void NetworkService::updateTimeSync() {
+   bool prev_have_time_sync = _have_time_sync;
+-  if (!_wifi_started || WiFi.status() != WL_CONNECTED) {
++  if (!isWifiConnected()) {
+     _have_time_sync = false;
+     return;
+   }
+diff --git a/src/helpers/NetworkService.h b/src/helpers/NetworkService.h
+index f3e1faf..6920877 100644
+--- a/src/helpers/NetworkService.h
++++ b/src/helpers/NetworkService.h
+@@ -9,6 +9,7 @@
+ #endif
+ 
+ #include "NetworkPrefs.h"
++#include "YlgrWifi.h"
+ 
+ class NetworkService : public NetworkStateProvider {
+ public:
+@@ -38,7 +39,7 @@ private:
+ #if defined(ESP_PLATFORM)
+   static wifi_ps_type_t toEspPowerSave(uint8_t mode);
+   static const char* getPowerSaveLabel(uint8_t mode);
+-  void applyRfProfile(uint8_t profile_idx);
++  void applyRfProfile();
+   void stopSntpSafe();
+   void ensureWifi(bool network_required);
+   void updateTimeSync();
+@@ -51,13 +52,7 @@ private:
+   bool _sntp_started;
+   bool _have_time_sync;
+   bool _events_registered;
+-  unsigned long _last_wifi_attempt;
+-  unsigned long _wifi_backoff_until;
+-  unsigned long _last_keepalive_ms;
+-  uint8_t       _wifi_fail_count;
+-  uint8_t       _preferred_profile;
+-  uint8_t       _active_profile;
+-  int8_t        _manual_tx_qdBm; // 0 = auto multi-profile, >0 = quarter-dBm override (34..80)
++  YlgrWifi::Retry _retry;
++  int8_t        _manual_tx_qdBm; // 0 = auto multi-profile, >0 = quarter-dBm override (34..78)
+   time_t        _last_time_sync;
+-  uint8_t       _backoff_level;  // Wi-Fi cool-down grows 25s -> 60s -> 120s -> 300s while the router stays unreachable
+ };
+diff --git a/src/helpers/StaticPoolPacketManager.cpp b/src/helpers/StaticPoolPacketManager.cpp
+index b8926df..6e2335b 100644
+--- a/src/helpers/StaticPoolPacketManager.cpp
++++ b/src/helpers/StaticPoolPacketManager.cpp
+@@ -19,7 +19,7 @@ int PacketQueue::countBefore(uint32_t now) const {
+   return n;
+ }
+ 
+-mesh::Packet* PacketQueue::get(uint32_t now) {
++mesh::Packet* PacketQueue::get(uint32_t now, uint8_t* priority) {
+   uint8_t min_pri = 0xFF;
+   int best_idx = -1;
+   for (int j = 0; j < _num; j++) {
+@@ -32,6 +32,7 @@ mesh::Packet* PacketQueue::get(uint32_t now) {
+   if (best_idx < 0) return NULL;   // empty, or all items are still in the future
+ 
+   mesh::Packet* top = _table[best_idx];
++  if (priority) *priority = min_pri;
+   int i = best_idx;
+   _num--;
+   while (i < _num) {
+diff --git a/src/helpers/StaticPoolPacketManager.h b/src/helpers/StaticPoolPacketManager.h
+index 59715b4..e4c19da 100644
+--- a/src/helpers/StaticPoolPacketManager.h
++++ b/src/helpers/StaticPoolPacketManager.h
+@@ -10,7 +10,7 @@ class PacketQueue {
+ 
+ public:
+   PacketQueue(int max_entries);
+-  mesh::Packet* get(uint32_t now);
++  mesh::Packet* get(uint32_t now, uint8_t* priority = nullptr);
+   bool add(mesh::Packet* packet, uint8_t priority, uint32_t scheduled_for);
+   int count() const { return _num; }
+   int countBefore(uint32_t now) const;
+@@ -28,6 +28,9 @@ public:
+   void free(mesh::Packet* packet) override;
+   void queueOutbound(mesh::Packet* packet, uint8_t priority, uint32_t scheduled_for) override;
+   mesh::Packet* getNextOutbound(uint32_t now) override;
++  mesh::Packet* takeOutbound(uint32_t now, uint8_t& priority) override {
++    return send_queue.get(now, &priority);
++  }
+   int getOutboundCount(uint32_t now) const override;
+   int getOutboundTotal() const override;
+   int getFreeCount() const override;
+@@ -35,4 +38,4 @@ public:
+   mesh::Packet* removeOutboundByIdx(int i) override;
+   void queueInbound(mesh::Packet* packet, uint32_t scheduled_for) override;
+   mesh::Packet* getNextInbound(uint32_t now) override;
+-};
+\ No newline at end of file
++};
+diff --git a/src/helpers/YlgrCommand.h b/src/helpers/YlgrCommand.h
+new file mode 100644
+index 0000000..07ebcb6
+--- /dev/null
++++ b/src/helpers/YlgrCommand.h
+@@ -0,0 +1,134 @@
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++namespace YlgrCommand {
++
++// Keep the serial line limit (158 bytes plus CR and NUL). Never dispatch
++// a truncated command or treat the remainder of a bad line as a new one.
++class SerialLine {
++  size_t used = 0;
++  bool discard = false;
++
++public:
++  char data[160] = {};
++  enum Result { Pending, Complete, Rejected };
++
++  Result push(char c) {
++    if (c == '\r') {
++      data[used] = 0;
++      used = 0;
++      const bool bad = discard;
++      discard = false;
++      return bad ? Rejected : Complete;
++    }
++    if (c == '\n' || discard) return Pending;
++    if (!c || used >= sizeof(data) - 2) {
++      used = 0;
++      discard = true;
++    } else {
++      data[used++] = c;
++    }
++    return Pending;
++  }
++};
++
++// CommonCLI splits the arguments in-place in a smaller scratch buffer.
++template <size_t N>
++inline bool copyArgs(char (&dest)[N], const char* src) {
++  const size_t length = strlen(src);
++  if (length >= N) return false;
++  memcpy(dest, src, length + 1);
++  return true;
++}
++
++inline const char* skipSpace(const char* p) {
++  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
++  return p;
++}
++
++inline bool decimal(const char* arg, float low, float high, float& result) {
++  arg = skipSpace(arg);
++  if (*arg == '+') ++arg;
++  if (*arg < '0' || *arg > '9' || (arg[0] == '0' && (arg[1] == 'x' || arg[1] == 'X'))) return false;
++  char* end;
++  const double value = strtod(arg, &end);
++  if (!(value >= low && value <= high) || *skipSpace(end)) return false;
++  result = static_cast<float>(value);
++  return true;
++}
++
++inline bool frequency(const char* arg, float& result, bool sx1262) {
++  return decimal(arg, 150.0f, sx1262 ? 960.0f : 2500.0f, result);
++}
++
++inline bool sx1262Bandwidth(float bw) {
++  // RadioLib's ten nominal kHz values, plus more precise representations
++  // of the fractional dividers (rounded to 0.01 kHz or finer).
++  static const float nominal[] = {7.8f, 10.4f, 15.6f, 20.8f, 31.25f, 41.7f, 62.5f, 125, 250, 500};
++  for (float value : nominal) {
++    if (bw == value) return true;
++  }
++  static const int fractional[] = {128, 96, 64, 48, 24};
++  for (int divisor : fractional) {
++    const float exact = 1000.0f / divisor;
++    if (bw >= exact - 0.005f && bw <= exact + 0.005f) return true;
++  }
++  return false;
++}
++
++// All radio integer fields are positive. Validate before narrowing to uint8_t.
++inline int positiveInt(const char* arg, int low, int high) {
++  char* end;
++  const long value = strtol(arg, &end, 10);
++  if (value < low || value > high || *skipSpace(end)) return 0;
++  return static_cast<int>(value);
++}
++
++// futureMillis takes a signed interval, including the 2 s before application.
++constexpr int kMaxTempMinutes = (INT32_MAX - 2000) / 60000;
++
++inline int tempMinutes(const char* arg) {
++  return positiveInt(arg, 1, kMaxTempMinutes);
++}
++
++struct RadioParams {
++  float freq, bw;
++  uint8_t sf, cr;
++  int minutes;
++};
++
++// Split only the bounded scratch copy. A trailing empty field is harmless.
++inline bool parseRadio(char* args, bool temporary, RadioParams& out, bool sx1262) {
++  char* fields[5] = {args};
++  const int count = temporary ? 5 : 4;
++  for (int i = 1; i < count; ++i) {
++    char* comma = strchr(fields[i - 1], ',');
++    if (!comma) return false;
++    *comma = 0;
++    fields[i] = comma + 1;
++  }
++  char* tail = strchr(fields[count - 1], ',');
++  if (tail) {
++    if (*skipSpace(tail + 1)) return false;
++    *tail = 0;
++  }
++
++  RadioParams p = {};
++  if (!frequency(fields[0], p.freq, sx1262) || !decimal(fields[1], 7.0f, 500.0f, p.bw)) return false;
++  if (sx1262 && !sx1262Bandwidth(p.bw)) return false;
++  p.sf = positiveInt(fields[2], 5, 12);
++  p.cr = positiveInt(fields[3], 5, 8);
++  if (!p.sf || !p.cr) return false;
++  if (temporary) {
++    p.minutes = tempMinutes(fields[4]);
++    if (!p.minutes) return false;
++  }
++  out = p;
++  return true;
++}
++
++}  // namespace YlgrCommand
+diff --git a/src/helpers/YlgrPower.h b/src/helpers/YlgrPower.h
+new file mode 100644
+index 0000000..9a9c2cf
+--- /dev/null
++++ b/src/helpers/YlgrPower.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <stdint.h>
++
++namespace YlgrPower {
++
++// SX1262 drive in dBm, before the external power amplifier.
++constexpr int kMin = -9;
++constexpr int kMax = 22;
++
++inline int8_t fromPrefs(int8_t dbm) {
++  return dbm < kMin ? kMin : dbm > kMax ? kMax : dbm;
++}
++
++inline bool parse(const char* arg, int8_t& dbm) {
++  while (*arg == ' ' || *arg == '\t') ++arg;
++  const bool negative = *arg == '-';
++  if (negative || *arg == '+') ++arg;
++  if (*arg < '0' || *arg > '9') return false;
++
++  const int limit = negative ? -kMin : kMax;
++  int value = 0;
++  do {
++    value = value * 10 + (*arg++ - '0');
++    if (value > limit) return false;  // bound each step before the next multiply
++  } while (*arg >= '0' && *arg <= '9');
++  while (*arg == ' ' || *arg == '\t' || *arg == '\r' || *arg == '\n') ++arg;
++  if (*arg != 0) return false;
++
++  dbm = negative ? -value : value;
++  return true;
++}
++
++}  // namespace YlgrPower
+diff --git a/src/helpers/YlgrWifi.h b/src/helpers/YlgrWifi.h
+new file mode 100644
+index 0000000..af18cdd
+--- /dev/null
++++ b/src/helpers/YlgrWifi.h
+@@ -0,0 +1,101 @@
++#pragma once
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++namespace YlgrWifi {
++
++constexpr uint8_t kProfiles = 4;
++enum class Link : uint8_t { Pending, Failed, Online };
++enum class Action : uint8_t { Wait, Connect, PowerDown, KeepAlive };
++enum class Scan : uint8_t { Temporary, Interrupt, KeepConnection };
++
++// Neither a stale driver status nor a stale GOT_IP event proves a live link.
++inline Link confirmedLink(Link event, bool driverConnected) {
++  return event == Link::Online && !driverConnected ? Link::Pending : event;
++}
++
++// Keep deadlines out of the state encoding. Both a first attempt and the end
++// of a cooldown can land exactly at millis() == 0.
++class Retry {
++  enum class Phase : uint8_t { Idle, Trying, Connected, Cooling };
++  Phase phase_ = Phase::Idle;
++  uint32_t since_ = 0;
++  uint32_t cooldown_ = 0;
++  uint8_t failures_ = 0;
++  uint8_t level_ = 0;
++  uint8_t preferred_ = 0;
++  uint8_t profile_ = 0;
++
++public:
++  uint8_t profile() const { return profile_; }
++  uint8_t failures() const { return failures_; }
++  uint8_t level() const { return level_; }
++  bool cooling() const { return phase_ == Phase::Cooling; }
++  uint32_t cooldownMs() const { return cooldown_; }
++
++  void reset() {
++    phase_ = Phase::Idle;
++    failures_ = level_ = 0;
++    cooldown_ = 0;
++  }
++
++  // An interrupted attempt is repeated on the same profile. A scan that
++  // temporarily started the radio must leave the cooldown intact.
++  Scan beginScan(bool started, bool connected) {
++    if (!started) return Scan::Temporary;
++    if (connected) return Scan::KeepConnection;
++    if (phase_ == Phase::Trying) phase_ = Phase::Idle;
++    return Scan::Interrupt;
++  }
++
++  Action poll(uint32_t now, Link link, bool manualPower) {
++    const uint32_t elapsed = now - since_;
++    if (cooling()) {
++      if (elapsed < cooldown_) return Action::Wait;
++      failures_ = 0;
++      cooldown_ = 0;
++    } else if (link == Link::Online) {
++      if (phase_ == Phase::Connected && elapsed < 30000) return Action::Wait;
++      // A manual override does not validate any of the automatic profiles.
++      if (!manualPower) preferred_ = profile_;
++      phase_ = Phase::Connected;
++      failures_ = level_ = 0;
++      since_ = now;
++      return Action::KeepAlive;
++    } else if (phase_ == Phase::Trying) {
++      // Allow a full scan + authentication + DHCP unless the driver failed.
++      if (elapsed < (link == Link::Failed ? 3000U : 18000U)) return Action::Wait;
++      if (++failures_ == kProfiles) {
++        static constexpr uint32_t steps[] = {25000, 60000, 120000, 300000};
++        cooldown_ = steps[level_];
++        if (level_ + 1U < sizeof(steps) / sizeof(steps[0])) ++level_;
++        phase_ = Phase::Cooling;
++        since_ = now;
++        return Action::PowerDown;
++      }
++    }
++
++    // Losing an established connection never counts as a failed attempt.
++    profile_ = (preferred_ + failures_) % kProfiles;
++    phase_ = Phase::Trying;
++    since_ = now;
++    return Action::Connect;
++  }
++};
++
++inline bool parseTxPower(const char* arg, int8_t& qdBm) {
++  if (!arg) return false;
++  while (*arg == ' ') ++arg;
++  const bool automatic = strncmp(arg, "auto", 4) == 0;
++  char* end = nullptr;
++  const float dbm = automatic ? 0.0f : strtof(arg, &end);
++  const char* tail = automatic ? arg + 4 : end;
++  while (*tail == ' ') ++tail;
++  if (*tail || (!automatic && !(dbm >= 8.5f && dbm <= 19.5f))) return false;
++  qdBm = automatic ? 0 : static_cast<int8_t>(dbm * 4.0f + 0.5f);
++  return true;
++}
++
++}  // namespace YlgrWifi
+diff --git a/src/helpers/mqtt/BrokerSession.h b/src/helpers/mqtt/BrokerSession.h
+new file mode 100644
+index 0000000..79b791f
+--- /dev/null
++++ b/src/helpers/mqtt/BrokerSession.h
+@@ -0,0 +1,96 @@
++#pragma once
++
++#include <atomic>
++#include <stdint.h>
++
++namespace mqtt_uplink {
++
++// ESP-MQTT runs callbacks on a separate task. Only the phase is shared.
++// The main loop owns all timers, retry counters and client lifetime.
++class BrokerSession {
++ public:
++  enum class Action { None, Start, Stop };
++  // Allow several 10 s network operations (DNS/TCP, TLS, WS and CONNACK).
++  static constexpr uint32_t kConnectTimeoutMs = 60000;
++
++  bool connected() const { return phase_ == Phase::Online; }
++  bool connecting() const { return phase_ == Phase::Connecting; }
++  bool waiting() const { return phase_ == Phase::Backoff; }
++
++  // The initial announcement and manual sends also count toward this
++  // broker's interval. A reconnect on another broker must not postpone it.
++  bool takeStatusSlot(uint32_t now, bool periodic, uint32_t interval, bool force = false) {
++    if (!connected()) return false;
++    if (!force && announced_ && (!periodic || now - last_status_ < interval)) return false;
++    announced_ = true;
++    last_status_ = now;
++    return true;
++  }
++
++  void onConnected() {
++    Phase expected = Phase::Connecting;
++    phase_.compare_exchange_strong(expected, Phase::Online);
++  }
++
++  void onFailure() {
++    Phase phase = phase_.load();
++    while (phase == Phase::Connecting || phase == Phase::Online) {
++      if (phase_.compare_exchange_strong(phase, Phase::Failed)) return;
++    }
++  }
++
++  void reset() {
++    phase_ = Phase::Idle;
++    failures_ = 0;
++  }
++
++  void startFailed(uint32_t now) {
++    phase_ = Phase::Backoff;
++    since_ = now;
++    if (failures_ < 6) ++failures_;
++  }
++
++  uint32_t retryDelayMs() const {
++    if (failures_ == 0) return 0;
++    return failures_ >= 6 ? 300000u : (10000u << (failures_ - 1));
++  }
++
++  Action poll(uint32_t now, bool ready, bool token_expiring, bool allow_start) {
++    Phase phase = phase_.load();
++    if (!ready || token_expiring) {
++      reset();
++      return phase == Phase::Idle || phase == Phase::Backoff ? Action::None : Action::Stop;
++    }
++    if (phase == Phase::Online) {
++      failures_ = 0;
++      return Action::None;
++    }
++    if (phase == Phase::Connecting) {
++      if (now - since_ < kConnectTimeoutMs) return Action::None;
++      // An acknowledgement may arrive at the timeout boundary.
++      if (!phase_.compare_exchange_strong(phase, Phase::Failed)) return Action::None;
++      phase = Phase::Failed;
++    }
++    if (phase == Phase::Failed) {
++      startFailed(now);
++      return Action::Stop;
++    }
++    if (!allow_start || (phase == Phase::Backoff && now - since_ < retryDelayMs())) {
++      return Action::None;
++    }
++    since_ = now;
++    announced_ = false;
++    phase_ = Phase::Connecting;
++    return Action::Start;
++  }
++
++ private:
++  enum class Phase : uint32_t { Idle, Connecting, Online, Failed, Backoff };
++  std::atomic<Phase> phase_{Phase::Idle};
++  uint32_t since_ = 0;
++  uint32_t last_status_ = 0;
++  uint8_t failures_ = 0;
++  bool announced_ = false;
++};
++
++}  // namespace mqtt_uplink
+diff --git a/src/helpers/mqtt/MQTTUplink.cpp b/src/helpers/mqtt/MQTTUplink.cpp
+index 4007a93..601d94c 100644
+--- a/src/helpers/mqtt/MQTTUplink.cpp
++++ b/src/helpers/mqtt/MQTTUplink.cpp
+@@ -41,25 +41,11 @@
+ #endif
+ 
+ namespace {
+-constexpr unsigned long kBrokerRetryBaseMillis = 10000;
+-constexpr unsigned long kBrokerRetryMaxMillis = 300000;
+ constexpr size_t kBrokerTokenSize = 640;
+ constexpr time_t kTokenLifetimeSecs = 3600;
+ constexpr time_t kTokenRefreshSlackSecs = 300;
+ constexpr time_t kMinSaneEpoch = 1735689600;  // 2025-01-01T00:00:00Z
+ 
+-unsigned long getBrokerRetryDelayMillis(uint8_t failures) {
+-  unsigned long delay_ms = kBrokerRetryBaseMillis;
+-  if (failures > 0) {
+-    uint8_t shifts = min<uint8_t>(failures - 1, 5);
+-    delay_ms <<= shifts;
+-  }
+-  if (delay_ms > kBrokerRetryMaxMillis) {
+-    delay_ms = kBrokerRetryMaxMillis;
+-  }
+-  return delay_ms;
+-}
+-
+ char* allocScratchBuffer(size_t size) {
+   void* ptr = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+   if (ptr == nullptr) {
+@@ -105,13 +91,12 @@ const MQTTUplink::BrokerSpec MQTTUplink::kBrokerSpecs[3] = {
+ };
+ 
+ MQTTUplink::MQTTUplink(mesh::RTCClock& rtc, mesh::LocalIdentity& identity)
+-    : _fs(nullptr), _rtc(&rtc), _identity(&identity), _running(false), _last_status_publish(0), _last_status{},
++    : _fs(nullptr), _rtc(&rtc), _identity(&identity), _running(false), _last_status{},
+       _node_name(nullptr), _network(nullptr)
+        {
+   memset(_device_id, 0, sizeof(_device_id));
+   MQTTPrefsStore::setDefaults(_prefs);
+   for (size_t i = 0; i < 3; ++i) {
+-    memset(&_brokers[i], 0, sizeof(_brokers[i]));
+     _brokers[i].spec = &kBrokerSpecs[i];
+   }
+   MQTT_LOG("uplink init");
+@@ -166,7 +151,7 @@ bool MQTTUplink::sendStatusNow() {
+ 
+   bool any_connected = false;
+   for (const BrokerState& broker : _brokers) {
+-    if (broker.spec != nullptr && broker.connected && broker.client != nullptr) {
++    if (broker.spec != nullptr && broker.session.connected() && broker.client != nullptr) {
+       any_connected = true;
+       break;
+     }
+@@ -176,7 +161,6 @@ bool MQTTUplink::sendStatusNow() {
+   }
+ 
+   publishStatus(true);
+-  _last_status_publish = millis();
+   return true;
+ }
+ 
+@@ -338,73 +322,29 @@ bool MQTTUplink::refreshToken(BrokerState& broker) {
+   return true;
+ }
+ 
+-void MQTTUplink::destroyBroker(BrokerState& broker, bool reset_retry_state) {
+-  bool had_runtime_state = broker.client != nullptr || broker.token != nullptr || broker.connected ||
+-                           broker.connect_announced || broker.reconnect_pending || broker.next_connect_attempt != 0 ||
+-                           broker.last_connect_attempt != 0 || broker.reconnect_failures != 0 ||
+-                           broker.token_expires_at != 0;
+-  if (!had_runtime_state) {
+-    return;
+-  }
++void MQTTUplink::destroyBroker(BrokerState& broker, bool started) {
+   logMqttMemorySnapshot("destroy-pre", broker.spec != nullptr ? broker.spec->label : nullptr);
+   if (broker.client != nullptr) {
+     MQTT_LOG("%s destroy broker client", broker.spec->label);
+-    esp_mqtt_client_stop(broker.client);
+-#if ESP_IDF_VERSION_MAJOR < 5
+-    /*
+-     * Workaround for an ESP-IDF v4 bug: when the MQTT transport fails
+-     * during the WebSocket handshake (before a full connection is
+-     * established), the transport teardown path writes only 3 of the 4
+-     * bytes of the heap block tail canary (0xbaad5678), leaving the last
+-     * byte as 0x00 (i.e. 0xbaad5600).  The subsequent call to
+-     * esp_mqtt_client_destroy() frees that block, which causes
+-     * multi_heap_free() to detect the broken canary and abort.
+-     *
+-     * The fix scans internal SRAM for any occurrence of the truncated
+-     * canary and restores it to the correct value before destroy() runs.
+-     * The scan is gated on heap_caps_check_integrity_all() so it is a
+-     * no-op when the heap is clean, and it is compiled out entirely on
+-     * IDF v5+ where the bug does not exist.
+-     */
+-    if (!heap_caps_check_integrity_all(false)) {
+-      int fixed = 0;
+-      for (uint32_t* p = (uint32_t*)0x3FC00000;
+-                     p < (uint32_t*)0x3FD00000; ++p)
+-      {
+-        if (*p == 0xbaad5600u) {
+-            *p = 0xbaad5678u;
+-            ++fixed;
+-        }
+-      }
+-      MQTT_LOG("heap canary repair: fixed=%d", fixed);
+-    }
+-#endif
++    if (started) esp_mqtt_client_stop(broker.client);
+     esp_mqtt_client_destroy(broker.client);
+     broker.client = nullptr;
+   }
+   freeScratchBuffer(broker.token);
+   broker.token = nullptr;
+-  broker.connected = false;
+-  broker.connect_announced = false;
+   broker.connected_since_ms = 0;
+   broker.token_expires_at = 0;
+-  if (reset_retry_state) {
+-    broker.reconnect_pending = false;
+-    broker.next_connect_attempt = 0;
+-    broker.reconnect_failures = 0;
+-    broker.last_connect_attempt = 0;
+-  }
+   logMqttMemorySnapshot("destroy-post", broker.spec != nullptr ? broker.spec->label : nullptr);
+ }
+ 
+ void MQTTUplink::queuePublish(BrokerState& broker, const char* topic, const char* payload, bool retain) {
+-  if (broker.client == nullptr || !broker.connected) {
++  if (broker.client == nullptr || !broker.session.connected()) {
+     return;
+   }
+   MQTT_LOG("%s publish topic=%s retain=%d bytes=%u", broker.spec->label, topic, retain ? 1 : 0,
+            static_cast<unsigned>(strlen(payload)));
+   int enqueue_rc = esp_mqtt_client_enqueue(broker.client, topic, payload, 0, 1, retain, true);
+-  MQTT_LOG("%s enqueue topic=%s rc=%d connected=%d", broker.spec->label, topic, enqueue_rc, broker.connected ? 1 : 0);
++  MQTT_LOG("%s enqueue topic=%s rc=%d connected=%d", broker.spec->label, topic, enqueue_rc, broker.session.connected() ? 1 : 0);
+ }
+ 
+ int MQTTUplink::buildStatusJson(char* buffer, size_t buffer_size, bool online) const {
+@@ -557,7 +497,8 @@ void MQTTUplink::publishStatus(bool online) {
+     return;
+   }
+   for (BrokerState& broker : _brokers) {
+-    if (broker.spec != nullptr) {
++    if (broker.spec != nullptr &&
++        (!online || broker.session.takeStatusSlot(millis(), _prefs.status_enabled, _prefs.status_interval_ms, true))) {
+       queuePublish(broker, broker.status_topic, payload, true);
+     }
+   }
+@@ -576,33 +517,20 @@ void MQTTUplink::handleMqttEvent(void* handler_args, esp_event_base_t, int32_t e
+ 
+   switch (event_id) {
+     case MQTT_EVENT_CONNECTED:
+-      broker->connected = true;
+-      broker->reconnect_pending = false;
+-      broker->next_connect_attempt = 0;
+-      broker->reconnect_failures = 0;
++      broker->session.onConnected();
+       broker->connected_since_ms = now_ms;
+       MQTT_LOG("%s connected", broker->spec->label);
+       logMqttMemorySnapshot("connected", broker->spec->label);
+       break;
+     case MQTT_EVENT_DISCONNECTED:
+-      broker->connected = false;
++      broker->session.onFailure();
+       broker->connected_since_ms = 0;
+       MQTT_LOG("%s disconnected wifi_status=%d rssi=%d connected_for_ms=%lu", broker->spec->label,
+                static_cast<int>(WiFi.status()), WiFi.RSSI(), connected_for_ms);
+       logMqttMemorySnapshot("disconnected", broker->spec->label);
+-      if (!broker->reconnect_pending) {
+-        if (broker->reconnect_failures < 10) {
+-          broker->reconnect_failures++;
+-        }
+-        broker->reconnect_pending = true;
+-        broker->next_connect_attempt = now_ms + getBrokerRetryDelayMillis(broker->reconnect_failures);
+-        MQTT_LOG("%s reconnect in %lu ms (failures=%u)", broker->spec->label,
+-                 getBrokerRetryDelayMillis(broker->reconnect_failures),
+-                 static_cast<unsigned>(broker->reconnect_failures));
+-      }
+       break;
+     case MQTT_EVENT_ERROR:
+-      broker->connected = false;
++      broker->session.onFailure();
+       broker->connected_since_ms = 0;
+       if (event != nullptr && event->error_handle != nullptr) {
+         MQTT_LOG("%s error type=%d tls_esp=0x%x tls_stack=0x%x cert_flags=0x%x sock_errno=%d conn_refused=%d "
+@@ -616,16 +544,6 @@ void MQTTUplink::handleMqttEvent(void* handler_args, esp_event_base_t, int32_t e
+       }
+       MQTT_LOG("%s wifi_status=%d rssi=%d", broker->spec->label, static_cast<int>(WiFi.status()), WiFi.RSSI());
+       logMqttMemorySnapshot("error", broker->spec->label);
+-      if (!broker->reconnect_pending) {
+-        if (broker->reconnect_failures < 10) {
+-          broker->reconnect_failures++;
+-        }
+-        broker->reconnect_pending = true;
+-        broker->next_connect_attempt = now_ms + getBrokerRetryDelayMillis(broker->reconnect_failures);
+-        MQTT_LOG("%s reconnect in %lu ms (failures=%u)", broker->spec->label,
+-                 getBrokerRetryDelayMillis(broker->reconnect_failures),
+-                 static_cast<unsigned>(broker->reconnect_failures));
+-      }
+       break;
+     case MQTT_EVENT_BEFORE_CONNECT:
+       MQTT_LOG("%s before connect", broker->spec->label);
+@@ -640,51 +558,21 @@ void MQTTUplink::ensureBroker(BrokerState& broker, bool allow_new_connect) {
+   if (broker.spec == nullptr) {
+     return;
+   }
+-  bool enabled = (_prefs.enabled_mask & broker.spec->bit) != 0;
+-  bool iata_configured = !isUnsetIataValue(_prefs.iata);
+-  if (!enabled || !iata_configured) {
+-    if (broker.client != nullptr || broker.token != nullptr || broker.connected || broker.connect_announced ||
+-        broker.reconnect_pending || broker.next_connect_attempt != 0 || broker.last_connect_attempt != 0 ||
+-        broker.reconnect_failures != 0 || broker.token_expires_at != 0) {
+-      destroyBroker(broker);
+-    }
+-    return;
+-  }
+-
+-  if (_network == nullptr || !_network->hasTimeSync() || !_network->isWifiConnected()) {
+-    return;
+-  }
+-
+-  if (!broker.spec->plain_tcp) {
+-    time_t now = time(nullptr);
+-    if (broker.client != nullptr && broker.token_expires_at > 0 && now + kTokenRefreshSlackSecs >= broker.token_expires_at) {
+-      destroyBroker(broker, false);
+-    }
+-  }
+-
+-  unsigned long now_ms = millis();
+-  if (broker.client != nullptr) {
+-    if (broker.connected) {
+-      return;
+-    }
+-    if (!broker.reconnect_pending || now_ms < broker.next_connect_attempt) {
+-      return;
+-    }
+-    destroyBroker(broker, false);
+-  }
+-
+-  if (broker.next_connect_attempt != 0 && now_ms < broker.next_connect_attempt) {
+-    return;
+-  }
+-  if (!allow_new_connect) {
++  const bool ready = (_prefs.enabled_mask & broker.spec->bit) && !isUnsetIataValue(_prefs.iata) &&
++                     _network != nullptr && _network->isWifiConnected() && _network->hasTimeSync();
++  const bool token_expiring = !broker.spec->plain_tcp && broker.token_expires_at > 0 &&
++                              time(nullptr) + kTokenRefreshSlackSecs >= broker.token_expires_at;
++  using Action = mqtt_uplink::BrokerSession::Action;
++  const Action action = broker.session.poll(millis(), ready, token_expiring, allow_new_connect);
++  if (action == Action::Stop) {
++    destroyBroker(broker);
+     return;
+   }
+-  broker.last_connect_attempt = now_ms;
+-  broker.reconnect_pending = false;
++  if (action != Action::Start) return;
+ 
+   if (!broker.spec->plain_tcp && !refreshToken(broker)) {
+-    broker.reconnect_pending = true;
+-    broker.next_connect_attempt = now_ms + kBrokerRetryBaseMillis;
++    broker.session.startFailed(millis());
++    destroyBroker(broker, false);
+     return;
+   }
+ 
+@@ -748,16 +636,17 @@ void MQTTUplink::ensureBroker(BrokerState& broker, bool allow_new_connect) {
+   if (broker.client == nullptr) {
+     MQTT_LOG("%s mqtt init failed", broker.spec->label);
+     logMqttMemorySnapshot("init-failed", broker.spec->label);
++    broker.session.startFailed(millis());
++    destroyBroker(broker, false);
+     return;
+   }
+   logMqttMemorySnapshot("init-post", broker.spec->label);
+ 
+-  esp_mqtt_client_register_event(broker.client, MQTT_EVENT_ANY, &MQTTUplink::handleMqttEvent, &broker);
+-  if (esp_mqtt_client_start(broker.client) != ESP_OK) {
++  if (esp_mqtt_client_register_event(broker.client, MQTT_EVENT_ANY, &MQTTUplink::handleMqttEvent, &broker) != ESP_OK ||
++      esp_mqtt_client_start(broker.client) != ESP_OK) {
+     MQTT_LOG("%s mqtt start failed", broker.spec->label);
+     logMqttMemorySnapshot("start-failed", broker.spec->label);
+-    broker.reconnect_pending = true;
+-    broker.next_connect_attempt = now_ms + kBrokerRetryBaseMillis;
++    broker.session.startFailed(millis());
+     destroyBroker(broker, false);
+   } else {
+     MQTT_LOG("%s mqtt start requested", broker.spec->label);
+@@ -775,7 +664,6 @@ void MQTTUplink::begin(FILESYSTEM* fs) {
+   }
+   refreshIdentityStrings();
+   _running = true;
+-  _last_status_publish = millis();
+   MQTT_LOG("begin iata=%s enabled_mask=0x%02X", _prefs.iata, _prefs.enabled_mask);
+ }
+ 
+@@ -783,6 +671,7 @@ void MQTTUplink::end() {
+   MQTT_LOG("end");
+   publishStatus(false);
+   for (BrokerState& broker : _brokers) {
++    broker.session.reset();
+     destroyBroker(broker);
+   }
+   _running = false;
+@@ -795,35 +684,18 @@ void MQTTUplink::loop(const MQTTStatusSnapshot& snapshot) {
+ 
+   _last_status = snapshot;
+ 
+-  BrokerState* active_connecting_broker = nullptr;
+-  for (BrokerState& broker : _brokers) {
+-    if (broker.client != nullptr && !broker.connected && !broker.reconnect_pending) {
+-      active_connecting_broker = &broker;
+-      break;
+-    }
++  bool allow_new_connect = true;
++  for (const BrokerState& broker : _brokers) {
++    if (broker.session.connecting()) allow_new_connect = false;
+   }
+ 
+-  bool connect_started = false;
+   for (BrokerState& broker : _brokers) {
+-    bool allow_new_connect = active_connecting_broker == nullptr && !connect_started;
+     ensureBroker(broker, allow_new_connect);
+-    if (active_connecting_broker == nullptr && broker.client != nullptr && !broker.connected && !broker.reconnect_pending) {
+-      connect_started = true;
+-    }
+-    if (broker.connected && !broker.connect_announced) {
++    if (broker.session.connecting()) allow_new_connect = false;
++    if (broker.session.takeStatusSlot(millis(), _prefs.status_enabled, _prefs.status_interval_ms)) {
+       publishOnlineStatus(broker);
+-      broker.connect_announced = true;
+-      _last_status_publish = millis();
+-    } else if (!broker.connected) {
+-      broker.connect_announced = false;
+     }
+   }
+-
+-  if (_prefs.status_enabled && hasEnabledBroker() && _network != nullptr && _network->hasTimeSync() &&
+-      millis() - _last_status_publish >= _prefs.status_interval_ms) {
+-    publishStatus(true);
+-    _last_status_publish = millis();
+-  }
+ }
+ 
+ void MQTTUplink::publishPacket(const mesh::Packet& packet, bool is_tx, int rssi, float snr, int score, int duration) {
+@@ -897,18 +769,12 @@ void MQTTUplink::formatStatusReply(char* reply, size_t reply_size) const {
+     if (broker == nullptr) {
+       return "retry";
+     }
+-    if (broker->connected) {
+-      return "up";
+-    }
+     if (_network == nullptr || !_network->isWifiConnected() || !_network->hasTimeSync()) {
+       return "wait";
+     }
+-    if (broker->client != nullptr) {
+-      return "conn";
+-    }
+-    if (broker->next_connect_attempt != 0 && broker->next_connect_attempt > millis()) {
+-      return "backoff";
+-    }
++    if (broker->session.connected()) return "up";
++    if (broker->session.waiting()) return "backoff";
++    if (broker->session.connecting()) return "conn";
+     return "retry";
+   };
+ 
+@@ -1013,8 +879,9 @@ bool MQTTUplink::setOwnerEmail(const char* owner_email) {
+ }
+ 
+ bool MQTTUplink::isAnyBrokerConnected() const {
++  if (!_network || !_network->isWifiConnected()) return false;
+   for (const BrokerState& broker : _brokers) {
+-    if (broker.spec != nullptr && broker.connected) {
++    if (broker.spec != nullptr && (_prefs.enabled_mask & broker.spec->bit) && broker.session.connected()) {
+       return true;
+     }
+   }
+@@ -1022,6 +889,7 @@ bool MQTTUplink::isAnyBrokerConnected() const {
+ }
+ 
+ const char* MQTTUplink::getAggregateBrokerState() const {
++  if (!_network || !_network->isWifiConnected()) return "down";
+   uint8_t enabled_count = 0;
+   uint8_t connected_count = 0;
+ 
+@@ -1030,7 +898,7 @@ const char* MQTTUplink::getAggregateBrokerState() const {
+       continue;
+     }
+     enabled_count++;
+-    if (broker.connected) {
++    if (broker.session.connected()) {
+       connected_count++;
+     }
+   }
+@@ -1047,7 +915,7 @@ const char* MQTTUplink::getAggregateBrokerState() const {
+ #else
+ 
+ MQTTUplink::MQTTUplink(mesh::RTCClock&, mesh::LocalIdentity&)
+-    : _fs(nullptr), _rtc(nullptr), _identity(nullptr), _running(false), _last_status_publish(0), _last_status{},
++    : _fs(nullptr), _rtc(nullptr), _identity(nullptr), _running(false), _last_status{},
+       _node_name(nullptr), _network(nullptr) {
+   MQTTPrefsStore::setDefaults(_prefs);
+ }
+diff --git a/src/helpers/mqtt/MQTTUplink.h b/src/helpers/mqtt/MQTTUplink.h
+index a0f41d2..48e6834 100644
+--- a/src/helpers/mqtt/MQTTUplink.h
++++ b/src/helpers/mqtt/MQTTUplink.h
+@@ -11,6 +11,7 @@
+ 
+ #if defined(ESP_PLATFORM)
+ #include <mqtt_client.h>
++#include "BrokerSession.h"
+ #endif
+ 
+ struct MQTTStatusSnapshot {
+@@ -82,14 +83,9 @@ private:
+   struct BrokerState {
+     const BrokerSpec* spec;
+     esp_mqtt_client_handle_t client;
+-    bool connected;
+-    bool connect_announced;
+-    bool reconnect_pending;
+-    unsigned long last_connect_attempt;
+-    unsigned long next_connect_attempt;
++    mqtt_uplink::BrokerSession session;
+     unsigned long connected_since_ms;
+     time_t token_expires_at;
+-    uint8_t reconnect_failures;
+     char username[70];
+     char* token;
+     char client_id[48];
+@@ -103,7 +99,6 @@ private:
+   mesh::LocalIdentity* _identity;
+   MQTTPrefs _prefs;
+   bool _running;
+-  unsigned long _last_status_publish;
+   MQTTStatusSnapshot _last_status;
+   char _device_id[65];
+   const char* _node_name;
+@@ -117,7 +112,7 @@ private:
+   static const BrokerSpec kBrokerSpecs[3];
+   static bool isUnsetIataValue(const char* iata);
+ 
+-  BrokerState _brokers[3];
++  BrokerState _brokers[3]{};
+ 
+   static void handleMqttEvent(void* handler_args, esp_event_base_t base, int32_t event_id, void* event_data);
+   bool hasEnabledBroker() const;
+@@ -127,7 +122,7 @@ private:
+   void refreshBrokerIdentity(BrokerState& broker);
+   void refreshBrokerState(BrokerState& broker);
+   void ensureBroker(BrokerState& broker, bool allow_new_connect);
+-  void destroyBroker(BrokerState& broker, bool reset_retry_state = true);
++  void destroyBroker(BrokerState& broker, bool started = true);
+   bool refreshToken(BrokerState& broker);
+   void publishStatus(bool online);
+   void publishOnlineStatus(BrokerState& broker);
+diff --git a/src/helpers/radiolib/RadioLibWrappers.cpp b/src/helpers/radiolib/RadioLibWrappers.cpp
+index 0ba4fe6..c8c154c 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.cpp
++++ b/src/helpers/radiolib/RadioLibWrappers.cpp
+@@ -75,10 +75,17 @@ void RadioLibWrapper::doResetAGC() {
+ }
+ 
+ void RadioLibWrapper::resetAGC() {
+-  // never sleep the radio mid-transmit
+-  if ((state & ~STATE_INT_READY) == STATE_TX_WAIT) return;
+-  // make sure we're not mid-receive of packet!
+-  if ((state & STATE_INT_READY) != 0 || isReceivingPacket()) return;
++  tryResetAGC();
++}
++
++static bool packetInFlight() {
++  const uint8_t snapshot = state;
++  return (snapshot & STATE_INT_READY) || (snapshot & ~STATE_INT_READY) == STATE_TX_WAIT;
++}
++
++bool RadioLibWrapper::tryResetAGC() {
++  // Unlike isReceiving(), this never performs CAD or restarts RX.
++  if (packetInFlight() || isReceivingPacket() || packetInFlight()) return false;
+ 
+   doResetAGC();
+   state = STATE_IDLE;   // trigger a startReceive()
+@@ -90,6 +97,7 @@ void RadioLibWrapper::resetAGC() {
+   _noise_floor = 0;
+   _num_floor_samples = 0;
+   _floor_sample_sum = 0;
++  return true;
+ }
+ 
+ void RadioLibWrapper::loop() {
+@@ -136,6 +144,7 @@ int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
+   (void)sz;
+   return 0;
+ #endif
++  if ((state & ~STATE_INT_READY) == STATE_TX_WAIT) return 0;
+   int len = 0;
+   if (state & STATE_INT_READY) {
+     len = _radio->getPacketLength();
+@@ -173,6 +182,7 @@ uint32_t RadioLibWrapper::getEstAirtimeFor(int len_bytes) {
+ }
+ 
+ bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
++  _sendDeferred = false;
+ #if defined(LORA_RF_KILL) && LORA_RF_KILL
+   (void)bytes;
+   (void)len;
+@@ -180,10 +190,15 @@ bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
+   state = STATE_IDLE;
+   return false;
+ #endif
++  if (packetInFlight()) {
++    _sendDeferred = true;
++    return false;
++  }
+   _board->onBeforeTransmit();
++  // Completion can be signaled before startTransmit() returns.
++  state = STATE_TX_WAIT;
+   int err = _radio->startTransmit((uint8_t *) bytes, len);
+   if (err == RADIOLIB_ERR_NONE) {
+-    state = STATE_TX_WAIT;
+     return true;
+   }
+   MESH_DEBUG_PRINTLN("RadioLibWrapper: error: startTransmit(%d)", err);
+@@ -193,7 +208,7 @@ bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
+ }
+ 
+ bool RadioLibWrapper::isSendComplete() {
+-  if (state & STATE_INT_READY) {
++  if (state == (STATE_TX_WAIT | STATE_INT_READY)) {
+     state = STATE_IDLE;
+     n_sent++;
+     return true;
+@@ -214,12 +229,18 @@ int16_t RadioLibWrapper::performChannelScan() {
+   return _radio->scanChannel();
+ }
+ 
++bool RadioLibWrapper::isReceiving() {
++  return packetInFlight() || isReceivingPacket() || isChannelActive();
++}
++
+ bool RadioLibWrapper::isChannelActive() {
++  if (packetInFlight()) return true;
+   // int.thresh: RSSI-based interference detection (relative to noise floor)
+   if (_threshold != 0 && getCurrentRSSI() > _noise_floor + _threshold) return true;
+ 
+   // cad: hardware channel activity detection
+   if (_cad_enabled) {
++    if (packetInFlight()) return true;
+     int16_t result = performChannelScan();
+     // scanChannel() triggers DIO interrupt (CAD done) which sets STATE_INT_READY
+     // via setFlag() ISR. Clear it before restarting RX so recvRaw() doesn't
+@@ -250,7 +271,7 @@ static float snr_threshold[] = {
+ };
+   
+ float RadioLibWrapper::packetScoreInt(float snr, int sf, int packet_len) {
+-  if (sf < 7) return 0.0f;
++  if (sf < 7 || sf > 12) return 0.0f;
+   
+   if (snr < snr_threshold[sf - 7]) return 0.0f;    // Below threshold, no chance of success
+ 
+@@ -265,7 +286,7 @@ PacketMillis RadioLibWrapper::calcMaxPacketMillis(uint8_t sf, float bw, uint8_t
+   uint32_t sfCoeff1_x4 = (sf == 5 || sf == 6) ? 25 : 17;
+   uint32_t preamble_us = (((preambleSymbols + 8) * 4 + sfCoeff1_x4) * tsym_us) / 4;
+   uint32_t total_us   = _radio->getTimeOnAir(MAX_TRANS_UNIT);
+-  uint32_t payload_us = total_us > preamble_us ? total_us - preamble_us : 4000 - preamble_us;
++  uint32_t payload_us = total_us > preamble_us ? total_us - preamble_us : 4000;
+   if (cr >= 5 && cr < 8) { payload_us = (payload_us * 8) / cr; }
+   return PacketMillis {(preamble_us + 999) / 1000, (payload_us + 999) / 1000};
+ }
+diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
+index d544fca..db98cbb 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.h
++++ b/src/helpers/radiolib/RadioLibWrappers.h
+@@ -15,6 +15,7 @@ protected:
+   uint32_t n_recv, n_sent, n_recv_errors;
+   int16_t _noise_floor, _threshold;
+   bool _cad_enabled;
++  bool _sendDeferred = false;
+   uint16_t _num_floor_samples;
+   int32_t _floor_sample_sum;
+   uint8_t _preamble_sf;
+@@ -34,16 +35,14 @@ public:
+   int recvRaw(uint8_t* bytes, int sz) override;
+   uint32_t getEstAirtimeFor(int len_bytes) override;
+   bool startSendRaw(const uint8_t* bytes, int len) override;
++  bool sendWasDeferred() const override { return _sendDeferred; }
+   bool isSendComplete() override;
+   void onSendFinished() override;
+   bool isInRecvMode() const override;
+   bool isChannelActive();
+ 
+-  bool isReceiving() override {
+-    if (isReceivingPacket()) return true;
+-
+-    return isChannelActive();
+-  }
++  bool isReceiving() override;
++  bool tryResetAGC() override;
+ 
+   virtual void setParams(float freq, float bw, uint8_t sf, uint8_t cr) = 0;
+   uint32_t getRngSeed();
+diff --git a/src/helpers/web/WebHealth.h b/src/helpers/web/WebHealth.h
+new file mode 100644
+index 0000000..03e8397
+--- /dev/null
++++ b/src/helpers/web/WebHealth.h
+@@ -0,0 +1,116 @@
++#pragma once
++
++#include "WebPanelServer.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++namespace WebHealth {
++
++constexpr size_t kJsonSize = 1024;
++constexpr size_t kReplySize = 256;
++
++// Accept the compact, flat numeric objects emitted by the stats commands.
++// In particular, do not splice a truncated reply or nan/inf into public JSON.
++inline bool numericStats(const char* p) {
++  if (*p++ != '{') return false;
++  for (;;) {
++    if (*p++ != '"') return false;
++    const size_t key = strspn(p, "abcdefghijklmnopqrstuvwxyz0123456789_");
++    if (!key) return false;
++    p += key;
++    if (*p++ != '"' || *p++ != ':') return false;
++    if (*p == '-') ++p;
++    const size_t digits = strspn(p, "0123456789");
++    if (!digits || (digits > 1 && *p == '0')) return false;
++    p += digits;
++    if (*p == '.') {
++      const size_t decimals = strspn(++p, "0123456789");
++      if (!decimals) return false;
++      p += decimals;
++    }
++    if (*p == '}') return p[1] == 0;
++    if (*p++ != ',') return false;
++  }
++}
++
++inline const char* matchWord(const char* p, const char* const* choices) {
++  for (; *choices; ++choices) {
++    const size_t len = strlen(*choices);
++    if (strncmp(p, *choices, len) == 0 && (p[len] == ' ' || p[len] == 0)) return *choices;
++  }
++  return "unknown";
++}
++
++inline const char* wifiState(const char* reply, int& rssi) {
++  rssi = 0;
++  // The unquoted network name can itself contain " status:" or " rssi:".
++  // Only the last status and fields following it belong to the network service.
++  const char* status = nullptr;
++  while ((reply = strstr(reply, " status:")) != nullptr) {
++    reply += 8;
++    status = reply;
++  }
++  if (!status) return "unknown";
++  static const char* const states[] = {"connected", "connecting", "disconnected", "backoff", "unconfigured", nullptr};
++  const char* state = matchWord(status, states);
++  const char* signal = strstr(status, " rssi:");
++  if (signal && strcmp(state, "connected") == 0) {
++    char* end;
++    const long value = strtol(signal + 6, &end, 10);
++    if (end != signal + 6 && (*end == '(' || *end == ' ' || *end == 0) && value >= -127 && value <= 0) {
++      rssi = static_cast<int>(value);
++    }
++  }
++  return state;
++}
++
++// A zero result means no response should be sent from this buffer.
++inline size_t formatJson(WebPanelCommandRunner& runner, const char* firmware, char* reply, char* out, size_t capacity) {
++  size_t used = 0;
++  const auto append = [&](const char* text) -> bool {
++    const size_t len = strlen(text);
++    if (len >= capacity - used) return false;
++    memcpy(out + used, text, len + 1);
++    used += len;
++    return true;
++  };
++  const auto query = [&](const char* command) {
++    memset(reply, 0, kReplySize);
++    runner.runWebCommand(command, reply, kReplySize);
++    reply[kReplySize - 1] = 0;
++  };
++
++  if (!append("{\"fw\":\"")) return 0;
++  for (const char* p = firmware; *p; ++p) {
++    char escaped[7] = {*p, 0};
++    if (*p == '\\' || *p == '"') {
++      escaped[0] = '\\';
++      escaped[1] = *p;
++    } else if (static_cast<unsigned char>(*p) < 0x20) {
++      snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned>(*p));
++    }
++    if (!append(escaped)) return 0;
++  }
++  if (!append("\"")) return 0;
++
++  static const struct { const char* key; const char* command; } fields[] = {
++    {",\"core\":", "stats-core"}, {",\"radio\":", "stats-radio"}, {",\"packets\":", "stats-packets"}
++  };
++  for (const auto& field : fields) {
++    query(field.command);
++    if (numericStats(reply) && (!append(field.key) || !append(reply))) return 0;
++  }
++
++  query("get wifi.status");
++  int rssi;
++  const char* state = wifiState(reply, rssi);
++  query("get lna.state");
++  static const char* const modes[] = {"on", "off", "bypass", "n/a", nullptr};
++  const char* lna = strncmp(reply, "> ", 2) == 0 ? matchWord(reply + 2, modes) : "unknown";
++  const int count = snprintf(out + used, capacity - used, ",\"wifi\":\"%s\",\"wifi_rssi\":%d,\"lna\":\"%s\"}",
++                             state, rssi, lna);
++  return count < 0 || static_cast<size_t>(count) >= capacity - used ? 0 : used + static_cast<size_t>(count);
++}
++
++}  // namespace WebHealth
+diff --git a/src/helpers/web/WebPanelServer.cpp b/src/helpers/web/WebPanelServer.cpp
+index 61f301e..268fb1e 100644
+--- a/src/helpers/web/WebPanelServer.cpp
++++ b/src/helpers/web/WebPanelServer.cpp
+@@ -1,4 +1,5 @@
+ #include "WebPanelServer.h"
++#include "WebPanelStartup.h"
+ 
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+ 
+@@ -10,6 +11,15 @@
+ #include "Update.h"
+ 
+ #include "../mqtt/generated/WebPanelCert.h"
++#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
++  #include "WebHealth.h"
++#endif
++
++#ifdef FIRMWARE_VERSION
++  #define WEB_PANEL_VERSION FIRMWARE_VERSION
++#else
++  #define WEB_PANEL_VERSION ""
++#endif
+ 
+ namespace {
+ 
+@@ -209,109 +219,14 @@ esp_err_t sendLegacyStatsBundle(httpd_req_t* req, WebPanelCommandRunner* runner,
+   return rc;
+ }
+ 
+-#if defined(WEB_PUBLIC_HEALTH)
+-// Ylgr: read-only health summary for external monitoring (any script in the LAN). Served without login over plain HTTP
+-// (port 80), so a poll costs no TLS handshake. Carries only the firmware version, the core/radio/packet counters and the
+-// Wi-Fi link state: no SSID, no IP, no settings, no commands. Compiled in only with -D WEB_PUBLIC_HEALTH=1.
+-// The whole answer is assembled first and sent with one httpd_resp_send(): sent in chunks it took ~30 small TCP writes,
+-// each waiting for an ACK on a slow Wi-Fi link (measured: 2 s median and 1 timeout in 20 polls, now ~0.1 s).
+-constexpr size_t kHealthJsonSize = 1024;
+-
+-bool healthAppend(char* out, size_t& n, const char* text) {
+-  const size_t len = strlen(text);
+-  if (n + len >= kHealthJsonSize) return false;
+-  memcpy(out + n, text, len);
+-  n += len;
+-  out[n] = 0;
+-  return true;
+-}
+-
++#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
++// One response with Content-Length. Chunked writes stalled on slow links.
+ esp_err_t sendHealthJson(httpd_req_t* req, WebPanelCommandRunner* runner, char* reply) {
+-  static const struct {
+-    const char* key;
+-    const char* command;
+-  } fields[] = {
+-      {"core", "stats-core"},
+-      {"radio", "stats-radio"},
+-      {"packets", "stats-packets"},
+-  };
+-
+-  char* out = allocScratchBuffer(kHealthJsonSize);
+-  if (out == nullptr) {
+-    return httpd_resp_send_500(req);
+-  }
+-  size_t n = 0;
+-  out[0] = 0;
+-
+-  // FIRMWARE_VERSION is a build constant; escape quotes and backslashes anyway
+-  char fw[64];
+-  size_t fi = 0;
+-  for (const char* p = FIRMWARE_VERSION; *p != 0 && fi < sizeof(fw) - 2; ++p) {
+-    if (*p == '"' || *p == 0x5C) fw[fi++] = 0x5C;   // 0x5C = backslash
+-    fw[fi++] = *p;
+-  }
+-  fw[fi] = 0;
+-  bool ok = healthAppend(out, n, "{\"fw\":\"") && healthAppend(out, n, fw) && healthAppend(out, n, "\"");
+-
+-  for (size_t i = 0; ok && i < (sizeof(fields) / sizeof(fields[0])); ++i) {
+-    memset(reply, 0, kWebReplyBufferSize);
+-    runner->runWebCommand(fields[i].command, reply, kWebReplyBufferSize);
+-    char* json = strchr(reply, '{');   // the stats replies are JSON objects; anything else is left out
+-    char* end = (json != nullptr) ? strrchr(json, '}') : nullptr;
+-    if (json == nullptr || end == nullptr) {
+-      continue;
+-    }
+-    end[1] = 0;
+-    char prefix[24];
+-    snprintf(prefix, sizeof(prefix), ",\"%s\":", fields[i].key);
+-    ok = healthAppend(out, n, prefix) && healthAppend(out, n, json);
+-  }
+-
+-  if (ok) {
+-    // "ssid:.. status:connected ip:.. rssi:-70(fair) ..": pass on the state word and the RSSI only
+-    memset(reply, 0, kWebReplyBufferSize);
+-    runner->runWebCommand("get wifi.status", reply, kWebReplyBufferSize);
+-    char state[16] = "unknown";
+-    const char* st = strstr(reply, "status:");
+-    if (st != nullptr) {
+-      st += 7;
+-      size_t k = 0;
+-      while (st[k] != 0 && st[k] != ' ' && k < sizeof(state) - 1) {
+-        const char c = st[k];
+-        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+-        state[k] = plain ? c : '_';
+-        ++k;
+-      }
+-      state[k] = 0;
+-    }
+-    const char* rs = strstr(reply, "rssi:");
+-    char tail[64];
+-    snprintf(tail, sizeof(tail), ",\"wifi\":\"%s\",\"wifi_rssi\":%d", state, rs != nullptr ? atoi(rs + 5) : 0);
+-    ok = healthAppend(out, n, tail);
+-  }
+-
+-  if (ok) {
+-    // real LNA state ("> on ..", "> bypass ..", "> off", "> n/a"): Auto-LNA can hold the amplifier in bypass while the pref says on
+-    memset(reply, 0, kWebReplyBufferSize);
+-    runner->runWebCommand("get lna.state", reply, kWebReplyBufferSize);
+-    char lna[12] = "unknown";
+-    if (reply[0] == '>' && reply[1] == ' ') {
+-      const char* p = &reply[2];
+-      size_t k = 0;
+-      while (p[k] != 0 && p[k] != ' ' && k < sizeof(lna) - 1) {
+-        const char c = p[k];
+-        lna[k] = ((c >= 'a' && c <= 'z') || c == '/') ? c : '_';
+-        ++k;
+-      }
+-      lna[k] = 0;
+-    }
+-    char tail[40];
+-    snprintf(tail, sizeof(tail), ",\"lna\":\"%s\"}", lna);
+-    ok = healthAppend(out, n, tail);
+-  }
+-
++  char* out = allocScratchBuffer(WebHealth::kJsonSize);
++  if (out == nullptr) return httpd_resp_send_500(req);
++  const size_t n = WebHealth::formatJson(*runner, WEB_PANEL_VERSION, reply, out, WebHealth::kJsonSize);
+   esp_err_t rc;
+-  if (ok) {
++  if (n != 0) {
+     httpd_resp_set_type(req, "application/json; charset=utf-8");
+     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+     rc = httpd_resp_send(req, out, n);   // one write with Content-Length, no chunked encoding
+@@ -705,7 +620,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+           <span style="font-size:20px;font-weight:700;letter-spacing:.02em;">Ylgr</span>
+           <span style="padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;background:rgba(47,143,78,.16);color:var(--accent);">by RudyWolf</span>
+         </div>
+-        <span id="brandMeta" style="font-size:12px;color:var(--text-muted);letter-spacing:.04em;">Hub v7.3.3 &middot; Heltec V4.3 PA</span>
++        <span id="brandMeta" style="font-size:12px;color:var(--text-muted);letter-spacing:.04em;">Hub <span id="hubVersion">)HTML" WEB_PANEL_VERSION R"HTML(</span> &middot; Heltec V4.3 PA</span>
+       </div>
+       <h2>Actions</h2>
+       <div class="actions-bar">
+@@ -1129,6 +1044,10 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+     const RADIO_PRESETS_URL = "https://api.vbart.ru/meshcore-firmware/v1/conf.json";
+     const isStatsPage = window.location.pathname === "/stats";
+     const PANEL_TITLE_KEY = "repeater-panel-title";
++    const versionEl = document.getElementById("hubVersion");
++    const hubVersion = versionEl.textContent.replace(/^Ylgr /, "").replace(/ by RudyWolf$/, "");
++    versionEl.textContent = hubVersion;
++    const versionSuffix = hubVersion ? " · " + hubVersion : "";
+     let token = sessionStorage.getItem("repeater-token") || "";
+     let commandQueue = Promise.resolve();
+     let radioPresetEntries = [];
+@@ -1145,7 +1064,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+       const nextTitle = trimmedName ? (trimmedName + " · Ylgr") : fallbackTitle;
+       document.title = nextTitle;
+       const metaEl = document.getElementById("brandMeta");
+-      if (metaEl && trimmedName) metaEl.textContent = trimmedName + " · v7.3.3";
++      if (metaEl && trimmedName) metaEl.textContent = trimmedName + versionSuffix;
+       if (trimmedName) {
+         localStorage.setItem(PANEL_TITLE_KEY, trimmedName);
+       } else {
+@@ -1157,7 +1076,7 @@ const char kWebPanelAppHtml[] PROGMEM = R"HTML(
+       if (cachedTitle && cachedTitle.trim()) {
+         document.title = cachedTitle.trim() + " · Ylgr";
+         const metaEl = document.getElementById("brandMeta");
+-        if (metaEl) metaEl.textContent = cachedTitle.trim() + " · v7.3.3";
++        if (metaEl) metaEl.textContent = cachedTitle.trim() + versionSuffix;
+       }
+     }
+     function redirectToLogin() {
+@@ -2964,22 +2883,27 @@ bool WebPanelServer::start() {
+     return false;
+   }
+ 
+-  httpd_uri_t index_uri = {.uri = "/", .method = HTTP_GET, .handler = &WebPanelServer::handleIndex, .user_ctx = &_route_context};
+-  httpd_uri_t app_uri = {.uri = "/app", .method = HTTP_GET, .handler = &WebPanelServer::handleApp, .user_ctx = &_route_context};
+-  httpd_uri_t stats_page_uri = {.uri = "/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStatsPage, .user_ctx = &_route_context};
+-  httpd_uri_t login_uri = {.uri = "/login", .method = HTTP_POST, .handler = &WebPanelServer::handleLogin, .user_ctx = &_route_context};
+-  httpd_uri_t command_uri = {.uri = "/api/command", .method = HTTP_POST, .handler = &WebPanelServer::handleCommand, .user_ctx = &_route_context};
+-  httpd_uri_t stats_uri = {.uri = "/api/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStats, .user_ctx = &_route_context};
+-  httpd_uri_t update = {.uri = "/update", .method = HTTP_GET, .handler = &WebPanelServer::handleOtaRedirect, .user_ctx = &_route_context};
+-  httpd_uri_t ota_uri = { .uri = "/api/ota", .method = HTTP_POST, .handler = &WebPanelServer::handleOtaUpload, .user_ctx = &_route_context };
+-  httpd_register_uri_handler(_server, &index_uri);
+-  httpd_register_uri_handler(_server, &app_uri);
+-  httpd_register_uri_handler(_server, &stats_page_uri);
+-  httpd_register_uri_handler(_server, &login_uri);
+-  httpd_register_uri_handler(_server, &command_uri);
+-  httpd_register_uri_handler(_server, &stats_uri);
+-  httpd_register_uri_handler(_server, &update);
+-  httpd_register_uri_handler(_server, &ota_uri);
++  const httpd_uri_t routes[] = {
++    {.uri = "/", .method = HTTP_GET, .handler = &WebPanelServer::handleIndex, .user_ctx = &_route_context},
++    {.uri = "/app", .method = HTTP_GET, .handler = &WebPanelServer::handleApp, .user_ctx = &_route_context},
++    {.uri = "/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStatsPage, .user_ctx = &_route_context},
++    {.uri = "/login", .method = HTTP_POST, .handler = &WebPanelServer::handleLogin, .user_ctx = &_route_context},
++    {.uri = "/api/command", .method = HTTP_POST, .handler = &WebPanelServer::handleCommand, .user_ctx = &_route_context},
++    {.uri = "/api/stats", .method = HTTP_GET, .handler = &WebPanelServer::handleStats, .user_ctx = &_route_context},
++    {.uri = "/update", .method = HTTP_GET, .handler = &WebPanelServer::handleOtaRedirect, .user_ctx = &_route_context},
++    {.uri = "/api/ota", .method = HTTP_POST, .handler = &WebPanelServer::handleOtaUpload, .user_ctx = &_route_context},
++  };
++  if (!WebPanelStartup::registerHttps(*this, routes, [this](const httpd_uri_t& route) {
++        return httpd_register_uri_handler(_server, &route) == ESP_OK;
++      })) return false;
++
++  WEB_PANEL_LOG("server started on https://%s/", WiFi.localIP().toString().c_str());
++  return true;
++}
++
++bool WebPanelServer::startRedirectServer() {
++  if (_server == nullptr) return false;
++  if (_redirect_server != nullptr) return true;
+ 
+   httpd_config_t redirect_config = HTTPD_DEFAULT_CONFIG();
+   redirect_config.server_port = 80;
+@@ -2987,7 +2911,7 @@ bool WebPanelServer::start() {
+   // The redirect listener needs its own control port or startup will fail.
+   redirect_config.ctrl_port = 32769;
+   redirect_config.max_open_sockets = 2;
+-#if defined(WEB_PUBLIC_HEALTH)
++#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
+   redirect_config.max_uri_handlers = 2;
+ #else
+   redirect_config.max_uri_handlers = 1;
+@@ -3002,20 +2926,22 @@ bool WebPanelServer::start() {
+   redirect_config.core_id = 0;
+   redirect_config.uri_match_fn = httpd_uri_match_wildcard;
+ 
+-  rc = httpd_start(&_redirect_server, &redirect_config);
+-  if (rc == ESP_OK) {
+-#if defined(WEB_PUBLIC_HEALTH)
+-    httpd_uri_t health_uri = {.uri = "/api/health", .method = HTTP_GET, .handler = &WebPanelServer::handleHealth, .user_ctx = &_route_context};
+-    httpd_register_uri_handler(_redirect_server, &health_uri);   // must be registered before the catch-all redirect
+-#endif
+-    httpd_uri_t redirect_uri = {.uri = "/*", .method = HTTP_GET, .handler = &WebPanelServer::handleHttpRedirect, .user_ctx = &_route_context};
+-    httpd_register_uri_handler(_redirect_server, &redirect_uri);
+-  } else {
++  esp_err_t rc = httpd_start(&_redirect_server, &redirect_config);
++  if (rc != ESP_OK) {
+     _redirect_server = nullptr;
+     WEB_PANEL_LOG("redirect server start failed rc=0x%x", static_cast<unsigned>(rc));
++    return false;
++  }
++#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
++  // The exact route must precede the catch-all redirect.
++  httpd_uri_t health_uri = {.uri = "/api/health", .method = HTTP_GET, .handler = &WebPanelServer::handleHealth, .user_ctx = &_route_context};
++  rc = httpd_register_uri_handler(_redirect_server, &health_uri);
++#endif
++  httpd_uri_t redirect_uri = {.uri = "/*", .method = HTTP_GET, .handler = &WebPanelServer::handleHttpRedirect, .user_ctx = &_route_context};
++  if (rc != ESP_OK || httpd_register_uri_handler(_redirect_server, &redirect_uri) != ESP_OK) {
++    stopRedirectServer();
++    return false;
+   }
+-
+-  WEB_PANEL_LOG("server started on https://%s/", WiFi.localIP().toString().c_str());
+   return true;
+ }
+ 
+@@ -3072,13 +2998,13 @@ esp_err_t WebPanelServer::handleIndex(httpd_req_t* req) {
+   return sendProgmem(req, kWebPanelLoginHtml);
+ }
+ 
+-#if defined(WEB_PUBLIC_HEALTH)
++#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
+ esp_err_t WebPanelServer::handleHealth(httpd_req_t* req) {
+   auto* ctx = static_cast<RouteContext*>(req->user_ctx);
+   if (ctx == nullptr || ctx->self == nullptr || ctx->self->_runner == nullptr) {
+     return httpd_resp_send_500(req);
+   }
+-  char* reply = allocScratchBuffer(kWebReplyBufferSize);
++  char* reply = allocScratchBuffer(WebHealth::kReplySize);
+   if (reply == nullptr) {
+     return httpd_resp_send_500(req);
+   }
+@@ -3324,23 +3250,10 @@ esp_err_t WebPanelServer::handleStats(httpd_req_t* req) {
+ }
+ 
+ bool WebPanelServer::readRequestBody(httpd_req_t* req, char* buffer, size_t buffer_size) const {
+-  if (req == nullptr || buffer == nullptr || buffer_size == 0 || req->content_len <= 0 ||
+-      req->content_len >= static_cast<int>(buffer_size)) {
+-    return false;
+-  }
+-
+-  int remaining = req->content_len;
+-  int offset = 0;
+-  while (remaining > 0) {
+-    int read = httpd_req_recv(req, &buffer[offset], remaining);
+-    if (read <= 0) {
+-      return false;
+-    }
+-    offset += read;
+-    remaining -= read;
+-  }
+-  buffer[offset] = 0;
+-  return true;
++  if (!req) return false;
++  return WebPanelText::readBody(buffer, buffer_size, req->content_len, [req](char* dst, size_t len) {
++    return httpd_req_recv(req, dst, len);
++  });
+ }
+ 
+ void WebPanelServer::refreshToken() {
+diff --git a/src/helpers/web/WebPanelServer.h b/src/helpers/web/WebPanelServer.h
+index e1f5d17..5d802d8 100644
+--- a/src/helpers/web/WebPanelServer.h
++++ b/src/helpers/web/WebPanelServer.h
+@@ -1,6 +1,26 @@
+ #pragma once
+ 
+ #include <stddef.h>
++#include <string.h>
++
++namespace WebPanelText {
++
++// Only for the login and command bodies consumed as C strings. Read the
++// entire body before rejecting embedded NULs, even across receive boundaries.
++template <typename Receive>
++bool readBody(char* buffer, size_t capacity, size_t length, Receive receive) {
++  if (!buffer || length == 0 || length >= capacity) return false;
++  size_t offset = 0;
++  while (offset < length) {
++    const int count = receive(buffer + offset, length - offset);
++    if (count <= 0 || static_cast<size_t>(count) > length - offset) return false;
++    offset += static_cast<size_t>(count);
++  }
++  buffer[length] = 0;
++  return memchr(buffer, 0, length) == nullptr;
++}
++
++}  // namespace WebPanelText
+ 
+ #if defined(ESP_PLATFORM)
+   #include <WiFi.h>
+@@ -40,6 +60,10 @@ public:
+ 
+   void setCommandRunner(WebPanelCommandRunner* runner);
+   bool start();
++#if defined(ESP_PLATFORM) && WITH_WEB_PANEL
++  bool startRedirectServer();
++  bool isRedirectRunning() const { return _redirect_server != nullptr; }
++#endif
+   void stop();
+   void stopRedirectServer();
+   bool isRunning() const;
+@@ -69,7 +93,7 @@ private:
+   static esp_err_t handleLogin(httpd_req_t* req);
+   static esp_err_t handleCommand(httpd_req_t* req);
+   static esp_err_t handleStats(httpd_req_t* req);
+-#if defined(WEB_PUBLIC_HEALTH)
++#if defined(WEB_PUBLIC_HEALTH) && WEB_PUBLIC_HEALTH
+   static esp_err_t handleHealth(httpd_req_t* req);
+ #endif
+   static esp_err_t handleOtaRedirect(httpd_req_t* req);
+diff --git a/src/helpers/web/WebPanelStartup.h b/src/helpers/web/WebPanelStartup.h
+new file mode 100644
+index 0000000..04865c6
+--- /dev/null
++++ b/src/helpers/web/WebPanelStartup.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++// Keep HTTPS available when the HTTP redirect/health listener needs a retry.
++class WebPanelStartup {
++  bool retry_pending = false;
++  uint32_t failed_at = 0;
++
++public:
++  // A live listener with a missing handler (notably /login) is not ready.
++  template <typename Panel, typename Route, size_t N, typename Register>
++  static bool registerHttps(Panel& panel, const Route (&routes)[N], Register bindRoute) {
++    for (const auto& route : routes) {
++      if (!bindRoute(route)) {
++        panel.stop();
++        return false;
++      }
++    }
++    return true;
++  }
++
++  template <typename Panel>
++  void update(Panel& panel, bool enabled, bool suspended, uint32_t now) {
++    if (!enabled) {
++      panel.stop();
++      retry_pending = false;
++      return;
++    }
++    if (suspended || (retry_pending && now - failed_at < 5000U)) return;
++    if (panel.isRunning() && panel.isRedirectRunning()) return;
++
++    const bool https_ready = panel.isRunning() || panel.start();
++    retry_pending = !https_ready || !panel.startRedirectServer();
++    if (retry_pending) failed_at = now;
++  }
++};
+diff --git a/src/helpers/web/WebService.cpp b/src/helpers/web/WebService.cpp
+index 2975fd0..1b94976 100644
+--- a/src/helpers/web/WebService.cpp
++++ b/src/helpers/web/WebService.cpp
+@@ -91,16 +91,7 @@ void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
+ 
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+ void WebService::ensureWebServer() {
+-  if (_runner == nullptr || _prefs.web_enabled == 0 || _network == nullptr || !_network->isWifiConnected()) {
+-    _panel.stop();
+-    return;
+-  }
+-  if (_suspended_for_ota) {
+-    return;
+-  }
+-  if (_panel.isRunning()) {
+-    return;
+-  }
+-  _panel.start();
++  const bool enabled = _runner != nullptr && _prefs.web_enabled != 0 && _network != nullptr && _network->isWifiConnected();
++  _startup.update(_panel, enabled, _suspended_for_ota, millis());
+ }
+ #endif
+diff --git a/src/helpers/web/WebService.h b/src/helpers/web/WebService.h
+index a875f16..3f436d3 100644
+--- a/src/helpers/web/WebService.h
++++ b/src/helpers/web/WebService.h
+@@ -5,6 +5,7 @@
+ #include <helpers/NetworkStateProvider.h>
+ 
+ #include "WebPanelServer.h"
++#include "WebPanelStartup.h"
+ #include "WebPrefs.h"
+ 
+ class WebService {
+@@ -32,6 +33,7 @@ public:
+ private:
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+   void ensureWebServer();
++  WebPanelStartup _startup;
+ #endif
+   bool savePrefs();
+ 
+diff --git a/variants/eastmesh_mqtt/platformio.ini b/variants/eastmesh_mqtt/platformio.ini
+index a0c9487..88ab9f4 100644
+--- a/variants/eastmesh_mqtt/platformio.ini
++++ b/variants/eastmesh_mqtt/platformio.ini
+@@ -250,8 +250,8 @@ build_flags =
+   -D MQTT_DEFAULT_IATA='"UNSET"'
+   -D CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=1
+   -D ARDUINO_USB_CDC_ON_BOOT=1
+-  -D FIRMWARE_VERSION='"Ylgr v7.3.3 by RudyWolf"'
+-  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.3"'
++  -D FIRMWARE_VERSION='"Ylgr v7.3.4 by RudyWolf"'
++  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.4"'
+ build_src_filter = ${heltec_v4_oled.build_src_filter}
+   +<helpers/mqtt/*.cpp>
+   +<helpers/web/*.cpp>

@@ -43,6 +43,7 @@
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/RegionMap.h>
 #include "RateLimiter.h"
+#include "YlgrRepeater.h"
 
 #ifdef WITH_BRIDGE
 extern AbstractBridge* bridge;
@@ -133,21 +134,16 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
   unsigned long next_battery_sample_ms;
   unsigned long next_history_sample_ms;
   unsigned long next_local_advert, next_flood_advert;
-  uint32_t _last_rx_count;
-  unsigned long _last_rx_activity_ms;
-  unsigned long _next_health_check_ms;
-  uint8_t _lna_high_nf_ticks;
-  bool _auto_lna_bypassed;
-  bool _agc_reset_pending;   // Auto-LNA switched the front end: reset AGC once the TX queue is empty
-  unsigned long _lna_bypass_until_ms;
-  char _alert_retry_text[116];        // last admin alert: repeated once in case the first copy was lost on air
-  uint32_t _alert_retry_ts;
-  unsigned long _alert_retry_at_ms;   // 0 = nothing pending
+  uint32_t _next_health_check_ms;
+  ylgr::RadioTasks _radioTasks;
+  bool settingsPending() const override { return _radioTasks.settingsPending(millis()); }
+  ylgr::AutoLna _lna;
+  ylgr::Alerts _alerts;
+  ylgr::WifiAlarm _wifiAlarm;
   uint8_t _low_heap_mins;
-  unsigned long _wifi_offline_since_ms;
   bool _boot_alert_sent;
-  unsigned long _last_wifi_alert_ms;
-  unsigned long _last_lna_alert_ms;
+  bool _lnaAlertSent = false;
+  uint32_t _last_lna_alert_ms;
   bool _logging;
   bool _archive_neighbours_dirty;
   bool _battery_sample_valid;
@@ -173,7 +169,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
   NeighbourInfo neighbours[MAX_NEIGHBOURS];
 #endif
   CayenneLPP telemetry;
-  unsigned long set_radio_at, revert_radio_at;
   float pending_freq;
   float pending_bw;
   uint8_t pending_sf;
@@ -228,7 +223,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
   File openAppend(const char* fname);
   bool isLooped(const mesh::Packet* packet, const uint8_t max_counters[]);
   bool isVipAdminPacket(const mesh::Packet* packet) const;
-  void sendAdminAlert(const char* text);
+  void sendAdminAlert(ylgr::AlertKind kind, const char* text);
   void sendAdminAlertPackets(const char* text, uint32_t ts, bool force_flood = false);
 
 protected:
