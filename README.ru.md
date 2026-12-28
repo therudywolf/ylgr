@@ -2,9 +2,7 @@
 
 [English](README.md) · **Русский**
 
-<p align="center">
-  <img src="docs/readme/cover.ru.png" width="720" alt="Ylgr · пейджер и ретранслятор в сети MeshCore">
-</p>
+[Пейджер v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Репитер v7.3.6 · исходники](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.6)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)

@@ -5,7 +5,7 @@
 <a name="english"></a>
 ## English
 
-Report security issues privately, not in a public issue: a GitHub security advisory for this repository, or e-mail itsrudywolf@gmail.com, or Telegram t.me/rudy_wolf. Say what and where (firmware, version, file) and how to reproduce. Do not attach flash dumps, `prefs` files, keys, passwords or personal data.
+Use a [private GitHub security advisory](https://github.com/therudywolf/ylgr/security/advisories/new) to report a security issue. Include the affected firmware, version, file and steps to reproduce. Do not attach flash dumps, settings files, keys, passwords or personal data.
 
 Only the latest release and the latest commit on `main` get fixes.
 
@@ -39,7 +39,7 @@ Never run a board with its radio on and no 868 MHz antenna: the reflected power 
 <a name="русский"></a>
 ## Русский
 
-О проблемах безопасности пишите лично, не в открытый issue: security advisory этого репозитория, почта itsrudywolf@gmail.com или Telegram t.me/rudy_wolf. Укажите что и где (прошивка, версия, файл) и как воспроизвести. Не прикладывайте дампы флеша, файлы `prefs`, ключи, пароли и личные данные.
+Сообщайте о проблемах безопасности через [закрытое обращение на GitHub](https://github.com/therudywolf/ylgr/security/advisories/new). Укажите прошивку, версию, файл и шаги для воспроизведения. Не прикладывайте дампы, файлы настроек, ключи, пароли и личные данные.
 
 Исправления выходят только для последнего выпуска и последнего коммита в `main`.
 

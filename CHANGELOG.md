@@ -10,14 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Heltec V4.2 pagers with the GC1109 can switch between Eco, Normal and Turbo. Hold the PA row in the menu to cycle through them. The home screen shows the saved mode. Previous Eco and Turbo selections keep their numeric values.
 - Normal boosts only the selected outgoing text or command on retry or on a recently weak link. SOS can temporarily override all three modes without changing the saved selection.
-- The [MOW profile](docs/integrations/meshcoretel_mow.json) provides the matching receive settings for Vitnir SDR.
+- The [MOW profile](https://github.com/therudywolf/ylgr/blob/pager-v9.0.2/docs/integrations/meshcoretel_mow.json) provides the matching receive settings for Vitnir SDR.
 
 ### Fixed
 
 - A queued retry can no longer boost an unrelated packet. Failed sends, timeouts and reused packet slots cannot leak a boost request.
 - Reject invalid TX power and report failures when applying or saving changes. Preserve the previous settings file if a write fails.
 
-2026-12-28 10:45 MSK | Pager PA modes and queue, OLED preview, demo and host tests | Previous source revision 27cc709 and pager-v9.0.1 | Check the selected mode and driver status after startup.
+The public build has no preset repeater. On a device with saved preferences, the existing choice is retained.
 
 ## Hub v7.3.6 — 2026-12-28 (source only)
 
@@ -27,7 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - TX telemetry reports elapsed transmit time without copying signal measurements from a previous reception. A direct packet with no hops left keeps its direct route.
 - The MQTT TX switch accepts only `on` or `off`. A failed save returns an error and leaves the running setting unchanged. Writes use a verified temporary file and a recovery copy. TX publication still defaults to off.
 
-2026-12-28 09:00 MSK | Hub TX diagnostics, MQTT and host regression tests | Repeater series, bench and reference | Previous source revision a790f05 | Check TX state, retained settings and observer data after restart.
+The hub release contains source only. Each installation builds its own firmware with a unique TLS key for the web panel.
 
 ## Pager v9.0.1 — 2026-12-28
 

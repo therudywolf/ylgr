@@ -2,15 +2,13 @@
 
 **English** · [Русский](README.ru.md)
 
-<p align="center">
-  <img src="docs/readme/cover.en.png" width="720" alt="Ylgr · a pager and a repeater on the MeshCore network">
-</p>
+[Pager v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Hub v7.3.6 · source](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.6)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.2 adds Eco, Normal and Turbo controls on Heltec V4.2. The latest tagged [pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.6 adds TX power diagnostics and more reliable MQTT settings. The hub is available as source only. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
+[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.2 adds Eco, Normal and Turbo controls on Heltec V4.2. The previous [pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.6 adds TX power diagnostics and more reliable MQTT settings. The hub is available as source only. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
 
 *Ylgr* is Old Norse for "she-wolf". The project was called MeshWolf before.
 
