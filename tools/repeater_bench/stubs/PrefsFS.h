@@ -36,11 +36,14 @@ struct PrefsFS {
   struct Handle {
     PrefsFS* fs;
     std::string* data;
+    size_t cursor = 0;
     explicit operator bool() const { return data != nullptr; }
     size_t size() const { return data->size(); }
     size_t read(uint8_t* out, size_t count) {
+      if (count > data->size() - cursor) count = data->size() - cursor;
       if (fs->fault == ShortRead && count) --count;
-      std::memcpy(out, data->data(), count);
+      std::memcpy(out, data->data() + cursor, count);
+      cursor += count;
       return count;
     }
     size_t write(const uint8_t* in, size_t count) {

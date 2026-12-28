@@ -139,6 +139,12 @@ void BaseChatMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, 
     }
   }
 
+  // A relayed advert measures the last hop. An imported advert has no
+  // radio measurement. Neither tells us the direct link to its origin.
+  if (packet != _pendingLoopback && packet->getPathHashCount() == 0) {
+    recordContactSnr(id.pub_key, packet->getSNR());
+  }
+
   // save a copy of raw advert packet (to support "Share..." function)
   int plen;
   {
@@ -481,6 +487,7 @@ mesh::Packet* BaseChatMesh::composeMsgPacket(const ContactInfo& recipient, uint3
 int  BaseChatMesh::sendMessage(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, const char* text, uint32_t& expected_ack, uint32_t& est_timeout) {
   mesh::Packet* pkt = composeMsgPacket(recipient, timestamp, attempt, text, expected_ack);
   if (pkt == NULL) return MSG_SEND_FAILED;
+  pkt->tx_boost = attempt > 0 || shouldAutoBoostFor(recipient.id.pub_key);
   if (!canTrackAck(expected_ack)) {
     releasePacket(pkt);
     return MSG_SEND_FAILED;
@@ -512,6 +519,7 @@ int  BaseChatMesh::sendCommandData(const ContactInfo& recipient, uint32_t timest
 
   auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, recipient.id, recipient.getSharedSecret(self_id), temp, 5 + text_len);
   if (pkt == NULL) return MSG_SEND_FAILED;
+  pkt->tx_boost = attempt > 0 || shouldAutoBoostFor(recipient.id.pub_key);
 
   uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
   int rc;

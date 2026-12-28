@@ -490,9 +490,10 @@ void loop() {
   if (startup_report < 2 && uptime >= (startup_report ? 30000UL : 6000UL)) {
     ++startup_report;
     if (uptime < 60000UL && board.isExternalPowered() && Serial) {
-      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u\n", FIRMWARE_VERSION,
+      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u pa=%u sx=%d power_rc=%d\n", FIRMWARE_VERSION,
                     (unsigned long)(uptime / 1000UL), (unsigned)ui_task.hasDisplay(),
-                    (unsigned)ui_task.isBluetoothEnabled());
+                    (unsigned)ui_task.isBluetoothEnabled(), (unsigned)board.txPaMode(),
+                    (int)the_mesh.getNodePrefs()->tx_power_dbm, (int)the_mesh.txPowerResult());
     }
   }
 #endif

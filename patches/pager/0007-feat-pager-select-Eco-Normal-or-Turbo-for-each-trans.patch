@@ -1,0 +1,892 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:02:00 +0300
+Subject: [PATCH] feat(pager): select Eco, Normal or Turbo for each
+ transmission in v9.0.2
+
+---
+ examples/companion_radio/DataStore.cpp     | 36 ++++++++-
+ examples/companion_radio/MyMesh.cpp        | 94 ++++++++++++++++------
+ examples/companion_radio/MyMesh.h          | 18 ++++-
+ examples/companion_radio/NodePrefs.h       |  2 +-
+ examples/companion_radio/YlgrSettings.h    | 51 ++++++++++++
+ examples/companion_radio/YlgrSos.h         |  1 +
+ examples/companion_radio/main.cpp          |  5 +-
+ examples/companion_radio/ui-new/CyberUI.h  | 44 ++++++++--
+ examples/companion_radio/ui-new/UITask.cpp | 25 +++---
+ src/Dispatcher.cpp                         |  1 +
+ src/Dispatcher.h                           |  2 +
+ src/Packet.cpp                             |  1 +
+ src/Packet.h                               |  1 +
+ src/helpers/BaseChatMesh.cpp               |  8 ++
+ src/helpers/BaseChatMesh.h                 |  2 +
+ src/helpers/StaticPoolPacketManager.cpp    |  4 +-
+ src/helpers/YlgrPa.h                       | 38 +++++++++
+ src/helpers/YlgrPower.h                    | 34 ++++++++
+ src/helpers/radiolib/RadioLibWrappers.cpp  |  4 +-
+ src/helpers/radiolib/RadioLibWrappers.h    |  2 +-
+ variants/heltec_v4/HeltecV4Board.cpp       | 29 ++++---
+ variants/heltec_v4/HeltecV4Board.h         |  4 +-
+ variants/heltec_v4/platformio.ini          |  2 +-
+ 23 files changed, 337 insertions(+), 71 deletions(-)
+ create mode 100644 examples/companion_radio/YlgrSettings.h
+ create mode 100644 src/helpers/YlgrPa.h
+ create mode 100644 src/helpers/YlgrPower.h
+
+diff --git a/examples/companion_radio/DataStore.cpp b/examples/companion_radio/DataStore.cpp
+index 06c56a7a..45e7d3eb 100644
+--- a/examples/companion_radio/DataStore.cpp
++++ b/examples/companion_radio/DataStore.cpp
+@@ -1,6 +1,28 @@
+ #include <Arduino.h>
+ #include "DataStore.h"
+ 
++#if defined(ESP32) && defined(HELTEC_LORA_V4)
++#include <StreamString.h>
++#include "YlgrSettings.h"
++
++namespace {
++class PrefsStream : public StreamString {
++public:
++  bool complete = true;
++  size_t write(uint8_t b) override {
++    size_t n = StreamString::write(b);
++    if (n != 1) complete = false;
++    return n;
++  }
++  size_t write(const uint8_t* bytes, size_t count) override {
++    size_t n = StreamString::write(bytes, count);
++    if (n != count) complete = false;
++    return n;
++  }
++};
++}
++#endif
++
+ #if defined(EXTRAFS) || defined(QSPIFLASH)
+   #define MAX_BLOBRECS 100
+ #else
+@@ -190,8 +212,12 @@ bool DataStore::saveMainIdentity(const mesh::LocalIdentity &identity) {
+ }
+ 
+ void DataStore::loadPrefs(NodePrefs& prefs) {
+-  if (_fs->exists("/prefs.json")) {
+-    File file = openRead(_fs, "/prefs.json");
++  const char* settingsPath = "/prefs.json";
++#if defined(ESP32) && defined(HELTEC_LORA_V4)
++  settingsPath = ylgr::settings::recover(*_fs);
++#endif
++  if (_fs->exists(settingsPath)) {
++    File file = openRead(_fs, settingsPath);
+     if (file) {
+       prefs.loadSerial(file);   // new Serial prefs
+       file.close();
+@@ -247,6 +273,11 @@ void DataStore::loadPrefsInt(const char *filename, NodePrefs& _prefs) {
+ }
+ 
+ bool DataStore::savePrefs(NodePrefs& _prefs) {
++#if defined(ESP32) && defined(HELTEC_LORA_V4)
++  PrefsStream stream;
++  if (!_prefs.saveSerial(stream) || !stream.complete) return false;
++  return ylgr::settings::replace(*_fs, reinterpret_cast<const uint8_t*>(stream.c_str()), stream.length());
++#else
+   File file = openWrite(_fs, "/prefs.json");
+   if (file) {
+     bool success = _prefs.saveSerial(file);
+@@ -254,6 +285,7 @@ bool DataStore::savePrefs(NodePrefs& _prefs) {
+     return success;
+   }
+   return false;
++#endif
+ }
+ 
+ void DataStore::loadContacts(DataStoreHost* host) {
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index 2b878896..c0648550 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -1,4 +1,6 @@
+ #include "MyMesh.h"
++#include <helpers/YlgrPa.h>
++#include <helpers/YlgrPower.h>
+ 
+ #include <Arduino.h> // needed for PlatformIO
+ #ifdef ENABLE_WIFI_INTERFACE
+@@ -394,7 +396,6 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
+   }
+ 
+   if (_listener) _listener->onDiscoveredContact(contact, is_new, path_len, path);
+-  recordContactSnr(contact.id.pub_key, _radio->getLastSNR());
+ 
+   // Coalesce passive background advert timestamp updates to 5 min (without resetting an already-running timer)
+   // so busy mesh traffic doesn't rewrite 50 KB /contacts3 hundreds of times per hour and kill SPIFFS!
+@@ -1017,7 +1018,12 @@ void MyMesh::begin() {
+   _store->loadChannels(this);
+ 
+   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++#ifdef HELTEC_LORA_V4
++  _prefs.radio_fem_txgain = ylgr::normalizedPa(_prefs.radio_fem_txgain);
++  _tx_power_result = radio_driver.setTxPower(_prefs.tx_power_dbm);
++#else
+   radio_driver.setTxPower(_prefs.tx_power_dbm);
++#endif
+   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
+ 
+   board.attachDynamicPrefs(_prefs.getCustom());
+@@ -1167,11 +1173,6 @@ void MyMesh::handleCmdFrame(size_t len) {
+         expected_ack = 0; // no Ack expected
+       } else {
+         result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
+-        #ifdef HELTEC_LORA_V4
+-        if (result != MSG_SEND_FAILED && (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key))) {
+-          board.setTempTxBoost(true);
+-        }
+-        #endif
+       }
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+@@ -1476,13 +1477,17 @@ void MyMesh::handleCmdFrame(size_t len) {
+       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+     }
+   } else if (cmd_frame[0] == CMD_SET_RADIO_TX_POWER) {
+-    int8_t power = (int8_t)cmd_frame[1];
++    const int8_t power = len == 2 ? static_cast<int8_t>(cmd_frame[1]) : -128;
+     if (power < -9 || power > MAX_LORA_TX_POWER) {
+       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+     } else {
++#ifdef HELTEC_LORA_V4
++      if (!applyTxDrive(power)) { writeErrFrame(ERR_CODE_BAD_STATE); return; }
++#else
+       _prefs.tx_power_dbm = power;
+       savePrefs();
+       radio_driver.setTxPower(_prefs.tx_power_dbm);
++#endif
+       writeOKFrame();
+     }
+   } else if (cmd_frame[0] == CMD_SET_TUNING_PARAMS) {
+@@ -2101,6 +2106,44 @@ void MyMesh::enterCLIRescue() {
+   Serial.println("========= CLI Rescue =========");
+ }
+ 
++#ifdef HELTEC_LORA_V4
++void MyMesh::prepareTx(const mesh::Packet& packet) {
++  // Select gain after the queue chooses the frame. Never apply a retry
++  // boost to an unrelated ACK, advert or higher-priority packet.
++  board.setTempTxBoost(ylgr::paEnabled(_prefs.radio_fem_txgain, packet.tx_boost,
++                                       _sos.boostActive(_ms->getMillis())));
++}
++
++bool MyMesh::applyTxDrive(int8_t dbm) {
++  if (txInProgress() || dbm < -9 || dbm > MAX_LORA_TX_POWER) return false;
++  _tx_power_result = radio_driver.setTxPower(dbm);
++  if (_tx_power_result != 0) return false;
++  if (_prefs.tx_power_dbm != dbm) {
++    const int8_t previous = _prefs.tx_power_dbm;
++    _prefs.tx_power_dbm = dbm;
++    if (!savePrefs()) {
++      _prefs.tx_power_dbm = previous;
++      _tx_power_result = radio_driver.setTxPower(previous);
++      return false;
++    }
++  }
++  return true;
++}
++#endif
++
++bool MyMesh::setPagerPa(const char* command, uint32_t sender, char* reply) {
++  const uint8_t previous = _prefs.radio_fem_txgain;
++  if (!board.handleCommand(command, sender, reply)) return false;
++  if (!strncmp(reply, "OK", 2) && previous != _prefs.radio_fem_txgain && !savePrefs()) {
++    const char* undo = previous == 2 ? "set radio.fem.txgain normal" :
++                       previous == 1 ? "set radio.fem.txgain on" : "set radio.fem.txgain off";
++    char ignored[64] = {};
++    board.handleCommand(undo, sender, ignored);
++    strcpy(reply, "Error: PA not saved");
++  }
++  return true;
++}
++
+ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char* reply) {
+   while (*command == ' ') command++; // skip leading spaces
+ 
+@@ -2111,6 +2154,22 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
+     command += 3;
+   }
+ 
++#ifdef HELTEC_LORA_V4
++  if (!strncmp(command, "set radio.fem.txgain ", 21)) return setPagerPa(command, sender_timestamp, reply);
++  if (!strncmp(command, "get tx", 6) && (command[6] == 0 || command[6] == ' ')) {
++    sprintf(reply, "> %d", (int)_prefs.tx_power_dbm);
++    return true;
++  }
++  if (!strncmp(command, "set tx ", 7)) {
++    int8_t dbm = 0;
++    if (!YlgrPower::parse(command + 7, dbm) || dbm > MAX_LORA_TX_POWER) {
++      strcpy(reply, "Error: invalid TX power");
++    } else {
++      strcpy(reply, applyTxDrive(dbm) ? "OK" : "Error: TX busy, rejected or not saved");
++    }
++    return true;
++  }
++#endif
+   if (_prefs.getRadioPrefs()->handleCommand(command, sender_timestamp, reply)) {  // is radio CLI command?
+     if (_prefs.getRadioPrefs()->isDirty()) { savePrefs(); }
+     return true;
+@@ -2514,11 +2573,6 @@ bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, u
+   recipient->out_path_len = saved_path;
+   if (res == MSG_SEND_FAILED) return false;
+   pager_acks.record(out_ack, _ms->getMillis(), recipient->id.pub_key);
+-#ifdef HELTEC_LORA_V4
+-  if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
+-    board.setTempTxBoost(true);
+-  }
+-#endif
+   return true;
+ }
+ 
+@@ -2531,9 +2585,6 @@ bool MyMesh::sendHubCliCommand(const uint8_t* key, const char* cmd) {
+   // TXT_TYPE_CLI_DATA (1), as the MeshCore app sends remote CLI: the hub (VBart MeshCoreTel, older MeshCore base) accepts
+   // only PLAIN/CLI_DATA from admins and silently drops TXT_TYPE_CLI_COMMAND (3), so the pager's hub menu never got a reply.
+   if (sendCommandData(*recipient, ts, 0, TXT_TYPE_CLI_DATA, cmd, est_timeout) == MSG_SEND_FAILED) return false;
+-#ifdef HELTEC_LORA_V4
+-  if (shouldAutoBoostFor(recipient->id.pub_key)) board.setTempTxBoost(true);
+-#endif
+   return true;
+ }
+ 
+@@ -2671,11 +2722,8 @@ void MyMesh::sosLoop() {
+   }
+   // The dispatcher removes a packet from the queue before TX completes.
+   const bool idle = _mgr->getOutboundTotal() == 0 && _radio->isInRecvMode();
+-#ifdef HELTEC_LORA_V4
+-  if (_sos.restoreEco(now, idle, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(false);
+-#else
+-  _sos.restoreEco(now, idle, true);
+-#endif
++  // SOS gain is evaluated at dispatch time, separately from the saved mode.
++  _sos.restoreEco(now, idle, _prefs.radio_fem_txgain == 1);
+ }
+ 
+ int MyMesh::sendSos() {
+@@ -2695,11 +2743,7 @@ int MyMesh::sendSos() {
+   // The dispatcher starts TX later. Do not force Turbo if there is no work.
+   const bool channel = sendQuickChannelMsg(0, chan_text);
+   const uint32_t now = _ms->getMillis();
+-#ifdef HELTEC_LORA_V4
+-  if (_sos.begin(now, channel, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(true);
+-#else
+-  _sos.begin(now, channel, true);
+-#endif
++  _sos.begin(now, channel, _prefs.radio_fem_txgain == 1);
+   if (!_sos.active()) {
+     if (channel && _listener) _listener->onSosStatus(0, 0, true);
+     return channel ? 1 : 0;
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index ef6c6fc0..67b41bcd 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -206,12 +206,14 @@ protected:
+   bool getChannelForSave(uint8_t channel_idx, ChannelDetails& ch) override { return getChannel(channel_idx, ch); }
+ 
+ public:
+-  void savePrefs() {
++  bool savePrefs() {
+     _prefs.node_lat = sensors.node_lat;
+     _prefs.node_lon = sensors.node_lon;
+-    _store->savePrefs(_prefs);
++    if (!_store->savePrefs(_prefs)) return false;
+     _prefs.clearDirty();
++    return true;
+   }
++  bool setPagerPa(const char* command, uint32_t sender, char* reply);
+ 
+ #if ENV_INCLUDE_GPS == 1
+   void applyGpsPrefs() {
+@@ -261,8 +263,12 @@ public:
+   int sendSos();
+   bool isSosActive() const { return _sos.busy(); }
+   const YlgrSos& sosSession() const { return _sos; }
+-  void recordContactSnr(const uint8_t* pub_prefix, float snr);
+-  bool shouldAutoBoostFor(const uint8_t* pub_prefix) const;
++  void recordContactSnr(const uint8_t* pub_prefix, float snr) override;
++  bool shouldAutoBoostFor(const uint8_t* pub_prefix) const override;
++#ifdef HELTEC_LORA_V4
++  void prepareTx(const mesh::Packet& packet) override;
++  int16_t txPowerResult() const { return _tx_power_result; }
++#endif
+ 
+   bool sendQuickChannelMsg(uint8_t channel_idx, const char* text) {
+     ChannelDetails channel;
+@@ -297,6 +303,10 @@ private:
+ 
+   DataStore* _store;
+   NodePrefs _prefs;
++#ifdef HELTEC_LORA_V4
++  int16_t _tx_power_result = 0;
++  bool applyTxDrive(int8_t dbm);
++#endif
+   YlgrPendingRequest pending_phone;
+   ylgr::HubAccess hub_access;
+   BaseSerialInterface *_serial;
+diff --git a/examples/companion_radio/NodePrefs.h b/examples/companion_radio/NodePrefs.h
+index 48e3e04d..f4a4d12f 100644
+--- a/examples/companion_radio/NodePrefs.h
++++ b/examples/companion_radio/NodePrefs.h
+@@ -38,7 +38,7 @@ public:
+   uint8_t autoadd_config = 0;    // bitmask for auto-add contacts config
+   uint8_t rx_boosted_gain = 0; // SX126x RX boosted gain mode (0=power saving, 1=boosted)
+   uint8_t radio_fem_rxgain = 1; // external LoRa FEM RX gain (LNA)
+-  uint8_t radio_fem_txgain = 1; // external LoRa FEM TX PA (1=Turbo PA, 0=Eco Bypass)
++  uint8_t radio_fem_txgain = 1; // FEM mode: 0=Eco, 1=Turbo, 2=Normal (automatic)
+   uint8_t _client_repeat = 0;  // DEPRECATED -> use repeat.disable_fwd
+   uint8_t path_hash_mode = 0;    // which path mode to use when sending
+   uint8_t autoadd_max_hops = 0;  // 0 = no limit, 1 = direct (0 hops), N = up to N-1 hops (max 64)
+diff --git a/examples/companion_radio/YlgrSettings.h b/examples/companion_radio/YlgrSettings.h
+new file mode 100644
+index 00000000..c60c2bb9
+--- /dev/null
++++ b/examples/companion_radio/YlgrSettings.h
+@@ -0,0 +1,51 @@
++#pragma once
++
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++namespace ylgr {
++namespace settings {
++constexpr const char* Live = "/prefs.json";
++constexpr const char* Backup = "/prefs.old";
++constexpr const char* Pending = "/prefs.tmp";
++
++template<class Storage>
++const char* recover(Storage& fs) {
++  // A new name is committed only by the last rename. A leftover temporary
++  // file must never take precedence over either known good copy.
++  if (!fs.exists(Live) && fs.exists(Backup) && !fs.rename(Backup, Live)) return Backup;
++  return Live;
++}
++
++template<class Storage>
++bool replace(Storage& fs, const uint8_t* bytes, size_t count) {
++  if (!count || !bytes) return false;
++  auto file = fs.open(Pending, "w", true);
++  if (!file) return false;
++  bool ok = file.write(bytes, count) == count;
++  file.close();
++  if (ok) {
++    auto check = fs.open(Pending);
++    ok = check && check.size() == count;
++    uint8_t buf[64];
++    for (size_t pos = 0; ok && pos < count; pos += sizeof(buf)) {
++      const size_t n = count - pos < sizeof(buf) ? count - pos : sizeof(buf);
++      ok = check.read(buf, n) == n && !memcmp(buf, bytes + pos, n);
++    }
++    if (check) check.close();
++  }
++  if (ok && fs.exists(Live)) {
++    if (fs.exists(Backup)) ok = fs.remove(Backup);
++    if (ok) ok = fs.rename(Live, Backup);
++  }
++  if (ok && fs.rename(Pending, Live)) {
++    if (fs.exists(Backup)) fs.remove(Backup);
++    return true;
++  }
++  recover(fs);
++  fs.remove(Pending);
++  return false;
++}
++}  // namespace settings
++}  // namespace ylgr
+diff --git a/examples/companion_radio/YlgrSos.h b/examples/companion_radio/YlgrSos.h
+index 2011e4f4..c9fba9f8 100644
+--- a/examples/companion_radio/YlgrSos.h
++++ b/examples/companion_radio/YlgrSos.h
+@@ -13,6 +13,7 @@ public:
+ 
+   bool busy() const { return _active || _draining; }
+   bool active() const { return _active; }
++  bool boostActive(uint32_t now) const { return _draining && now - _start < TurboMs; }
+   bool channelQueued() const { return _channel; }
+   bool directQueued() const { return _direct; }
+   uint8_t total() const { return _total; }
+diff --git a/examples/companion_radio/main.cpp b/examples/companion_radio/main.cpp
+index 3e7ab9d7..ebb91db7 100644
+--- a/examples/companion_radio/main.cpp
++++ b/examples/companion_radio/main.cpp
+@@ -490,9 +490,10 @@ void loop() {
+   if (startup_report < 2 && uptime >= (startup_report ? 30000UL : 6000UL)) {
+     ++startup_report;
+     if (uptime < 60000UL && board.isExternalPowered() && Serial) {
+-      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u\n", FIRMWARE_VERSION,
++      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u pa=%u sx=%d power_rc=%d\n", FIRMWARE_VERSION,
+                     (unsigned long)(uptime / 1000UL), (unsigned)ui_task.hasDisplay(),
+-                    (unsigned)ui_task.isBluetoothEnabled());
++                    (unsigned)ui_task.isBluetoothEnabled(), (unsigned)board.txPaMode(),
++                    (int)the_mesh.getNodePrefs()->tx_power_dbm, (int)the_mesh.txPowerResult());
+     }
+   }
+ #endif
+diff --git a/examples/companion_radio/ui-new/CyberUI.h b/examples/companion_radio/ui-new/CyberUI.h
+index 405620cd..a744da9d 100644
+--- a/examples/companion_radio/ui-new/CyberUI.h
++++ b/examples/companion_radio/ui-new/CyberUI.h
+@@ -4,6 +4,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <helpers/ui/DisplayDriver.h>
++#include <helpers/YlgrPa.h>
+ #include "EclipseFrames.h"
+ #include "EclipseMotion.h"
+ 
+@@ -213,6 +214,34 @@ inline void mail(DisplayDriver& d, int x, int y) {
+   }
+ }
+ 
++// The saved PA mode describes a policy, not measured output power.
++// Keep the original Eco/Turbo values when cycling through Normal.
++enum PaMode : uint8_t {
++  PaEco = static_cast<uint8_t>(ylgr::PaMode::Eco),
++  PaTurbo = static_cast<uint8_t>(ylgr::PaMode::Turbo),
++  PaNormal = static_cast<uint8_t>(ylgr::PaMode::Normal)
++};
++inline uint8_t nextPaMode(uint8_t mode) {
++  return ylgr::nextPa(mode);
++}
++inline const char* paName(uint8_t mode) {
++  switch (mode) {
++    case PaEco: return "ЭКО";
++    case PaNormal: return "НОРМАЛ";
++    case PaTurbo: return "ТУРБО";
++    default: return "?";
++  }
++}
++constexpr const char* kPaError = "Ошибка режима PA";
++inline const char* paAlert(uint8_t mode) {
++  switch (mode) {
++    case PaEco: return "ЭКО: PA только SOS";
++    case PaNormal: return "НОРМАЛ: PA авто";
++    case PaTurbo: return "ТУРБО: PA всегда";
++    default: return kPaError;
++  }
++}
++
+ struct HomeView {
+   const char* ble;
+   int pct;
+@@ -224,6 +253,7 @@ struct HomeView {
+   bool mention;
+   uint32_t elapsed;
+   bool canRead;
++  uint8_t paMode;
+ };
+ inline void wolf(DisplayDriver& d, uint32_t age, int rows = 62) {
+   on(d);
+@@ -259,9 +289,11 @@ inline void home(DisplayDriver& d, const HomeView& v) {
+   }
+   band(d, 1, 14, 66, 12);
+   off(d); fit(d, 4, 16, 60, v.card);
+-  on(d); fit(d, 2, 30, 66, v.detail);
+-  fit(d, 2, 43, 66, v.lower);
+-  fit(d, 2, 54, 66, v.bottom);
++  on(d); fit(d, 2, 28, 66, v.detail);
++  fit(d, 2, 37, 66, v.lower);
++  fit(d, 2, 46, 18, "PA");
++  fit(d, 20, 46, 48, paName(v.paMode));
++  fit(d, 2, 55, 66, v.bottom);
+ }
+ 
+ inline void popup(DisplayDriver& d, const char* title, const char* text, bool incoming = false) {
+@@ -398,13 +430,15 @@ inline void picker(DisplayDriver& d, const char* title, const ListRow* rows, int
+   list(d, rows, count, idx);
+   footer(d, "1x вниз  Уд выбор");
+ }
+-inline void menu(DisplayDriver& d, int idx, bool turbo, bool mow, int led, bool ble,
++inline void menu(DisplayDriver& d, int idx, uint8_t paMode, bool mow, int led, bool ble,
+                  unsigned seconds, bool keepOn, bool window) {
+   static const char* modes[] = {"ВКЛ", "НОЧЬ", "ВЫКЛ"};
+   char timeout[16];
+   snprintf(timeout, sizeof(timeout), "%u с", seconds);
++  char pa[32];
++  snprintf(pa, sizeof(pa), "%s > %s", paName(paMode), paName(nextPaMode(paMode)));
+   const ListRow rows[] = {
+-    {"PA", turbo ? "ТУРБО > ЭКО" : "ЭКО > ТУРБО"},
++    {"PA", pa},
+     {"Маяк в сеть", nullptr}, {"Поиск репитеров", nullptr},
+     {"Профиль МСК", mow ? "OK" : "!!"}, {"LED для ЛС", modes[led % 3]},
+     {"BLE", ble ? "ВКЛ > ВЫКЛ" : "ВЫКЛ > ВКЛ"},
+diff --git a/examples/companion_radio/ui-new/UITask.cpp b/examples/companion_radio/ui-new/UITask.cpp
+index 65052ba9..0c013ef2 100644
+--- a/examples/companion_radio/ui-new/UITask.cpp
++++ b/examples/companion_radio/ui-new/UITask.cpp
+@@ -1521,7 +1521,7 @@ public:
+         }
+       }
+       cyber::HomeView v{_task->bleLabel(), pct, card, detail, lower, bottom,
+-                        noticeName, noticeTag, age, reaction.readIntent(now)};
++                        noticeName, noticeTag, age, reaction.readIntent(now), _node_prefs->radio_fem_txgain};
+       cyber::home(display, v);
+       const uint32_t delayMs = eclipse::nextFrame(age);
+       if (delayMs) return (int)delayMs;
+@@ -1785,14 +1785,10 @@ public:
+       cyber::footer(display, "Уд инструменты");
+     } else if (_page == HomePage::MENU) {
+       static const char* kLedModes[3] = { "ВКЛ", "НОЧЬ", "ВЫКЛ" };
+-      char v0[24], v1[24], v2[24];
+-      snprintf(v0, sizeof(v0), "%s %ddBm", _node_prefs->radio_fem_txgain ? "ТУРБО" : "ЭКО", (int)_node_prefs->tx_power_dbm);
+-      snprintf(v1, sizeof(v1), "%s", kLedModes[_node_prefs->led_dnd_mode % 3]);
+-      snprintf(v2, sizeof(v2), "%s", _task->bleLabel());
+       cyber::KvRow rows[4] = {
+-        { "PA / TX", v0, 0 },
+-        { "LED ЛС", v1, 0 },
+-        { "BLE", v2, 0 },
++        { "Усилитель", cyber::paName(_node_prefs->radio_fem_txgain), 0 },
++        { "LED ЛС", kLedModes[_node_prefs->led_dnd_mode % 3], 0 },
++        { "BLE", _task->bleLabel(), 0 },
+         { "Режим", cyber::profileName(g_profile), 0 }
+       };
+       cyber::kv(display, rows, 4);
+@@ -2141,11 +2137,16 @@ public:
+       if (c == KEY_ENTER) {
+         if (menu_idx == 0) {
+           char rbuf[64] = {0};
+-          const char* cmd = _node_prefs->radio_fem_txgain ? "set radio.fem.txgain off" : "set radio.fem.txgain on";
+-          if (board.handleCommand(cmd, 0, rbuf)) {
+-            the_mesh.savePrefs();
++          const uint8_t next = cyber::nextPaMode(_node_prefs->radio_fem_txgain);
++          const char* cmd = next == cyber::PaNormal ? "set radio.fem.txgain normal" :
++                            next == cyber::PaTurbo ? "set radio.fem.txgain on" : "set radio.fem.txgain off";
++          // A handled command can still return an error. Verify the applied preference too.
++          if (the_mesh.setPagerPa(cmd, 0, rbuf) && strncmp(rbuf, "OK", 2) == 0 &&
++              (rbuf[2] == 0 || rbuf[2] == ' ') && _node_prefs->radio_fem_txgain == next) {
+             _task->notify(UIEventType::ack);
+-            _task->showAlert(_node_prefs->radio_fem_txgain ? "PA: ТУРБО (28dBm)" : "PA: ЭКО (Bypass)", 1100);
++            _task->showAlert(cyber::paAlert(next), 1500);
++          } else {
++            _task->showAlert(cyber::kPaError, 1500);
+           }
+         } else if (menu_idx == 1) {
+           _task->notify(UIEventType::ack);
+diff --git a/src/Dispatcher.cpp b/src/Dispatcher.cpp
+index c0610b7f..83d3724a 100644
+--- a/src/Dispatcher.cpp
++++ b/src/Dispatcher.cpp
+@@ -326,6 +326,7 @@ void Dispatcher::checkSend() {
+ 
+       uint32_t max_airtime = _radio->getEstAirtimeFor(len)*3/2;
+       outbound_start = _ms->getMillis();
++      prepareTx(*outbound);
+       bool success = _radio->startSendRaw(raw, len);
+       if (!success) {
+         MESH_DEBUG_PRINTLN("%s Dispatcher::loop(): ERROR: send start failed!", getLogDateTime());
+diff --git a/src/Dispatcher.h b/src/Dispatcher.h
+index aad6cba3..7ae5b438 100644
+--- a/src/Dispatcher.h
++++ b/src/Dispatcher.h
+@@ -159,6 +159,8 @@ protected:
+   virtual void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) { }   // custom hook
+ 
+   virtual void logRx(Packet* packet, int len, float score) { }   // hooks for custom logging
++  bool txInProgress() const { return outbound != nullptr; }
++  virtual void prepareTx(const Packet&) { }
+   virtual void logTx(Packet* packet, int len) { }
+   virtual void logTxFail(Packet* packet, int len) { }
+   virtual const char* getLogDateTime() { return ""; }
+diff --git a/src/Packet.cpp b/src/Packet.cpp
+index aad3e2f4..74145d8f 100644
+--- a/src/Packet.cpp
++++ b/src/Packet.cpp
+@@ -63,6 +63,7 @@ uint8_t Packet::writeTo(uint8_t dest[]) const {
+ }
+ 
+ bool Packet::readFrom(const uint8_t src[], uint8_t len) {
++  tx_boost = false;
+   uint8_t i = 0;
+   header = src[i++];
+   if (hasTransportCodes()) {
+diff --git a/src/Packet.h b/src/Packet.h
+index c19d9e9d..935986ef 100644
+--- a/src/Packet.h
++++ b/src/Packet.h
+@@ -49,6 +49,7 @@ public:
+   uint8_t path[MAX_PATH_SIZE];
+   uint8_t payload[MAX_PACKET_PAYLOAD];
+   int8_t _snr;
++  bool tx_boost = false;  // Local queue hint only. Never serialized or hashed.
+ 
+   /**
+    * \brief calculate the hash of payload + type
+diff --git a/src/helpers/BaseChatMesh.cpp b/src/helpers/BaseChatMesh.cpp
+index 9c79d6a5..e68ba4e4 100644
+--- a/src/helpers/BaseChatMesh.cpp
++++ b/src/helpers/BaseChatMesh.cpp
+@@ -139,6 +139,12 @@ void BaseChatMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id,
+     }
+   }
+ 
++  // A relayed advert measures the last hop. An imported advert has no
++  // radio measurement. Neither tells us the direct link to its origin.
++  if (packet != _pendingLoopback && packet->getPathHashCount() == 0) {
++    recordContactSnr(id.pub_key, packet->getSNR());
++  }
++
+   // save a copy of raw advert packet (to support "Share..." function)
+   int plen;
+   {
+@@ -481,6 +487,7 @@ mesh::Packet* BaseChatMesh::composeMsgPacket(const ContactInfo& recipient, uint3
+ int  BaseChatMesh::sendMessage(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, const char* text, uint32_t& expected_ack, uint32_t& est_timeout) {
+   mesh::Packet* pkt = composeMsgPacket(recipient, timestamp, attempt, text, expected_ack);
+   if (pkt == NULL) return MSG_SEND_FAILED;
++  pkt->tx_boost = attempt > 0 || shouldAutoBoostFor(recipient.id.pub_key);
+   if (!canTrackAck(expected_ack)) {
+     releasePacket(pkt);
+     return MSG_SEND_FAILED;
+@@ -512,6 +519,7 @@ int  BaseChatMesh::sendCommandData(const ContactInfo& recipient, uint32_t timest
+ 
+   auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, recipient.id, recipient.getSharedSecret(self_id), temp, 5 + text_len);
+   if (pkt == NULL) return MSG_SEND_FAILED;
++  pkt->tx_boost = attempt > 0 || shouldAutoBoostFor(recipient.id.pub_key);
+ 
+   uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+   int rc;
+diff --git a/src/helpers/BaseChatMesh.h b/src/helpers/BaseChatMesh.h
+index 636d0f95..dbd4b080 100644
+--- a/src/helpers/BaseChatMesh.h
++++ b/src/helpers/BaseChatMesh.h
+@@ -158,6 +158,8 @@ protected:
+ public:
+   mesh::Packet* createSelfAdvert(const char* name);
+   mesh::Packet* createSelfAdvert(const char* name, double lat, double lon);
++  virtual bool shouldAutoBoostFor(const uint8_t*) const { return false; }
++  virtual void recordContactSnr(const uint8_t*, float) { }
+   int  sendMessage(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, const char* text, uint32_t& expected_ack, uint32_t& est_timeout);
+   int  sendCommandData(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, uint8_t txt_type, const char* text, uint32_t& est_timeout);
+   bool sendGroupMessage(uint32_t timestamp, mesh::GroupChannel& channel, const char* sender_name, const char* text, int text_len);
+diff --git a/src/helpers/StaticPoolPacketManager.cpp b/src/helpers/StaticPoolPacketManager.cpp
+index 8a8eefe8..d77fa9e1 100644
+--- a/src/helpers/StaticPoolPacketManager.cpp
++++ b/src/helpers/StaticPoolPacketManager.cpp
+@@ -76,7 +76,9 @@ StaticPoolPacketManager::StaticPoolPacketManager(int pool_size): unused(pool_siz
+ }
+ 
+ mesh::Packet* StaticPoolPacketManager::allocNew() {
+-  return unused.removeByIdx(0);  // just get first one (returns NULL if empty)
++  auto* packet = unused.removeByIdx(0);
++  if (packet) packet->tx_boost = false;
++  return packet;
+ }
+ 
+ void StaticPoolPacketManager::free(mesh::Packet* packet) {
+diff --git a/src/helpers/YlgrPa.h b/src/helpers/YlgrPa.h
+new file mode 100644
+index 00000000..5840168f
+--- /dev/null
++++ b/src/helpers/YlgrPa.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include <stdint.h>
++#include <string.h>
++
++namespace ylgr {
++// 0 and 1 retain the meaning of the saved Eco and Turbo settings.
++enum class PaMode : uint8_t { Eco = 0, Turbo = 1, Normal = 2 };
++
++inline uint8_t normalizedPa(uint8_t value) {
++  return value <= static_cast<uint8_t>(PaMode::Normal) ? value : static_cast<uint8_t>(PaMode::Eco);
++}
++
++inline uint8_t nextPa(uint8_t value) {
++  return value == 0 ? 2 : value == 2 ? 1 : 0;
++}
++
++inline bool paEnabled(uint8_t mode, bool boost, bool sos) {
++  return sos || mode == static_cast<uint8_t>(PaMode::Turbo) ||
++         (mode == static_cast<uint8_t>(PaMode::Normal) && boost);
++}
++
++inline const char* paLabel(uint8_t value) {
++  switch (static_cast<PaMode>(value)) {
++    case PaMode::Eco: return "eco";
++    case PaMode::Normal: return "normal";
++    case PaMode::Turbo: return "turbo";
++  }
++  return "unknown";
++}
++
++inline const char* paPreference(const char* arg) {
++  if (!strcmp(arg, "on") || !strcmp(arg, "turbo")) return "1";
++  if (!strcmp(arg, "off") || !strcmp(arg, "eco")) return "0";
++  if (!strcmp(arg, "normal")) return "2";
++  return nullptr;
++}
++}  // namespace ylgr
+diff --git a/src/helpers/YlgrPower.h b/src/helpers/YlgrPower.h
+new file mode 100644
+index 00000000..9a9c2cf5
+--- /dev/null
++++ b/src/helpers/YlgrPower.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <stdint.h>
++
++namespace YlgrPower {
++
++// SX1262 drive in dBm, before the external power amplifier.
++constexpr int kMin = -9;
++constexpr int kMax = 22;
++
++inline int8_t fromPrefs(int8_t dbm) {
++  return dbm < kMin ? kMin : dbm > kMax ? kMax : dbm;
++}
++
++inline bool parse(const char* arg, int8_t& dbm) {
++  while (*arg == ' ' || *arg == '\t') ++arg;
++  const bool negative = *arg == '-';
++  if (negative || *arg == '+') ++arg;
++  if (*arg < '0' || *arg > '9') return false;
++
++  const int limit = negative ? -kMin : kMax;
++  int value = 0;
++  do {
++    value = value * 10 + (*arg++ - '0');
++    if (value > limit) return false;  // bound each step before the next multiply
++  } while (*arg >= '0' && *arg <= '9');
++  while (*arg == ' ' || *arg == '\t' || *arg == '\r' || *arg == '\n') ++arg;
++  if (*arg != 0) return false;
++
++  dbm = negative ? -value : value;
++  return true;
++}
++
++}  // namespace YlgrPower
+diff --git a/src/helpers/radiolib/RadioLibWrappers.cpp b/src/helpers/radiolib/RadioLibWrappers.cpp
+index e1472a22..640c7692 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.cpp
++++ b/src/helpers/radiolib/RadioLibWrappers.cpp
+@@ -60,11 +60,11 @@ uint32_t RadioLibWrapper::getRngSeed() {
+   return _radio->random(0x7FFFFFFF);
+ }
+ 
+-void RadioLibWrapper::setTxPower(int8_t dbm) {
++int16_t RadioLibWrapper::setTxPower(int8_t dbm) {
+ #if defined(USE_LR2021)
+   idle();
+ #endif
+-  _radio->setOutputPower(dbm);
++  return _radio->setOutputPower(dbm);
+ }
+ 
+ void RadioLibWrapper::idle() {
+diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
+index ac9e2242..c548be6d 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.h
++++ b/src/helpers/radiolib/RadioLibWrappers.h
+@@ -50,7 +50,7 @@ public:
+ 
+   virtual void setParams(float freq, float bw, uint8_t sf, uint8_t cr) = 0;
+   uint32_t getRngSeed();
+-  void setTxPower(int8_t dbm);
++  int16_t setTxPower(int8_t dbm);
+ 
+   virtual float getCurrentRSSI() =0;
+   virtual uint8_t getSpreadingFactor() const { return LORA_SF; }
+diff --git a/variants/heltec_v4/HeltecV4Board.cpp b/variants/heltec_v4/HeltecV4Board.cpp
+index b6f7654e..f34475d8 100644
+--- a/variants/heltec_v4/HeltecV4Board.cpp
++++ b/variants/heltec_v4/HeltecV4Board.cpp
+@@ -1,4 +1,5 @@
+ #include "HeltecV4Board.h"
++#include <helpers/YlgrPa.h>
+ 
+ void HeltecV4Board::begin() {
+   ESP32Board::begin();
+@@ -33,7 +34,7 @@ void HeltecV4Board::onBeforeTransmit(void) {
+ 
+ void HeltecV4Board::onAfterTransmit(void) {
+   digitalWrite(P_LORA_TX_LED, LOW);   // turn TX LED off
+-  loRaFEMControl.setTempTxBoost(false); // Reset one-shot Auto-PA boost back to user Eco/Turbo setting
++  loRaFEMControl.setTempTxBoost(false); // The next packet chooses its own boost.
+   loRaFEMControl.setRxModeEnable();
+ }
+ 
+@@ -115,8 +116,10 @@ void HeltecV4Board::attachDynamicPrefs(KeyValueStore* prefs) {
+ 
+   char radio_fem_txgain[8] = { 0 };
+   if (_prefs->getByKey("fem_txgain", radio_fem_txgain, 7) && radio_fem_txgain[0] != 0) {
+-    setLoRaFemTxPaEnabled(strcmp(radio_fem_txgain, "1") == 0);
++    _paMode = !strcmp(radio_fem_txgain, "2") ? 2 : !strcmp(radio_fem_txgain, "1") ? 1 : 0;
++    setLoRaFemTxPaEnabled(_paMode == 1);
+   } else {
++    _paMode = 1;
+     setLoRaFemTxPaEnabled(true);
+   }
+ }
+@@ -154,20 +157,20 @@ bool HeltecV4Board::handleCommand(const char* command, uint32_t sender_timestamp
+   }
+ 
+   if (strcmp(command, "get radio.fem.txgain") == 0) {
+-    sprintf(reply, "> %s", isLoRaFemTxPaEnabled() ? "on (turbo)" : "off (eco bypass)");
++    sprintf(reply, "> %s", _paMode == 2 ? "normal (auto)" :
++            (isLoRaFemTxPaEnabled() ? "on (turbo)" : "off (eco bypass)"));
+     return true;
+   }
+-  if (memcmp(command, "set radio.fem.txgain ", 21) == 0) {
+-    if (memcmp(&command[21], "on", 2) == 0) {
+-      setLoRaFemTxPaEnabled(true);
+-      if (_prefs) _prefs->setByKey("fem_txgain", "1");
+-      strcpy(reply, "OK - LoRa FEM TX PA on (Turbo)");
+-    } else if (memcmp(&command[21], "off", 3) == 0) {
+-      setLoRaFemTxPaEnabled(false);
+-      if (_prefs) _prefs->setByKey("fem_txgain", "0");
+-      strcpy(reply, "OK - LoRa FEM TX PA off (Eco Bypass)");
++  if (strncmp(command, "set radio.fem.txgain ", 21) == 0) {
++    const char* value = ylgr::paPreference(command + 21);
++    if (!value) {
++      strcpy(reply, "Error: expected eco, normal or turbo");
++    } else if (!_prefs || !_prefs->setByKey("fem_txgain", value)) {
++      strcpy(reply, "Error: PA setting unavailable");
+     } else {
+-      strcpy(reply, "Error: state must be on or off");
++      _paMode = static_cast<uint8_t>(*value - '0');
++      setLoRaFemTxPaEnabled(_paMode == 1);
++      sprintf(reply, "OK - LoRa FEM TX PA %s", ylgr::paLabel(_paMode));
+     }
+     return true;
+   }
+diff --git a/variants/heltec_v4/HeltecV4Board.h b/variants/heltec_v4/HeltecV4Board.h
+index 2906ec5b..1d18c2ad 100644
+--- a/variants/heltec_v4/HeltecV4Board.h
++++ b/variants/heltec_v4/HeltecV4Board.h
+@@ -11,6 +11,7 @@
+ 
+ class HeltecV4Board : public ESP32Board {
+   KeyValueStore* _prefs = NULL;
++  uint8_t _paMode = 1;
+ 
+   bool setLoRaFemLnaEnabled(bool enable);
+   bool isLoRaFemLnaEnabled() const;
+@@ -32,8 +33,7 @@ public:
+   void onBeforeTransmit(void) override;
+   void onAfterTransmit(void) override;
+   void setTempTxBoost(bool enable) { loRaFEMControl.setTempTxBoost(enable); }
+-  // Runtime-only Turbo/Eco switch (used by the SOS session): applies the TX PA mode but does NOT touch saved prefs
+-  void setTxPaRuntime(bool turbo) { setLoRaFemTxPaEnabled(turbo); }
++  uint8_t txPaMode() const { return _paMode; }
+   bool isExternalPowered() override;   // USB host seen (SOF frames); a dumb charger is not detected
+   void powerOff() override;
+   uint16_t getBattMilliVolts() override;
+diff --git a/variants/heltec_v4/platformio.ini b/variants/heltec_v4/platformio.ini
+index 2c5f6a67..6a13a718 100644
+--- a/variants/heltec_v4/platformio.ini
++++ b/variants/heltec_v4/platformio.ini
+@@ -30,7 +30,7 @@ build_flags =
+   -D RADIO_FEM_TXGAIN=1
+   -D AUTO_OFF_MILLIS=10000
+   -D UI_MSG_PREVIEW_SIZE=200
+-  -D FIRMWARE_VERSION='"Ylgr v9.0.1"'
++  -D FIRMWARE_VERSION='"Ylgr v9.0.2"'
+   -D LORA_TX_POWER=10 ;If it is configured as 10 here, the final output will be 22 dbm.
+   -D MAX_LORA_TX_POWER=22 ; Max SX1262 output
+   -D SX126X_REGISTER_PATCH=1       ; Patch register 0x8B5 for improved RX

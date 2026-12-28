@@ -206,12 +206,14 @@ protected:
   bool getChannelForSave(uint8_t channel_idx, ChannelDetails& ch) override { return getChannel(channel_idx, ch); }
 
 public:
-  void savePrefs() {
+  bool savePrefs() {
     _prefs.node_lat = sensors.node_lat;
     _prefs.node_lon = sensors.node_lon;
-    _store->savePrefs(_prefs);
+    if (!_store->savePrefs(_prefs)) return false;
     _prefs.clearDirty();
+    return true;
   }
+  bool setPagerPa(const char* command, uint32_t sender, char* reply);
 
 #if ENV_INCLUDE_GPS == 1
   void applyGpsPrefs() {
@@ -261,8 +263,12 @@ public:
   int sendSos();
   bool isSosActive() const { return _sos.busy(); }
   const YlgrSos& sosSession() const { return _sos; }
-  void recordContactSnr(const uint8_t* pub_prefix, float snr);
-  bool shouldAutoBoostFor(const uint8_t* pub_prefix) const;
+  void recordContactSnr(const uint8_t* pub_prefix, float snr) override;
+  bool shouldAutoBoostFor(const uint8_t* pub_prefix) const override;
+#ifdef HELTEC_LORA_V4
+  void prepareTx(const mesh::Packet& packet) override;
+  int16_t txPowerResult() const { return _tx_power_result; }
+#endif
 
   bool sendQuickChannelMsg(uint8_t channel_idx, const char* text) {
     ChannelDetails channel;
@@ -297,6 +303,10 @@ private:
 
   DataStore* _store;
   NodePrefs _prefs;
+#ifdef HELTEC_LORA_V4
+  int16_t _tx_power_result = 0;
+  bool applyTxDrive(int8_t dbm);
+#endif
   YlgrPendingRequest pending_phone;
   ylgr::HubAccess hub_access;
   BaseSerialInterface *_serial;

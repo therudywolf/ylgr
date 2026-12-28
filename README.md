@@ -10,7 +10,7 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. [Pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.6 adds TX power diagnostics and more reliable MQTT settings. The hub is available as source only. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
+[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.2 adds Eco, Normal and Turbo controls on Heltec V4.2. The latest tagged [pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.6 adds TX power diagnostics and more reliable MQTT settings. The hub is available as source only. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
 
 *Ylgr* is Old Norse for "she-wolf". The project was called MeshWolf before.
 
@@ -118,7 +118,7 @@ python3 -IB tools/release_check/pager_power.py
 python3 -IB tools/release_check/pair_flow.py
 ```
 
-After restoring the clones to the project root, run the [repeater bench](tools/repeater_bench/README.md) and the pager tests. The v9.0.1 `native` profile has 112 active tests.
+After restoring the clones to the project root, run the [repeater bench](tools/repeater_bench/README.md) and the pager tests. The v9.0.2 `native` profile has 112 active tests.
 
 ```sh
 python3 -IB tools/repeater_bench/run.py --sanitize --with-rf-kill

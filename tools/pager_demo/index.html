@@ -303,6 +303,17 @@ const people=['Север','Ветер','Туман','Ручей','Кедр','О
 const choices=[0,15,30,60,120,300];
 const btLabel={link:'СВЯЗЬ',search:'ПОИСК',off:'ВЫКЛ',window:'ОКНО',sleep:'СОН'};
 const led=['НОЧЬ','ВЫКЛ','ВКЛ'];
+const version='v9.0.2';
+// Saved values match YlgrPa.h. The menu visits Normal before Turbo.
+const paModes=[
+ {name:'ЭКО',next:2,alert:'ЭКО: PA только SOS'},
+ {name:'ТУРБО',next:0,alert:'ТУРБО: PA всегда'},
+ {name:'НОРМАЛ',next:1,alert:'НОРМАЛ: PA авто'}
+];
+function paStatus(kind,snr){
+ const enabled=kind==='sos'||S.pa===1||(S.pa===2&&(kind==='retry'||(kind==='dm'&&snr<0)));
+ return enabled?'PA вкл':'PA выкл'
+}
 const isAsk=sub=>['reboot','mow','sos','shutdown'].includes(sub);
 const makeMessages=()=>[
  {name:'Север',lines:[['Уже у моста. Ты','далеко от вышки?']],age:'1 мин'},
@@ -430,7 +441,7 @@ function dashboardAction(){
 
 function initial(now){
  return {tab:0,sub:'',since:now,actionAt:now,bleSince:now,ble:'link',power:'battery',radio:'ok',
-  timeout:0,usbKeep:false,win:true,led:0,turbo:false,mow:true,asleep:false,off:false,
+  timeout:0,usbKeep:false,win:true,led:0,pa:0,mow:true,asleep:false,off:false,
   mode:'phone',bootTime:now,pin:standardPin,custom:'',replyAt:null,range:[],walkResult:false,
   lastRx:now-12000,lastName:'Север',lastRssi:-96,lastSnr:4.5,packets:[12,19,32,41,53].map(s=>now-s*1000),
   heard:[{name:'Север',rssi:-96,snr:4.5,type:'FLOOD',hops:2,at:now-12000},{name:'Ветер',rssi:-105,snr:-1.5,type:'DIRECT',hops:1,at:now-32000}],
@@ -501,7 +512,7 @@ function rows(){
   case 'contacts':return S.empty?[]:people.map((p,i)=>(i<2?'*':'')+p+'|'+(S.resetPaths.includes(i)||i===2?'?':((i+1)%3)+'х'));
   case 'actions':return ['Написать шаблон','Трасса / маршрут','Сбросить маршрут','< К списку'];
   case 'reply':return phrases;
-  case 'settings':return ['PA|'+(S.turbo?'ТУРБО > ЭКО':'ЭКО > ТУРБО'),'Маяк в сеть','Поиск репитеров','Профиль МСК|'+(S.mow?'OK':'!!'),'LED для ЛС|'+led[S.led],'BLE|'+(activeBT()?'ВКЛ > ВЫКЛ':'ВЫКЛ > ВКЛ'),'! SOS в канал','Экран|'+(S.timeout?S.timeout+' с':'Всегда'),'На USB всегда|'+(S.usbKeep?'ДА':'НЕТ'),'Окно BLE 10м|'+(S.win?'ВКЛ':'ВЫКЛ'),'Выключить (сон)','Система','Сценарий','< На главную'];
+  case 'settings':return ['PA|'+paModes[S.pa].name+' > '+paModes[paModes[S.pa].next].name,'Маяк в сеть','Поиск репитеров','Профиль МСК|'+(S.mow?'OK':'!!'),'LED для ЛС|'+led[S.led],'BLE|'+(activeBT()?'ВКЛ > ВЫКЛ':'ВЫКЛ > ВКЛ'),'! SOS в канал','Экран|'+(S.timeout?S.timeout+' с':'Всегда'),'На USB всегда|'+(S.usbKeep?'ДА':'НЕТ'),'Окно BLE 10м|'+(S.win?'ВКЛ':'ВЫКЛ'),'Выключить (сон)','Система','Сценарий','< На главную'];
   case 'remote':return relay()?.admin?['Пинг / сводка',S.walk?'Стоп теста':'Тест покрытия|15с','Трасса SNR (2x)','Статус Wi-Fi','Переподкл. Wi-Fi','Включить LNA','Выключить LNA','Перезагрузить хаб','< Назад']:['Проба LoRa',S.walk?'Стоп теста':'Тест покрытия|15с','Трасса SNR','< Назад'];
   default:return [];
  }
@@ -523,24 +534,26 @@ function goBack(){
 }
 function send(){
  const who=S.target,tag=S.targetTag,phrase=phrases[S.idx];
- note('Выбрано «'+phrases[S.idx]+'». Передача имитируется локально.');
  openSub();
  if(S.radio==='error'){toast('ОШИБКА','Не отправлено',2);return}
  if(tag){
   S.channel=S.channels.findIndex(c=>c.name===who);
   if(S.channel<0){toast('КАНАЛ','Нет канала',2);return}
   addPost(S.channel,'Я',phrase,false);
-  S.send=null;go(7);enterChannel(S.channel);toast('КАНАЛ','В эфир / без ACK');return
+  S.send=null;go(7);enterChannel(S.channel);toast('КАНАЛ','В эфир / без ACK');
+  note('Канал «'+who+'» без ACK · '+paStatus('channel'));return
  }
+ const snr=S.heard.find(r=>r.name===who)?.snr;
+ note('ЛС «'+phrase+'» · '+who+' · SNR '+(snr??'--')+' · '+paStatus('dm',snr));
  S.send={name:who,at:T,mode:S.radio};go(0)
 }
 function ack(){
  if(!S.send)return null;
  const {mode,at,name}=S.send,dt=T-at;
  if(dt<1100)return ['Жду ACK',name];
- if(mode!=='ok'&&dt<2800)return ['Повтор',name+' / ТУРБО'];
+ if(mode!=='ok'&&dt<2800)return ['Повтор',name];
  if(mode==='lost')return ['Нет ACK',name];
- return ['ACK узла',mode==='ok'?'1.1 с':'2.8 с'];
+ return ['ACK узла',mode==='ok'?'1100 мс':'2800 мс'];
 }
 function trace(name,mode,source){S.source=source;S.target=name;S.traceMode=mode;openSub('trace')}
 function scan(){openSub('scan');S.scanStart=T}
@@ -558,11 +571,11 @@ function remote(){
   default:openSub('cli');break
  }
 }
-function beacon(){if(S.radio==='error')toast('МАЯК','Ошибка маяка',2);else toast('МАЯК','Маяк ушёл в сеть')}
+function beacon(){if(S.radio==='error')toast('МАЯК','Ошибка маяка',2);else {toast('МАЯК','Маяк ушёл в сеть');note('Маяк · '+paStatus('beacon'))}}
 function settings(){
  S.origin='settings';
  switch(S.idx){
-  case 0:S.turbo=!S.turbo;toast('МОЩНОСТЬ',S.turbo?'ТУРБО':'ЭКО');break;
+  case 0:S.pa=paModes[S.pa].next;toast('УСИЛИТЕЛЬ',paModes[S.pa].alert,0,1500);break;
   case 1:beacon();break;
   case 2:scan();break;
   case 3:openSub('mow');break;
@@ -582,7 +595,7 @@ function confirmAction(agree){
  if(S.sub==='reboot'){if(agree){S.cmd=7;openSub('cli')}else openSub('remote',7);return}
  const sub=S.sub;
  if(agree&&sub==='shutdown'){openSub('release');return}
- if(agree&&sub==='sos'){openSub('sosRun');S.sosMode=S.radio;S.sosEmpty=S.empty;note('Только демонстрация SOS. Время ускорено, ничего не передаётся.');return}
+ if(agree&&sub==='sos'){openSub('sosRun');S.sosMode=S.radio;S.sosEmpty=S.empty;note('Демо SOS · '+paStatus('sos')+'. Время ускорено, ничего не передаётся.');return}
  if(sub==='sos'&&S.origin==='tools')openSub('tools',6);
  else if(sub==='mow'&&S.origin==='sys')openSub();
  else openSub('settings',{sos:6,mow:3,shutdown:10}[sub]);
@@ -665,6 +678,10 @@ function advance(now){
  T=now;
  if(S.toast&&T>=S.toast.end)S.toast=null;
  if(S.notice&&T-S.notice.at>=3760)S.notice=null;
+ if(S.send&&S.send.mode!=='ok'&&!S.send.retried&&T-S.send.at>=1100){
+  S.send.retried=true;
+  if(S.sub!=='sosRun')note('Повтор ЛС · '+S.send.name+' · '+paStatus('retry'))
+ }
  if(S.send&&!S.send.confirmed&&ack()[0]==='ACK узла'){S.send.confirmed=true;heard(S.send.name,-98,3.5,'DIRECT',1)}
  if(S.send&&T-S.send.at>=45000)S.send=null;
  if(S.sub==='boot'&&T-S.since>=3300){go(0);S.actionAt=T}
@@ -727,22 +744,23 @@ function drawHome(d){
  const card=(s)=>{band(1,14,66,12);str(4,16,clip(s,10),1,0)};
  if(unread()){
    card('ЛС '+S.unread+'  @'+S.tags);
-   text(30,S.messages[firstNew()].name);
+   text(28,S.messages[firstNew()].name);
  }else if(walk){
-   card(since(S.lastRx)+' назад');text(30,S.lastRssi+' dBm')
+   card(since(S.lastRx)+' назад');text(28,S.lastRssi+' dBm')
  }else if(solo){
-   card('ЛС '+S.unread+'  @'+S.tags);text(30,'Вх. '+since(S.lastRx))
+   card('ЛС '+S.unread+'  @'+S.tags);text(28,'Вх. '+since(S.lastRx))
  }else{
-   card('RX '+since(S.lastRx));text(30,S.packets.filter(t=>T-t<60000).length+' пак/мин')
+   card('RX '+since(S.lastRx));text(28,S.packets.filter(t=>T-t<60000).length+' пак/мин')
  }
- if(receipt){text(43,receipt[0]);text(54,receipt[1]);return}
- if(S.ble==='window'){text(43,'Окно '+Math.ceil((30000-(T-S.bleSince))/1000)+' с')}
- else if(S.ble==='search')text(43,'PIN ******');
- else if(walk)text(43,'SNR '+(S.lastSnr>=0?'+':'')+S.lastSnr);
- else if(solo)text(43,S.empty?'Нет узлов':'* '+people[0]);
- else text(43,relay()?relayName():'+ Репитер');
- if(walk)text(54,relay()?relayName():'+ Репитер');
- else text(54,(S.mow?'MOW':'MOW!')+' '+(S.clock?demoClock():'--:--'))
+ str(2,46,'PA');str(20,46,paModes[S.pa].name);
+ if(receipt){text(37,receipt[0]);text(55,receipt[1]);return}
+ if(S.ble==='window'){text(37,'Окно '+Math.ceil((30000-(T-S.bleSince))/1000)+' с')}
+ else if(S.ble==='search')text(37,'PIN ******');
+ else if(walk&&!unread())text(37,'SNR '+(S.lastSnr>=0?'+':'')+S.lastSnr);
+ else if(solo)text(37,S.empty?'Нет узлов':'* '+people[0]);
+ else text(37,relay()?relayName():'+ Репитер');
+ if(walk&&!unread())text(55,relay()?relayName():'+ Репитер');
+ else text(55,(S.mow?'MOW':'MOW!')+' '+(S.clock?demoClock():'--:--'))
 }
 function drawSystem(d){
  const [pct,volt]=battery(),ext=S.power==='usb'||S.power==='charge',supply=S.power==='usb'?'USB':ext?'Зарядка':'Батарея';
@@ -752,7 +770,7 @@ function drawSystem(d){
   case 0:body=[issue?'! Сброс|WDT x4':'Сброс|USB x3',issue?'До|USB POWER':'До|POWER','UP|3ч (был 1ч)',(ext?'ЗАР':'БАТ')+'|'+volt+' 182K'];break;
   case 1:body=['МГц|868.731','BW SF CR|62.5 7 7',S.mow?'Хеш пути|2Б':'! Хеш пути|1Б','Пояс|UTC+3'];if(!S.mow)hint='Уд применить МСК';break;
   case 2:body=['Сон|312 / 42',issue?'! ISR пред.|260017':'ISR пред.|1336',issue?'! DIO1|4 / 1':'DIO1|1 / 1','Память|182K'];hint='Сейчас / прошлый';break;
-  case 3:d.header('СИС','4/5',5);d.str(2,16,'YLGR',2);d.str(2,34,'v8.4.5');d.str(2,44,'by RudyWolf');d.landscape(70);d.foot('MeshCore 1.18.0+');return;
+  case 3:d.header('СИС','4/5',5);d.str(2,16,'YLGR',2);d.str(2,34,version);d.str(2,44,'by RudyWolf');d.landscape(70);d.foot('MeshCore 1.18.0+');return;
   case 4:{
     const first=S.batteryMode==='start',few=S.batteryMode==='few',low=S.power==='low';
     body=['Питание|'+supply,'На батарее|'+(ext||first?'--':few?'6м':'4ч'),
@@ -809,7 +827,7 @@ function drawTab(d){
     break}
   case 4:drawHub(d);break;
   case 5:drawSystem(d);break;
-  case 6:d.info('МЕНЮ',battery()[0],['PA / TX|'+(S.turbo?'ТУРБО':'ЭКО 16 dBm'),'LED для ЛС|'+led[S.led],'BLE|'+btLabel[S.ble],'Ylgr|v8.4.5'],'Уд открыть меню',6)
+  case 6:d.info('МЕНЮ',battery()[0],['Усилитель|'+paModes[S.pa].name,'LED ЛС|'+led[S.led],'BLE|'+btLabel[S.ble],'Режим|'+profiles[S.mode].label],'Уд открыть меню',6)
  }
 }
 function drawTrace(d,age){
@@ -822,11 +840,11 @@ function drawTrace(d,age){
  d.info('ТРАССА',target,paths[S.traceMode],again)
 }
 function drawBoot(d,age){
- if(age<500){d.str(2,6,'YLGR',2);d.str(2,28,'Загрузка...');d.str(2,42,'USB x3 z42');d.str(2,54,'v8.4.5');d.landscape(70);return}
+ if(age<500){d.str(2,6,'YLGR',2);d.str(2,28,'Загрузка...');d.str(2,42,'USB x3 z42');d.str(2,54,version);d.landscape(70);return}
  const a=age-500;
  wolf(d,0,Math.min(62,Math.floor(a*62/550)));
  d.str(2,3,'YLGR',2);
- if(a>300)d.str(2,21,'v8.4.5');
+ if(a>300)d.str(2,21,version);
  ['MOW  SF7','USB x3','КОНТ '+(S.empty?0:12)].forEach((s,j)=>{
    const n=Math.floor((a-450-j*700)/24);
    if(n>=0)d.str(2,32+j*10,s.slice(0,n)+(n<s.length?'_':''))
@@ -904,7 +922,7 @@ const groups=[
   ['ЛС и упоминание',()=>{receive(true);receive();S.notice=null}],
   ['Уведомление поверх вкладки',()=>{go(3);receive()}],
   ['Новое ЛС и ACK',()=>{receive();S.notice=null;S.send={at:T-2000,name:'Ветер',mode:'ok'}}],
-  ['Повтор с ТУРБО',()=>{S.send={at:T-1150,name:'Север',mode:'retry'}}],
+  ['Повтор с PA',()=>{S.pa=2;S.send={at:T-1150,name:'Север',mode:'retry'}}],
   ['Нет подтверждения',()=>{S.send={at:T-3000,name:'Север',mode:'lost'}}],
   ['Окно BLE',()=>setBle('window')],['Автосон BLE',()=>setBle('sleep')],
   ['Погашенный дисплей',nap]

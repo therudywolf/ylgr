@@ -1,4 +1,6 @@
 #include "MyMesh.h"
+#include <helpers/YlgrPa.h>
+#include <helpers/YlgrPower.h>
 
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
@@ -394,7 +396,6 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
   }
 
   if (_listener) _listener->onDiscoveredContact(contact, is_new, path_len, path);
-  recordContactSnr(contact.id.pub_key, _radio->getLastSNR());
 
   // Coalesce passive background advert timestamp updates to 5 min (without resetting an already-running timer)
   // so busy mesh traffic doesn't rewrite 50 KB /contacts3 hundreds of times per hour and kill SPIFFS!
@@ -1017,7 +1018,12 @@ void MyMesh::begin() {
   _store->loadChannels(this);
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+#ifdef HELTEC_LORA_V4
+  _prefs.radio_fem_txgain = ylgr::normalizedPa(_prefs.radio_fem_txgain);
+  _tx_power_result = radio_driver.setTxPower(_prefs.tx_power_dbm);
+#else
   radio_driver.setTxPower(_prefs.tx_power_dbm);
+#endif
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
 
   board.attachDynamicPrefs(_prefs.getCustom());
@@ -1167,11 +1173,6 @@ void MyMesh::handleCmdFrame(size_t len) {
         expected_ack = 0; // no Ack expected
       } else {
         result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
-        #ifdef HELTEC_LORA_V4
-        if (result != MSG_SEND_FAILED && (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key))) {
-          board.setTempTxBoost(true);
-        }
-        #endif
       }
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
@@ -1476,13 +1477,17 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     }
   } else if (cmd_frame[0] == CMD_SET_RADIO_TX_POWER) {
-    int8_t power = (int8_t)cmd_frame[1];
+    const int8_t power = len == 2 ? static_cast<int8_t>(cmd_frame[1]) : -128;
     if (power < -9 || power > MAX_LORA_TX_POWER) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     } else {
+#ifdef HELTEC_LORA_V4
+      if (!applyTxDrive(power)) { writeErrFrame(ERR_CODE_BAD_STATE); return; }
+#else
       _prefs.tx_power_dbm = power;
       savePrefs();
       radio_driver.setTxPower(_prefs.tx_power_dbm);
+#endif
       writeOKFrame();
     }
   } else if (cmd_frame[0] == CMD_SET_TUNING_PARAMS) {
@@ -2101,6 +2106,44 @@ void MyMesh::enterCLIRescue() {
   Serial.println("========= CLI Rescue =========");
 }
 
+#ifdef HELTEC_LORA_V4
+void MyMesh::prepareTx(const mesh::Packet& packet) {
+  // Select gain after the queue chooses the frame. Never apply a retry
+  // boost to an unrelated ACK, advert or higher-priority packet.
+  board.setTempTxBoost(ylgr::paEnabled(_prefs.radio_fem_txgain, packet.tx_boost,
+                                       _sos.boostActive(_ms->getMillis())));
+}
+
+bool MyMesh::applyTxDrive(int8_t dbm) {
+  if (txInProgress() || dbm < -9 || dbm > MAX_LORA_TX_POWER) return false;
+  _tx_power_result = radio_driver.setTxPower(dbm);
+  if (_tx_power_result != 0) return false;
+  if (_prefs.tx_power_dbm != dbm) {
+    const int8_t previous = _prefs.tx_power_dbm;
+    _prefs.tx_power_dbm = dbm;
+    if (!savePrefs()) {
+      _prefs.tx_power_dbm = previous;
+      _tx_power_result = radio_driver.setTxPower(previous);
+      return false;
+    }
+  }
+  return true;
+}
+#endif
+
+bool MyMesh::setPagerPa(const char* command, uint32_t sender, char* reply) {
+  const uint8_t previous = _prefs.radio_fem_txgain;
+  if (!board.handleCommand(command, sender, reply)) return false;
+  if (!strncmp(reply, "OK", 2) && previous != _prefs.radio_fem_txgain && !savePrefs()) {
+    const char* undo = previous == 2 ? "set radio.fem.txgain normal" :
+                       previous == 1 ? "set radio.fem.txgain on" : "set radio.fem.txgain off";
+    char ignored[64] = {};
+    board.handleCommand(undo, sender, ignored);
+    strcpy(reply, "Error: PA not saved");
+  }
+  return true;
+}
+
 bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char* reply) {
   while (*command == ' ') command++; // skip leading spaces
 
@@ -2111,6 +2154,22 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     command += 3;
   }
 
+#ifdef HELTEC_LORA_V4
+  if (!strncmp(command, "set radio.fem.txgain ", 21)) return setPagerPa(command, sender_timestamp, reply);
+  if (!strncmp(command, "get tx", 6) && (command[6] == 0 || command[6] == ' ')) {
+    sprintf(reply, "> %d", (int)_prefs.tx_power_dbm);
+    return true;
+  }
+  if (!strncmp(command, "set tx ", 7)) {
+    int8_t dbm = 0;
+    if (!YlgrPower::parse(command + 7, dbm) || dbm > MAX_LORA_TX_POWER) {
+      strcpy(reply, "Error: invalid TX power");
+    } else {
+      strcpy(reply, applyTxDrive(dbm) ? "OK" : "Error: TX busy, rejected or not saved");
+    }
+    return true;
+  }
+#endif
   if (_prefs.getRadioPrefs()->handleCommand(command, sender_timestamp, reply)) {  // is radio CLI command?
     if (_prefs.getRadioPrefs()->isDirty()) { savePrefs(); }
     return true;
@@ -2514,11 +2573,6 @@ bool MyMesh::sendTrackedDirectMsg(const uint8_t* pub_prefix, const char* text, u
   recipient->out_path_len = saved_path;
   if (res == MSG_SEND_FAILED) return false;
   pager_acks.record(out_ack, _ms->getMillis(), recipient->id.pub_key);
-#ifdef HELTEC_LORA_V4
-  if (attempt > 0 || shouldAutoBoostFor(recipient->id.pub_key)) {
-    board.setTempTxBoost(true);
-  }
-#endif
   return true;
 }
 
@@ -2531,9 +2585,6 @@ bool MyMesh::sendHubCliCommand(const uint8_t* key, const char* cmd) {
   // TXT_TYPE_CLI_DATA (1), as the MeshCore app sends remote CLI: the hub (VBart MeshCoreTel, older MeshCore base) accepts
   // only PLAIN/CLI_DATA from admins and silently drops TXT_TYPE_CLI_COMMAND (3), so the pager's hub menu never got a reply.
   if (sendCommandData(*recipient, ts, 0, TXT_TYPE_CLI_DATA, cmd, est_timeout) == MSG_SEND_FAILED) return false;
-#ifdef HELTEC_LORA_V4
-  if (shouldAutoBoostFor(recipient->id.pub_key)) board.setTempTxBoost(true);
-#endif
   return true;
 }
 
@@ -2671,11 +2722,8 @@ void MyMesh::sosLoop() {
   }
   // The dispatcher removes a packet from the queue before TX completes.
   const bool idle = _mgr->getOutboundTotal() == 0 && _radio->isInRecvMode();
-#ifdef HELTEC_LORA_V4
-  if (_sos.restoreEco(now, idle, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(false);
-#else
-  _sos.restoreEco(now, idle, true);
-#endif
+  // SOS gain is evaluated at dispatch time, separately from the saved mode.
+  _sos.restoreEco(now, idle, _prefs.radio_fem_txgain == 1);
 }
 
 int MyMesh::sendSos() {
@@ -2695,11 +2743,7 @@ int MyMesh::sendSos() {
   // The dispatcher starts TX later. Do not force Turbo if there is no work.
   const bool channel = sendQuickChannelMsg(0, chan_text);
   const uint32_t now = _ms->getMillis();
-#ifdef HELTEC_LORA_V4
-  if (_sos.begin(now, channel, _prefs.radio_fem_txgain != 0)) board.setTxPaRuntime(true);
-#else
-  _sos.begin(now, channel, true);
-#endif
+  _sos.begin(now, channel, _prefs.radio_fem_txgain == 1);
   if (!_sos.active()) {
     if (channel && _listener) _listener->onSosStatus(0, 0, true);
     return channel ? 1 : 0;

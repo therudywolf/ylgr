@@ -11,6 +11,7 @@
 
 class HeltecV4Board : public ESP32Board {
   KeyValueStore* _prefs = NULL;
+  uint8_t _paMode = 1;
 
   bool setLoRaFemLnaEnabled(bool enable);
   bool isLoRaFemLnaEnabled() const;
@@ -32,8 +33,7 @@ public:
   void onBeforeTransmit(void) override;
   void onAfterTransmit(void) override;
   void setTempTxBoost(bool enable) { loRaFEMControl.setTempTxBoost(enable); }
-  // Runtime-only Turbo/Eco switch (used by the SOS session): applies the TX PA mode but does NOT touch saved prefs
-  void setTxPaRuntime(bool turbo) { setLoRaFemTxPaEnabled(turbo); }
+  uint8_t txPaMode() const { return _paMode; }
   bool isExternalPowered() override;   // USB host seen (SOF frames); a dumb charger is not detected
   void powerOff() override;
   uint16_t getBattMilliVolts() override;

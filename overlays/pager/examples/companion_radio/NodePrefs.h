@@ -38,7 +38,7 @@ public:
   uint8_t autoadd_config = 0;    // bitmask for auto-add contacts config
   uint8_t rx_boosted_gain = 0; // SX126x RX boosted gain mode (0=power saving, 1=boosted)
   uint8_t radio_fem_rxgain = 1; // external LoRa FEM RX gain (LNA)
-  uint8_t radio_fem_txgain = 1; // external LoRa FEM TX PA (1=Turbo PA, 0=Eco Bypass)
+  uint8_t radio_fem_txgain = 1; // FEM mode: 0=Eco, 1=Turbo, 2=Normal (automatic)
   uint8_t _client_repeat = 0;  // DEPRECATED -> use repeat.disable_fwd
   uint8_t path_hash_mode = 0;    // which path mode to use when sending
   uint8_t autoadd_max_hops = 0;  // 0 = no limit, 1 = direct (0 hops), N = up to N-1 hops (max 64)

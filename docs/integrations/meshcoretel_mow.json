@@ -1,0 +1,11 @@
+{
+  "id": "meshcoretel_mow",
+  "name": "MeshCoreTel Москва (MOW)",
+  "freq_hz": 868731018,
+  "bw_khz": 62.5,
+  "sf": 7,
+  "cr": "4/7",
+  "symbol_ms": 2.048,
+  "path_hash_bytes": 2,
+  "hint": "MOW 868.731 МГц · BW 62.5 кГц · SF7 · CR 4/7 · символ 2.048 мс"
+}

@@ -13,6 +13,7 @@ public:
 
   bool busy() const { return _active || _draining; }
   bool active() const { return _active; }
+  bool boostActive(uint32_t now) const { return _draining && now - _start < TurboMs; }
   bool channelQueued() const { return _channel; }
   bool directQueued() const { return _direct; }
   uint8_t total() const { return _total; }

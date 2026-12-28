@@ -1521,7 +1521,7 @@ public:
         }
       }
       cyber::HomeView v{_task->bleLabel(), pct, card, detail, lower, bottom,
-                        noticeName, noticeTag, age, reaction.readIntent(now)};
+                        noticeName, noticeTag, age, reaction.readIntent(now), _node_prefs->radio_fem_txgain};
       cyber::home(display, v);
       const uint32_t delayMs = eclipse::nextFrame(age);
       if (delayMs) return (int)delayMs;
@@ -1785,14 +1785,10 @@ public:
       cyber::footer(display, "Уд инструменты");
     } else if (_page == HomePage::MENU) {
       static const char* kLedModes[3] = { "ВКЛ", "НОЧЬ", "ВЫКЛ" };
-      char v0[24], v1[24], v2[24];
-      snprintf(v0, sizeof(v0), "%s %ddBm", _node_prefs->radio_fem_txgain ? "ТУРБО" : "ЭКО", (int)_node_prefs->tx_power_dbm);
-      snprintf(v1, sizeof(v1), "%s", kLedModes[_node_prefs->led_dnd_mode % 3]);
-      snprintf(v2, sizeof(v2), "%s", _task->bleLabel());
       cyber::KvRow rows[4] = {
-        { "PA / TX", v0, 0 },
-        { "LED ЛС", v1, 0 },
-        { "BLE", v2, 0 },
+        { "Усилитель", cyber::paName(_node_prefs->radio_fem_txgain), 0 },
+        { "LED ЛС", kLedModes[_node_prefs->led_dnd_mode % 3], 0 },
+        { "BLE", _task->bleLabel(), 0 },
         { "Режим", cyber::profileName(g_profile), 0 }
       };
       cyber::kv(display, rows, 4);
@@ -2141,11 +2137,16 @@ public:
       if (c == KEY_ENTER) {
         if (menu_idx == 0) {
           char rbuf[64] = {0};
-          const char* cmd = _node_prefs->radio_fem_txgain ? "set radio.fem.txgain off" : "set radio.fem.txgain on";
-          if (board.handleCommand(cmd, 0, rbuf)) {
-            the_mesh.savePrefs();
+          const uint8_t next = cyber::nextPaMode(_node_prefs->radio_fem_txgain);
+          const char* cmd = next == cyber::PaNormal ? "set radio.fem.txgain normal" :
+                            next == cyber::PaTurbo ? "set radio.fem.txgain on" : "set radio.fem.txgain off";
+          // A handled command can still return an error. Verify the applied preference too.
+          if (the_mesh.setPagerPa(cmd, 0, rbuf) && strncmp(rbuf, "OK", 2) == 0 &&
+              (rbuf[2] == 0 || rbuf[2] == ' ') && _node_prefs->radio_fem_txgain == next) {
             _task->notify(UIEventType::ack);
-            _task->showAlert(_node_prefs->radio_fem_txgain ? "PA: ТУРБО (28dBm)" : "PA: ЭКО (Bypass)", 1100);
+            _task->showAlert(cyber::paAlert(next), 1500);
+          } else {
+            _task->showAlert(cyber::kPaError, 1500);
           }
         } else if (menu_idx == 1) {
           _task->notify(UIEventType::ack);

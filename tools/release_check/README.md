@@ -32,6 +32,20 @@ g++ -std=c++17 -Wall -fsanitize=address,undefined -fno-sanitize-recover=all -no-
 
 `PASS` означает, что проверена соответствующая структура или ветка логики. `LIMIT` указывает на границу моделирования. Проверка не создаёт соединений и не обращается к устройствам. Для общей картины запустите [стенд репитера](../repeater_bench/README.md) и прочитайте [памятку MOW](../../docs/MESHCORETEL.md).
 
+## Пейджер v9.0.2
+
+Соберите проверку на хосте из корня проекта после восстановления клона пейджера.
+
+```sh
+g++ -std=c++17 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie \
+  -Itools/repeater_bench/relay_stubs -IMeshCore/src -IMeshCore/test/mocks -IMeshCore/examples/companion_radio \
+  tools/release_check/pager_pa.cpp MeshCore/src/Dispatcher.cpp MeshCore/src/Packet.cpp \
+  MeshCore/src/helpers/StaticPoolPacketManager.cpp -o /tmp/ylgr-pa
+/tmp/ylgr-pa
+```
+
+Стенд использует диспетчер и пул пакетов пейджера. Проверяются ЭКО, НОРМАЛ и ТУРБО, границы SOS, сохранение режима, отложенная отправка, ошибка старта и тайм-аут. Радио моделируется, реальная мощность на антенном разъёме не измеряется.
+
 ## Регрессии v9.0.1 и v7.3.5
 
 - В тесте питания сетка времени включает ноль при старте и отключении, 900 000 и 900 001 мс без активности и переполнение при смене окна.

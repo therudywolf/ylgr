@@ -10,7 +10,7 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. В [пейджере v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 и новее пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. В v7.3.6 добавлена диагностика мощности и улучшено сохранение настроек MQTT. Для репитера доступны только исходники. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
+Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. На пейджере v9.0.2 с Heltec V4.2 доступны режимы ЭКО, НОРМАЛ и ТУРБО. В [выпуске v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 и новее пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. В v7.3.6 добавлена диагностика мощности и улучшено сохранение настроек MQTT. Для репитера доступны только исходники. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
 
 *Ylgr* по-древнескандинавски «волчица». Раньше проект назывался MeshWolf.
 
@@ -118,7 +118,7 @@ python3 -IB tools/release_check/pager_power.py
 python3 -IB tools/release_check/pair_flow.py
 ```
 
-После восстановления клонов в корень проекта можно запустить [стенд репитера](tools/repeater_bench/README.md) и нативные тесты пейджера. В профиле `native` версии v9.0.1 активны 112 тестов.
+После восстановления клонов в корень проекта можно запустить [стенд репитера](tools/repeater_bench/README.md) и нативные тесты пейджера. В профиле `native` версии v9.0.2 активны 112 тестов.
 
 ```sh
 python3 -IB tools/repeater_bench/run.py --sanitize --with-rf-kill

@@ -60,11 +60,11 @@ uint32_t RadioLibWrapper::getRngSeed() {
   return _radio->random(0x7FFFFFFF);
 }
 
-void RadioLibWrapper::setTxPower(int8_t dbm) {
+int16_t RadioLibWrapper::setTxPower(int8_t dbm) {
 #if defined(USE_LR2021)
   idle();
 #endif
-  _radio->setOutputPower(dbm);
+  return _radio->setOutputPower(dbm);
 }
 
 void RadioLibWrapper::idle() {

@@ -1,4 +1,5 @@
 #include "HeltecV4Board.h"
+#include <helpers/YlgrPa.h>
 
 void HeltecV4Board::begin() {
   ESP32Board::begin();
@@ -33,7 +34,7 @@ void HeltecV4Board::onBeforeTransmit(void) {
 
 void HeltecV4Board::onAfterTransmit(void) {
   digitalWrite(P_LORA_TX_LED, LOW);   // turn TX LED off
-  loRaFEMControl.setTempTxBoost(false); // Reset one-shot Auto-PA boost back to user Eco/Turbo setting
+  loRaFEMControl.setTempTxBoost(false); // The next packet chooses its own boost.
   loRaFEMControl.setRxModeEnable();
 }
 
@@ -115,8 +116,10 @@ void HeltecV4Board::attachDynamicPrefs(KeyValueStore* prefs) {
 
   char radio_fem_txgain[8] = { 0 };
   if (_prefs->getByKey("fem_txgain", radio_fem_txgain, 7) && radio_fem_txgain[0] != 0) {
-    setLoRaFemTxPaEnabled(strcmp(radio_fem_txgain, "1") == 0);
+    _paMode = !strcmp(radio_fem_txgain, "2") ? 2 : !strcmp(radio_fem_txgain, "1") ? 1 : 0;
+    setLoRaFemTxPaEnabled(_paMode == 1);
   } else {
+    _paMode = 1;
     setLoRaFemTxPaEnabled(true);
   }
 }
@@ -154,20 +157,20 @@ bool HeltecV4Board::handleCommand(const char* command, uint32_t sender_timestamp
   }
 
   if (strcmp(command, "get radio.fem.txgain") == 0) {
-    sprintf(reply, "> %s", isLoRaFemTxPaEnabled() ? "on (turbo)" : "off (eco bypass)");
+    sprintf(reply, "> %s", _paMode == 2 ? "normal (auto)" :
+            (isLoRaFemTxPaEnabled() ? "on (turbo)" : "off (eco bypass)"));
     return true;
   }
-  if (memcmp(command, "set radio.fem.txgain ", 21) == 0) {
-    if (memcmp(&command[21], "on", 2) == 0) {
-      setLoRaFemTxPaEnabled(true);
-      if (_prefs) _prefs->setByKey("fem_txgain", "1");
-      strcpy(reply, "OK - LoRa FEM TX PA on (Turbo)");
-    } else if (memcmp(&command[21], "off", 3) == 0) {
-      setLoRaFemTxPaEnabled(false);
-      if (_prefs) _prefs->setByKey("fem_txgain", "0");
-      strcpy(reply, "OK - LoRa FEM TX PA off (Eco Bypass)");
+  if (strncmp(command, "set radio.fem.txgain ", 21) == 0) {
+    const char* value = ylgr::paPreference(command + 21);
+    if (!value) {
+      strcpy(reply, "Error: expected eco, normal or turbo");
+    } else if (!_prefs || !_prefs->setByKey("fem_txgain", value)) {
+      strcpy(reply, "Error: PA setting unavailable");
     } else {
-      strcpy(reply, "Error: state must be on or off");
+      _paMode = static_cast<uint8_t>(*value - '0');
+      setLoRaFemTxPaEnabled(_paMode == 1);
+      sprintf(reply, "OK - LoRa FEM TX PA %s", ylgr::paLabel(_paMode));
     }
     return true;
   }

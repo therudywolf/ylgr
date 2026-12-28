@@ -162,9 +162,9 @@ public:
 // Fixtures use synthetic data only. Coordinates, typography, animation and
 // overflow handling come from the firmware. Legacy aliases feed demo_sheet.py.
 using namespace cyber;
-static constexpr const char* version = "Ylgr v9.0.1";
-static const HomeView idle{"СВЯЗЬ",87,"RX 12с","5 пак/мин","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true};
-static const HomeView unread{"СВЯЗЬ",87,"ЛС 1  @0","СЕВЕР","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true};
+static constexpr const char* version = "Ylgr v9.0.2";
+static const HomeView idle{"СВЯЗЬ",87,"RX 12с","5 пак/мин","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true,PaEco};
+static const HomeView unread{"СВЯЗЬ",87,"ЛС 1  @0","СЕВЕР","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true,PaEco};
 
 static void drawHome(MockDisplay& d, HomeView v, uint32_t elapsed = UINT32_MAX) {
   d.startFrame();
@@ -436,21 +436,56 @@ int main(int argc, char** argv) {
   battery("ЗАРЯДКА","--","87%","--","07_12_charge");
 
   tab(ylgr::MENU,"МЕНЮ",shortVerTag(version));
-  const KvRow overview[]={{"PA / TX","ЭКО 16dBm",0},{"LED ЛС","НОЧЬ",0},{"BLE","СВЯЗЬ",0},{"Режим",profileName(ylgr::Phone),0}};
+  const KvRow overview[]={{"Усилитель",paName(PaNormal),0},{"LED ЛС","НОЧЬ",0},{"BLE","СВЯЗЬ",0},{"Режим",profileName(ylgr::Phone),0}};
   kv(d,overview,4);footer(d,"Удерж: открыть меню");save("08_01_overview");
-  menu(d,1,false,true,1,true,30,false,true);save("08_02_radio");
-  menu(d,4,false,true,1,true,30,false,true);save("08_03_led","07_menu_mid");
-  menu(d,7,false,true,1,true,30,false,true);save("08_04_screen");
-  menu(d,10,false,true,1,true,30,false,true);save("08_05_window");
-
-  menu(d,0,true,false,0,false,300,true,false);save("08_06_turbo");
-  menu(d,5,true,false,2,false,300,true,false);save("08_07_disabled");
-  menu(d,9,true,false,2,false,300,true,false);save("08_08_always");
-  menu(d,11,false,true,1,true,30,false,true);save("08_09_system");
-  menu(d,12,false,true,1,true,30,false,true);save("08_10_mode");
+  menu(d,1,PaEco,true,1,true,30,false,true);save("08_02_radio");
+  menu(d,4,PaEco,true,1,true,30,false,true);save("08_03_led","07_menu_mid");
+  menu(d,7,PaEco,true,1,true,30,false,true);save("08_04_screen");
+  menu(d,10,PaEco,true,1,true,30,false,true);save("08_05_window");
+  menu(d,5,PaTurbo,false,2,false,300,true,false);save("08_07_disabled");
+  menu(d,9,PaTurbo,false,2,false,300,true,false);save("08_08_always");
+  menu(d,11,PaEco,true,1,true,30,false,true);save("08_09_system");
+  menu(d,12,PaEco,true,1,true,30,false,true);save("08_10_mode");
   profiles(d,ylgr::Standalone,ylgr::Phone);save("08_11_phone");
   profiles(d,ylgr::Phone,ylgr::Standalone);save("08_12_standalone");
   profiles(d,ylgr::Coverage,ylgr::Coverage);save("08_13_coverage");
+
+  // Use stored bytes as inputs to catch accidental conversion of Normal to bool.
+  struct PaCase {
+    uint8_t mode, next;
+    const char *name, *transition, *homeFile, *menuFile, *alertFile;
+  };
+  const PaCase paCases[] = {
+    {0,2,"ЭКО","ЭКО > НОРМАЛ",nullptr,"08_14_eco","11_21_eco"},
+    {2,1,"НОРМАЛ","НОРМАЛ > ТУРБО","02_27_normal","08_15_normal","11_22_normal"},
+    {1,0,"ТУРБО","ТУРБО > ЭКО","02_28_turbo","08_06_turbo","11_20_turbo"}
+  };
+  for (const auto& test : paCases) {
+    if (nextPaMode(test.mode) != test.next || strcmp(paName(test.mode),test.name) ||
+        d.getTextWidth(paName(test.mode)) > 48 || d.getTextWidth(paAlert(test.mode)) > 118) {
+      fprintf(stderr,"Invalid PA mode, cycle or width for %s\n",test.name);
+      return 10;
+    }
+    if (test.homeFile) {
+      v=idle;v.paMode=test.mode;
+      drawHome(d,v);save(test.homeFile);
+    }
+    menu(d,0,test.mode,true,1,true,30,false,true);
+    MockDisplay expected;
+    band(expected,0,14,128,11);off(expected);
+    expected.drawTextRightAlign(126,16,test.transition);
+    for (int y=16;y<24;++y) {
+      if (memcmp(&d.fb[y][20],&expected.fb[y][20],108)) {
+        fprintf(stderr,"Wrong PA menu transition for %s\n",test.name);
+        return 11;
+      }
+    }
+    save(test.menuFile);
+    menu(d,0,test.mode,true,1,true,30,false,true);
+    alert(d,paAlert(test.mode));save(test.alertFile);
+  }
+  menu(d,0,PaNormal,true,1,true,30,false,true);
+  alert(d,kPaError);save("11_23_pa_error");
 
   dialog(d,Dialog::Mow);save("09_01_mow");
   dialog(d,Dialog::Reboot);save("09_02_reboot");
@@ -493,14 +528,13 @@ int main(int argc, char** argv) {
   notice("Ошибка трассы","11_12_trace_error");
   notice("Канал: без ACK","11_13_channel");
   auto hubNotice=[&](const char* text,const char* file){remote(d,0,false);alert(d,text);save(file);};
-  auto setting=[&](const char* text,const char* file){menu(d,4,false,true,1,true,120,false,true);alert(d,text);save(file);};
+  auto setting=[&](const char* text,const char* file){menu(d,4,PaEco,true,1,true,120,false,true);alert(d,text);save(file);};
   hubNotice("Запрос недоступен","11_14_hub_unavailable");
   hubNotice("Автостоп: 30 мин","11_15_stop");
   setting("МСК применён","11_16_mow");
   setting("Экран: 120 сек","11_17_screen");
   setting("LED ЛС: тихо 23-08","11_18_led");
   setting("BLE окно: ВКЛ","11_19_window");
-  setting("PA: ТУРБО (28dBm)","11_20_turbo");
 
   tab(ylgr::CHANNELS,"КАНАЛЫ","0");scene(d,"Нет каналов","в памяти");footer(d,"1x далее");save("12_01_empty");
   const ListRow channels[]={{"00 Public",nullptr},{"03 #Лес","+2"},{"12 #Северный патруль","+1"}};

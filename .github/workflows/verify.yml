@@ -52,6 +52,15 @@ jobs:
       - name: Restore the upstream clones from the patch series and compare trees
         run: python scripts/sources.py restore
 
+      - name: Pager PA modes and packet queue on the host
+        run: |
+          g++ -std=c++17 -O1 -Wall -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie \
+            -Itools/repeater_bench/relay_stubs -IMeshCore/src -IMeshCore/test/mocks -IMeshCore/examples/companion_radio \
+            tools/release_check/pager_pa.cpp MeshCore/src/Dispatcher.cpp MeshCore/src/Packet.cpp \
+            MeshCore/src/helpers/StaticPoolPacketManager.cpp -o "$RUNNER_TEMP/ylgr-pa"
+          "$RUNNER_TEMP/ylgr-pa"
+          node tools/pager_demo/test.mjs
+
       - name: Pair contracts and repeater recovery, including RF disabled
         run: |
           g++ -std=c++17 -Wall -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie \

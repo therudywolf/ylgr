@@ -4,6 +4,21 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Pager v9.0.2 — 2026-12-28
+
+### Added
+
+- Heltec V4.2 pagers with the GC1109 can switch between Eco, Normal and Turbo. Hold the PA row in the menu to cycle through them. The home screen shows the saved mode. Previous Eco and Turbo selections keep their numeric values.
+- Normal boosts only the selected outgoing text or command on retry or on a recently weak link. SOS can temporarily override all three modes without changing the saved selection.
+- The [MOW profile](docs/integrations/meshcoretel_mow.json) provides the matching receive settings for Vitnir SDR.
+
+### Fixed
+
+- A queued retry can no longer boost an unrelated packet. Failed sends, timeouts and reused packet slots cannot leak a boost request.
+- Reject invalid TX power and report failures when applying or saving changes. Preserve the previous settings file if a write fails.
+
+2026-12-28 10:45 MSK | Pager PA modes and queue, OLED preview, demo and host tests | Previous source revision 27cc709 and pager-v9.0.1 | Check the selected mode and driver status after startup.
+
 ## Hub v7.3.6 — 2026-12-28 (source only)
 
 ### Fixed

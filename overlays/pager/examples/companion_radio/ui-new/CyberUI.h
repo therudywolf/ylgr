@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <helpers/ui/DisplayDriver.h>
+#include <helpers/YlgrPa.h>
 #include "EclipseFrames.h"
 #include "EclipseMotion.h"
 
@@ -213,6 +214,34 @@ inline void mail(DisplayDriver& d, int x, int y) {
   }
 }
 
+// The saved PA mode describes a policy, not measured output power.
+// Keep the original Eco/Turbo values when cycling through Normal.
+enum PaMode : uint8_t {
+  PaEco = static_cast<uint8_t>(ylgr::PaMode::Eco),
+  PaTurbo = static_cast<uint8_t>(ylgr::PaMode::Turbo),
+  PaNormal = static_cast<uint8_t>(ylgr::PaMode::Normal)
+};
+inline uint8_t nextPaMode(uint8_t mode) {
+  return ylgr::nextPa(mode);
+}
+inline const char* paName(uint8_t mode) {
+  switch (mode) {
+    case PaEco: return "ЭКО";
+    case PaNormal: return "НОРМАЛ";
+    case PaTurbo: return "ТУРБО";
+    default: return "?";
+  }
+}
+constexpr const char* kPaError = "Ошибка режима PA";
+inline const char* paAlert(uint8_t mode) {
+  switch (mode) {
+    case PaEco: return "ЭКО: PA только SOS";
+    case PaNormal: return "НОРМАЛ: PA авто";
+    case PaTurbo: return "ТУРБО: PA всегда";
+    default: return kPaError;
+  }
+}
+
 struct HomeView {
   const char* ble;
   int pct;
@@ -224,6 +253,7 @@ struct HomeView {
   bool mention;
   uint32_t elapsed;
   bool canRead;
+  uint8_t paMode;
 };
 inline void wolf(DisplayDriver& d, uint32_t age, int rows = 62) {
   on(d);
@@ -259,9 +289,11 @@ inline void home(DisplayDriver& d, const HomeView& v) {
   }
   band(d, 1, 14, 66, 12);
   off(d); fit(d, 4, 16, 60, v.card);
-  on(d); fit(d, 2, 30, 66, v.detail);
-  fit(d, 2, 43, 66, v.lower);
-  fit(d, 2, 54, 66, v.bottom);
+  on(d); fit(d, 2, 28, 66, v.detail);
+  fit(d, 2, 37, 66, v.lower);
+  fit(d, 2, 46, 18, "PA");
+  fit(d, 20, 46, 48, paName(v.paMode));
+  fit(d, 2, 55, 66, v.bottom);
 }
 
 inline void popup(DisplayDriver& d, const char* title, const char* text, bool incoming = false) {
@@ -398,13 +430,15 @@ inline void picker(DisplayDriver& d, const char* title, const ListRow* rows, int
   list(d, rows, count, idx);
   footer(d, "1x вниз  Уд выбор");
 }
-inline void menu(DisplayDriver& d, int idx, bool turbo, bool mow, int led, bool ble,
+inline void menu(DisplayDriver& d, int idx, uint8_t paMode, bool mow, int led, bool ble,
                  unsigned seconds, bool keepOn, bool window) {
   static const char* modes[] = {"ВКЛ", "НОЧЬ", "ВЫКЛ"};
   char timeout[16];
   snprintf(timeout, sizeof(timeout), "%u с", seconds);
+  char pa[32];
+  snprintf(pa, sizeof(pa), "%s > %s", paName(paMode), paName(nextPaMode(paMode)));
   const ListRow rows[] = {
-    {"PA", turbo ? "ТУРБО > ЭКО" : "ЭКО > ТУРБО"},
+    {"PA", pa},
     {"Маяк в сеть", nullptr}, {"Поиск репитеров", nullptr},
     {"Профиль МСК", mow ? "OK" : "!!"}, {"LED для ЛС", modes[led % 3]},
     {"BLE", ble ? "ВКЛ > ВЫКЛ" : "ВЫКЛ > ВКЛ"},

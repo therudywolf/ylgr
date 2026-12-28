@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline compatibility checks for this Ylgr pair. No device or network access."""
 from pathlib import Path
+import json
 import re
 import struct
 import sys
@@ -83,7 +84,12 @@ def main():
     require("path.hash.mode " in cli and "path_hash_mode + 1" in hub, "wire hash width")
     require('meshcore/%s/%s/%s' in mqtt and "isUnsetIataValue" in mqtt
             and "hasTimeSync()" in mqtt and "isWifiConnected()" in mqtt, "observer gates")
-    print("PASS MOW: 868.731 MHz, 62.5 kHz, SF7, CR4/7, path 2 bytes; independent hash and IATA")
+    preset = json.loads(read(ROOT / "docs/integrations/meshcoretel_mow.json"))
+    require((preset["id"], preset["freq_hz"], preset["bw_khz"], preset["sf"], preset["cr"],
+             preset["path_hash_bytes"]) == ("meshcoretel_mow", 868731018, 62.5, 7, "4/7", 2),
+            "Vitnir SDR MOW preset")
+    require(preset["symbol_ms"] == 2 ** preset["sf"] / preset["bw_khz"], "MOW symbol time")
+    print("PASS MOW: 868.731 MHz, 62.5 kHz, SF7, CR4/7, path 2 bytes; Vitnir SDR and symbol time")
     require("TXT_TYPE_CLI_DATA, cmd" in pager and "TXT_TYPE_CLI_DATA" in hub, "CLI type")
     require("command[2] == '|'" in hub and 'get wifi.status' in hub, "CLI correlation")
     require("REQ_TYPE_GET_STATUS" in pager and "REQ_TYPE_GET_STATUS" in hub, "STATUS type")

@@ -6,6 +6,7 @@ const html=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const src=html.split('<script>')[1].split('</script>')[0];
 new Function(src);
 assert.doesNotMatch(src,/\b(fetch|XMLHttpRequest|WebSocket|navigator|indexedDB)\b/);
+assert.doesNotMatch(src,/S\.turbo\b|ЭКО 16 dBm|ЭКО > ТУРБО|v8\.4\.\d+/);
 const engine=src.split('// DOM adapter')[0];
 const test=()=>{
  const sub=name=>assert.equal(S.sub,name);
@@ -29,6 +30,35 @@ const test=()=>{
   start();setMode(mode);
   assert.equal(new Set(nav()).size,7);assert.equal(S.ble,mode==='phone'?'link':'off');
   for(const tab of nav()){assert.equal(S.tab,tab);frame();tap()}assert.equal(S.tab,0);
+ }
+ assert.equal(version,'v9.0.2');
+ const homePa=name=>{
+  assert.equal(S.tab,0);sub('');frame();
+  const expected=newD();
+  expected.str(2,46,'PA');expected.str(20,46,name);
+  const strip=d=>d.a.slice(46,53).map(row=>row.slice(0,68));
+  assert.deepEqual(strip(draw()),strip(expected));
+ };
+ start();homePa('ЭКО');
+ for(const [from,to,id,alert] of [['ЭКО','НОРМАЛ',2,'НОРМАЛ: PA авто'],['НОРМАЛ','ТУРБО',1,'ТУРБО: PA всегда'],['ТУРБО','ЭКО',0,'ЭКО: PA только SOS']]){
+  for(let n=0;n<6;n++)tap();
+  assert.equal(S.tab,6);frame();hold();sub('settings');
+  assert.equal(rows()[0],'PA|'+from+' > '+to);frame();
+  hold();assert.equal(S.pa,id);assert.equal(S.toast.body,alert);frame();wait(1500);frame();
+  back();back();homePa(to);
+  for(const mode of ['solo','walk','phone']){setMode(mode);homePa(to)}
+  assert.equal(paStatus('channel',-1),id===1?'PA вкл':'PA выкл');
+  assert.equal(paStatus('dm',0),id===1?'PA вкл':'PA выкл');
+  assert.equal(paStatus('dm'),id===1?'PA вкл':'PA выкл');
+  eventAction('sos');hold();assert.match(S.log,/PA вкл/);wait(2100);tap();homePa(to);
+ }
+ for(const id of [0,2,1]){
+  start(2);S.pa=id;S.radio='retry';hold();hold();hold();hold();
+  assert.equal(ack()[1],'Север');assert(S.log.endsWith(id===1?'PA вкл':'PA выкл'));
+  wait(1100);assert.deepEqual(ack(),['Повтор','Север']);assert(S.log.endsWith(id===0?'PA выкл':'PA вкл'));
+  homePa(paModes[id].name);
+  start(2);S.pa=id;hold();tap();hold();hold();hold();
+  assert.equal(ack()[1],'Ветер');assert(S.log.endsWith(id===0?'PA выкл':'PA вкл'));
  }
  start();assert.equal(S.pin,'');hold();sub('pins');tap();hold();assert.equal(S.pin,'shore');frame();
  hold();sub('remote');assert.equal(rows().length,4);assert(!rows().join().includes('Wi-Fi'));select(3);sub('');
@@ -83,6 +113,6 @@ const test=()=>{
  assert.equal(S.channels[0].badge,1);tap();tap();assert.equal(S.channels[0].badge,0);
  start();pin('shore');shortcuts(groups.findIndex(([title])=>title==='Хаб'),0);assert(relay().admin);back();back();assert.equal(relay().id,'shore');
  start(6);hold();select(10);hold();sub('release');
- console.log('OK: '+count+' gallery entries, 3 profiles, 7 tabs, pin, channels, routes, lists, paths, ACK, SOS, display, BLE, pixels');
+ console.log('OK: '+count+' gallery entries, 3 profiles, 3 PA modes, 7 tabs, pin, channels, routes, lists, paths, ACK, SOS, display, BLE, pixels');
 };
 runInNewContext(engine+'\n('+test.toString()+')()', {atob,assert,console},{timeout:12000});
