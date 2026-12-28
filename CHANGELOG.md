@@ -4,7 +4,9 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Pager v9.0.1 — 2026-12-28 (unreleased)
+## Pager v9.0.1 — 2026-12-28
+
+This release contains the public Heltec V4 pager build. Hub v7.3.5 is available as source only. Both versions passed PC tests. Hardware validation is pending.
 
 ### Fixed
 
@@ -22,12 +24,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+2026-12-28 06:26 MSK | Prepared the pager v9.0.1 release and source-only hub v7.3.5 | Release notes, both READMEs and regional documentation | The previous pager is tagged pager-v9.0.0 | Verify the published checksum and test on hardware separately.
+
 2026-12-28 05:25 MSK | Extended offline power and paired device checks, verified local hook isolation and updated release instructions | tools/release_check, verify workflow, README and docs | Restore the previous release snapshot for source rollback | Validate the candidate on hardware before field release.
 
-### Verification
+### Verification before the v9.0.1 and v7.3.5 fixes
 
-- Compiled the pager power logic with a virtual clock. Covered a missed BLE advertising window, reconnection, manual radio shutdown, USB wake, simulated charger transitions and Light Sleep gates. An activity event at exactly tick zero can postpone auto-sleep until the next event.
-- Exercised the hub status response and the pager parser together, including guest status, simultaneous phone queries, stale replies, CLI access and UTF-8. Overlapping logins to one peer remain ambiguous. The shipped firmware is unchanged.
+- Compiled the pager power logic with a virtual clock. Covered a missed BLE advertising window, reconnection, manual radio shutdown, USB wake, simulated charger transitions and Light Sleep gates. An activity event at exactly tick zero delayed auto-sleep until the next event in v9.0.0.
+- Exercised the hub status response and the pager parser together, including guest status, simultaneous phone queries, stale replies, CLI access and UTF-8. Overlapping logins to one peer were ambiguous before the paired update.
 
 2026-12-28 04:22 MSK | Compared the pager and repeater with MeshCoreTel MOW and checked their wire formats | [Regional guide](docs/MESHCORETEL.md), [pair checks](tools/release_check/README.md), pager browser test | Revert the guide and test changes independently of firmware | Confirm the saved device profiles and observer activity during hardware acceptance.
 
