@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 05:58:45 +0300
+Subject: [PATCH] fix(repeater): echo opt-in LOGIN attempt IDs in v7.3.5
+
+---
+ examples/simple_repeater/MyMesh.cpp   | 19 ++++++++++++++-----
+ examples/simple_repeater/MyMesh.h     |  3 ++-
+ meshcoretel-docs/custom-cli.md        |  4 ++++
+ variants/eastmesh_mqtt/platformio.ini |  4 ++--
+ 4 files changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index 19de832..acbd29e 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -421,7 +421,8 @@ void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
+ #endif
+ }
+ 
+-uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood) {
++uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp,
++                               const uint8_t* data, size_t data_len, bool is_flood) {
+   ClientInfo* client = NULL;
+   if (data[0] == 0) {   // blank password, just check if sender is in ACL
+     client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
+@@ -439,7 +440,7 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
+       perms = PERM_ACL_GUEST;
+     } else {
+ #if MESH_DEBUG
+-      MESH_DEBUG_PRINTLN("Invalid password: %s", data);
++      MESH_DEBUG_PRINTLN("Login rejected");
+ #endif
+       return 0;
+     }
+@@ -473,9 +474,16 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
+   reply_data[5] = 0;  // Legacy: was recommended keep-alive interval (secs / 16)
+   reply_data[6] = client->isAdmin() ? 1 : 0;
+   reply_data[7] = client->permissions;
+-  getRNG()->random(&reply_data[8], 4);   // random blob to help packet-hash uniqueness
+   reply_data[12] = FIRMWARE_VER_LEVEL;  // New field
+-
++  // Only an explicit extension after the password terminator opts in.
++  // Preserve server time, ACL, firmware level and the original legacy frame.
++  const uint8_t* end = static_cast<const uint8_t*>(memchr(data, 0, data_len));
++  if (end && data_len - (end - data) >= 8 && end[1] == 'Y' && end[2] == 'L' && end[3] == 1) {
++    memcpy(reply_data + 8, end + 4, 4);
++    memcpy(reply_data + 13, end + 1, 3);
++    return 16;
++  }
++  getRNG()->random(&reply_data[8], 4);
+   return 13;  // reply length
+ }
+ 
+@@ -972,6 +980,7 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
+                             uint8_t *data, size_t len) {
+   if (packet->getPayloadType() == PAYLOAD_TYPE_ANON_REQ) { // received an initial request by a possible admin
+                                                            // client (unknown at this stage)
++    if (len < 4 || len >= MAX_PACKET_PAYLOAD) return;
+     uint32_t timestamp;
+     memcpy(&timestamp, data, 4);
+ 
+@@ -980,7 +989,7 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
+ 
+     reply_path_len = -1;
+     if (data[4] == 0 || data[4] >= ' ') {   // is password, ie. a login request
+-      reply_len = handleLoginReq(sender, secret, timestamp, &data[4], packet->isRouteFlood());
++      reply_len = handleLoginReq(sender, secret, timestamp, &data[4], len - 4, packet->isRouteFlood());
+     } else if (data[4] == ANON_REQ_TYPE_REGIONS && packet->isRouteDirect()) {
+       reply_len = handleAnonRegionsReq(sender, timestamp, &data[5]);
+     } else if (data[4] == ANON_REQ_TYPE_OWNER && packet->isRouteDirect()) {
+diff --git a/examples/simple_repeater/MyMesh.h b/examples/simple_repeater/MyMesh.h
+index c4676ac..e1424d5 100644
+--- a/examples/simple_repeater/MyMesh.h
++++ b/examples/simple_repeater/MyMesh.h
+@@ -213,7 +213,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
+   bool appendJsonNeighbours(char* reply, size_t reply_size, size_t& offset) const;
+   bool appendJsonSensors(char* reply, size_t reply_size, size_t& offset, const WebSensorSnapshot& snapshot) const;
+   uint16_t getBatteryMilliVolts(bool force_refresh = false);
+-  uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood);
++  uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp,
++                         const uint8_t* data, size_t data_len, bool is_flood);
+   uint8_t handleAnonRegionsReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
+   uint8_t handleAnonOwnerReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
+   uint8_t handleAnonClockReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
+diff --git a/meshcoretel-docs/custom-cli.md b/meshcoretel-docs/custom-cli.md
+index 021185e..18ef1bd 100644
+--- a/meshcoretel-docs/custom-cli.md
++++ b/meshcoretel-docs/custom-cli.md
+@@ -1,5 +1,9 @@
+ # Пользовательские команды CLI
+ 
++## Ylgr v7.3.5 · LOGIN
++
++При входе с пейджера v9.0.1 репитер возвращает метку конкретной попытки. Время сервера, права и версия протокола остаются на прежних местах. Запрос без явного расширения получает прежний 13-байтный ответ. Новых команд и настроек не требуется.
++
+ ## Ylgr v7.3.4 · Heltec V4.3
+ 
+ - `set tx` принимает целое число от -9 до 22 дБм. При чтении старых настроек значение ограничивается тем же диапазоном. Это мощность SX1262 до внешнего усилителя.
+diff --git a/variants/eastmesh_mqtt/platformio.ini b/variants/eastmesh_mqtt/platformio.ini
+index 88ab9f4..645d977 100644
+--- a/variants/eastmesh_mqtt/platformio.ini
++++ b/variants/eastmesh_mqtt/platformio.ini
+@@ -250,8 +250,8 @@ build_flags =
+   -D MQTT_DEFAULT_IATA='"UNSET"'
+   -D CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=1
+   -D ARDUINO_USB_CDC_ON_BOOT=1
+-  -D FIRMWARE_VERSION='"Ylgr v7.3.4 by RudyWolf"'
+-  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.4"'
++  -D FIRMWARE_VERSION='"Ylgr v7.3.5 by RudyWolf"'
++  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.5"'
+ build_src_filter = ${heltec_v4_oled.build_src_filter}
+   +<helpers/mqtt/*.cpp>
+   +<helpers/web/*.cpp>

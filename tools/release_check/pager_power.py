@@ -36,7 +36,7 @@ def extract():
     }
     # Pin only the exercised fragments. Review both boundaries and stubs on changes.
     digest = sha256("\0".join(parts.values()).encode()).hexdigest()
-    if digest != "09ce7dff0190b3de4a39d2cdaa0d1feea00f79577d7514a01bcb54c800c89b94":
+    if digest != "3b023c16216cfb0cb754016d76703bf73a497e0bfe2d79a00a35d87e04c7a3fe":
         raise ValueError(f"pager power source changed, review host coverage ({digest})")
     return parts
 

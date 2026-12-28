@@ -10,7 +10,7 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. Пейджер v9.0.0 выпущен. Для репитера v7.3.4 подготовлены исходники и стенд. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
+Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. Стабильный выпуск пейджера остаётся v9.0.0. Кандидаты v9.0.1 и v7.3.5 исправляют автосон BLE и обработку запоздалого LOGIN. Приёмка на платах ещё впереди. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
 
 *Ylgr* по-древнескандинавски «волчица». Раньше проект назывался MeshWolf.
 
@@ -97,7 +97,7 @@ python scripts/build.py pager               # или repeater
 ## Раскладка
 
 ```text
-patches/pager/, patches/repeater/   серии из 5 и 3 патчей, базы и деревья в sources.json
+patches/pager/, patches/repeater/   серии из 6 и 4 патчей, базы и деревья в sources.json
 overlays/pager/, overlays/repeater/ изменённые файлы целиком, как после патча: читать и сравнивать
 scripts/                            build.py, sources.py, flash_safe.py, flash_repeater_safe.py, check.py, генераторы шрифта и иконки
 tools/ui_preview/                   экраны OLED на ПК из реального кода C++
@@ -118,7 +118,7 @@ python3 -IB tools/release_check/pager_power.py
 python3 -IB tools/release_check/pair_flow.py
 ```
 
-После восстановления клонов в корень проекта можно запустить [стенд репитера](tools/repeater_bench/README.md) и нативные тесты пейджера. В профиле `native` версии v9.0.0 активен 101 тест.
+После восстановления клонов в корень проекта можно запустить [стенд репитера](tools/repeater_bench/README.md) и нативные тесты пейджера. В профиле `native` версии v9.0.1 активны 112 тестов.
 
 ```sh
 python3 -IB tools/repeater_bench/run.py --sanitize --with-rf-kill

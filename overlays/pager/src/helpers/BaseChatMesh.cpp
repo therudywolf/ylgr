@@ -617,11 +617,12 @@ bool BaseChatMesh::importContact(const uint8_t src_buf[], uint8_t len) {
   return false; // error
 }
 
-int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, uint32_t& est_timeout) {
+int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, uint32_t& est_timeout,
+                            const uint32_t* attempt) {
   mesh::Packet* pkt;
   {
     int tlen;
-    uint8_t temp[24];
+    uint8_t temp[4 + 15 + 1 + 3 + 4];
     uint32_t now = getRTCClock()->getCurrentTimeUnique();
     memcpy(temp, &now, 4);   // mostly an extra blob to help make packet_hash unique
     if (recipient.type == ADV_TYPE_ROOM) {
@@ -633,6 +634,16 @@ int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, 
       int len = strlen(password); if (len > 15) len = 15;  // max 15 chars currently
       memcpy(&temp[4], password, len);
       tlen = 4 + len;
+      if (attempt && recipient.type == ADV_TYPE_REPEATER) {
+        // Old repeaters read a NUL-terminated password. Request the echo
+        // after that terminator, without changing the timestamp used by ACL.
+        temp[tlen++] = 0;
+        temp[tlen++] = 'Y';
+        temp[tlen++] = 'L';
+        temp[tlen++] = 1;
+        memcpy(temp + tlen, attempt, sizeof(*attempt));
+        tlen += sizeof(*attempt);
+      }
     }
 
     pkt = createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, self_id, recipient.id, recipient.getSharedSecret(self_id), temp, tlen);

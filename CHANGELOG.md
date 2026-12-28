@@ -4,6 +4,22 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Pager v9.0.1 — 2026-12-28 (unreleased)
+
+### Fixed
+
+- A BLE activity timestamp of zero is valid at startup and when the 32-bit millisecond counter rolls over. The pager now enters automatic sleep after the same 15-minute idle period in both cases.
+- A repeater login has a per-attempt identifier. Late replies to a superseded, cancelled or expired login cannot grant a role on a paired v7.3.5 hub. The app still receives the original server timestamp and role fields.
+- With older hubs, allow a single unambiguous login. After an unanswered attempt, unmarked replies during a rapid retry are ignored. Wait at least 60 seconds after the last attempt and until its timeout has elapsed before retrying.
+
+## Hub v7.3.5 — 2026-12-28 (unreleased)
+
+### Fixed
+
+- Echo the requested login identifier to Ylgr v9.0.1. Requests without the opt-in marker still get the original 13-byte reply. The access list and server-side authorization rules are unchanged.
+
+2026-12-28 06:00 MSK | Paired login and BLE timer fixes | Both firmware series, host fixtures and release notes | Restore the previous paired series from 00fe762 | Validate on devices after separate approval.
+
 ## Unreleased
 
 2026-12-28 05:25 MSK | Extended offline power and paired device checks, verified local hook isolation and updated release instructions | tools/release_check, verify workflow, README and docs | Restore the previous release snapshot for source rollback | Validate the candidate on hardware before field release.

@@ -2817,7 +2817,8 @@ void UITask::loop() {
       if (isBluetoothEnabled()) disableBluetooth();
       ble_win_next_ms = millis() + 600000UL;
     }
-  } else if (isBluetoothEnabled() && last_ble_activity_ms != 0 && (millis() - last_ble_activity_ms > 900000UL)) {
+  } else if (isBluetoothEnabled() && (millis() - last_ble_activity_ms > 900000UL)) {
+    // begin() initializes the timer. Tick zero is valid at boot and after wraparound.
     disableBluetooth();
     ble_auto_slept = true;
     ble_win_next_ms = millis() + 600000UL;

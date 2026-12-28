@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 05:58:44 +0300
+Subject: [PATCH] fix(pager): correlate LOGIN and allow BLE tick zero in v9.0.1
+
+---
+ examples/companion_radio/MyMesh.cpp           |  25 ++-
+ examples/companion_radio/YlgrPendingRequest.h | 129 +++++++++++++--
+ examples/companion_radio/ui-new/UITask.cpp    |   3 +-
+ src/helpers/BaseChatMesh.cpp                  |  15 +-
+ src/helpers/BaseChatMesh.h                    |   3 +-
+ test/test_ylgr_login/test_login.cpp           | 149 ++++++++++++++++++
+ variants/heltec_v4/platformio.ini             |   2 +-
+ 7 files changed, 300 insertions(+), 26 deletions(-)
+ create mode 100644 test/test_ylgr_login/test_login.cpp
+
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index fe28e9b5..2b878896 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -344,6 +344,7 @@ uint8_t MyMesh::getAutoAddMaxHops() const {
+ }
+ 
+ void MyMesh::onContactOverwrite(const uint8_t* pub_key) {
++  pending_phone.cancelLogin(pub_key);
+   hub_access.revoke(pub_key);
+   _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE); // delete from storage
+   if (_serial && _serial->isConnected()) {
+@@ -703,6 +704,9 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data,
+   uint32_t tag;
+   memcpy(&tag, data, 4);
+   auto matched = pending_phone.take(contact.id.pub_key, tag, data, len, millis());
++  // An old echo is not unsolicited telemetry or a reply to a route probe.
++  if (matched == YlgrPendingRequest::None && contact.type == ADV_TYPE_REPEATER &&
++      pending_phone.discardUnmatchedLogin(contact.id.pub_key, data, len, millis())) return;
+ 
+   if (matched == YlgrPendingRequest::Login) {
+     if (contact.type == ADV_TYPE_REPEATER) hub_access.matched(contact.id.pub_key, data, len);
+@@ -800,7 +804,8 @@ bool MyMesh::onContactPathRecv(ContactInfo& contact, uint8_t* in_path, uint8_t i
+   // Record a probe only after the new route was installed. An embedded ACK
+   // from the same contact can also update the path but never answers a probe.
+   const bool accepted = BaseChatMesh::onContactPathRecv(contact, in_path, in_path_len, out_path, out_path_len, extra_type, extra, extra_len);
+-  if (accepted && _listener && extra_type == PAYLOAD_TYPE_RESPONSE && extra_len > 4) {
++  if (accepted && _listener && extra_type == PAYLOAD_TYPE_RESPONSE && extra_len > 4 &&
++      !YlgrPendingRequest::taggedLogin(extra, extra_len)) {
+     uint32_t tag;
+     memcpy(&tag, extra, sizeof(tag));
+     _listener->onProbePath(contact, tag);
+@@ -1084,6 +1089,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     _serial->writeFrame(out_frame, i);
+   } else if (cmd_frame[0] == CMD_APP_START &&
+              len >= 8) { // sent when app establishes connection, respond with node ID
++    pending_phone.cancelLogin();
+     //  cmd_frame[1..7]  reserved future
+     char *app_name = (char *)&cmd_frame[8];
+     cmd_frame[len] = 0; // make app_name null terminated
+@@ -1360,6 +1366,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     uint8_t *pub_key = &cmd_frame[1];
+     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+     if (recipient && removeContact(*recipient)) {
++      pending_phone.cancelLogin(pub_key);
+       hub_access.revoke(pub_key);
+       _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE);
+       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+@@ -1553,6 +1560,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+         mesh::LocalIdentity identity;
+         identity.readFrom(&cmd_frame[1], 64);
+         if (_store->saveMainIdentity(identity)) {
++          pending_phone.cancelLogin();
+           hub_access = {};
+           self_id = identity;
+           writeOKFrame();
+@@ -1589,17 +1597,25 @@ void MyMesh::handleCmdFrame(size_t len) {
+   } else if (cmd_frame[0] == CMD_SEND_LOGIN && len >= 1 + PUB_KEY_SIZE) {
+     uint8_t *pub_key = &cmd_frame[1];
+     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
++    // Cancel even if lookup, allocation or transmission of the retry fails.
++    pending_phone.cancelLogin();
+     hub_access.revoke(pub_key);
+     char *password = (char *)&cmd_frame[1 + PUB_KEY_SIZE];
+     cmd_frame[len] = 0; // ensure null terminator in password
+     if (recipient) {
+       uint32_t est_timeout;
+-      int result = sendLogin(*recipient, password, est_timeout);
++      const bool repeater = recipient->type == ADV_TYPE_REPEATER;
++      const uint32_t attempt = repeater ? pending_phone.nextLoginTag(*getRNG()) : 0;
++      int result = sendLogin(*recipient, password, est_timeout, repeater ? &attempt : nullptr);
+       if (result == MSG_SEND_FAILED) {
+         writeErrFrame(ERR_CODE_TABLE_FULL);
+       } else {
+-        pending_phone.begin(YlgrPendingRequest::Login, recipient->id.pub_key, 0, millis(), est_timeout);
+-        if (recipient->type == ADV_TYPE_REPEATER) hub_access.begin(recipient->id.pub_key);
++        if (repeater) {
++          pending_phone.beginRepeaterLogin(recipient->id.pub_key, attempt, millis(), est_timeout);
++          hub_access.begin(recipient->id.pub_key);
++        } else {
++          pending_phone.begin(YlgrPendingRequest::Login, recipient->id.pub_key, 0, millis(), est_timeout);
++        }
+         out_frame[0] = RESP_CODE_SENT;
+         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
+         memcpy(&out_frame[2], recipient->id.pub_key, 4);
+@@ -1754,6 +1770,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     }
+   } else if (cmd_frame[0] == CMD_LOGOUT && len >= 1 + PUB_KEY_SIZE) {
+     uint8_t *pub_key = &cmd_frame[1];
++    pending_phone.cancelLogin(pub_key);
+     hub_access.revoke(pub_key);
+     stopConnection(pub_key);
+     writeOKFrame();
+diff --git a/examples/companion_radio/YlgrPendingRequest.h b/examples/companion_radio/YlgrPendingRequest.h
+index 698f19f4..bcc88680 100644
+--- a/examples/companion_radio/YlgrPendingRequest.h
++++ b/examples/companion_radio/YlgrPendingRequest.h
+@@ -11,12 +11,87 @@ public:
+ 
+   void begin(Kind kind, const uint8_t* key, uint32_t tag, uint32_t now, uint32_t timeout) {
+     _kind = kind;
++    _loginPeer = nullptr;
+     memcpy(_key, key, sizeof(_key));
+     _tag = tag;
+     _start = now;
+     _timeout = timeout;
+   }
+ 
++  // A correlation ID, not an access token. Seed once per run so sequential
++  // requests cannot collide even if the RNG or clock repeats a value.
++  template<class Random>
++  uint32_t nextLoginTag(Random& random) {
++    if (!_seeded) {
++      random.random(reinterpret_cast<uint8_t*>(&_sequence), sizeof(_sequence));
++      _seeded = true;
++    }
++    return ++_sequence;
++  }
++
++  void beginRepeaterLogin(const uint8_t* key, uint32_t attempt, uint32_t now, uint32_t timeout) {
++    begin(Login, key, attempt, now, timeout);
++    // Keep legacy uncertainty across A -> B -> A and unrelated phone requests.
++    // A missing response cannot be matched to a second untagged login.
++    LegacyPeer* peer = nullptr;
++    LegacyPeer* available = nullptr;
++    for (auto& previous : _recent) {
++      if (previous.used && !memcmp(previous.key, key, PUB_KEY_SIZE)) {
++        peer = &previous;
++        break;
++      }
++      if (!previous.used || (!previous.tagged && previous.elapsed(now))) available = &previous;
++    }
++    if (!peer) {
++      // Prefer an unused slot. If every record is recent, continue to
++      // accept exact echoes but do not guess at the identity of old replies.
++      if (!available) {
++        available = &_recent[_replace++ % PeerCount];
++        _overflow = true;
++        _overflowAt = now;
++      }
++      peer = available;
++      *peer = {};
++      memcpy(peer->key, key, PUB_KEY_SIZE);
++      peer->used = true;
++    }
++    if (_overflow && now - _overflowAt >= QuietMs) _overflow = false;
++    // Older servers can restart with an earlier RTC. Do not retain a
++    // duplicate-suppression clock forever after a quiet interval.
++    if (peer->elapsed(now)) peer->answered = false;
++    _allowLegacy = !_overflow && !peer->tagged && (!peer->unanswered || peer->elapsed(now));
++    peer->started = now;
++    peer->guard = timeout > QuietMs ? timeout : QuietMs;
++    peer->unanswered = true;
++    _loginPeer = peer;
++  }
++
++  void cancelLogin(const uint8_t* key = nullptr) {
++    if (_kind == Login && (!key || !memcmp(_key, key, PUB_KEY_SIZE))) _kind = None;
++  }
++
++  static bool taggedLogin(const uint8_t* data, uint8_t len) {
++    // Binary owner replies may contain the same two letters in a name.
++    // Match the envelope, not just the marker, before reserving this reply.
++    return len >= 15 && len < 16 + CIPHER_BLOCK_SIZE && data[4] == 0 &&
++           data[5] == 0 && data[6] <= 1 && (data[6] == 1) == ((data[7] & 3) == 3) &&
++           data[13] == 'Y' && data[14] == 'L' &&
++           (len == 15 || (data[15] == 1 && padded(data, len, 16)));
++  }
++
++  // An ambiguous legacy reply must not become an unsolicited phone frame.
++  // Keep the filter local to peers with an unanswered login. An unrelated
++  // matched phone command always takes precedence over this heuristic.
++  bool discardUnmatchedLogin(const uint8_t* key, const uint8_t* data, uint8_t len, uint32_t now) const {
++    if (taggedLogin(data, len)) return true;
++    if (!isLoginSuccess(data, len)) return false;
++    for (const auto& peer : _recent) {
++      if (peer.used && peer.unanswered && !peer.elapsed(now) &&
++          !memcmp(key, peer.key, PUB_KEY_SIZE)) return true;
++    }
++    return false;
++  }
++
+   Kind take(const uint8_t* key, uint32_t tag, const uint8_t* data, uint8_t len,
+             uint32_t now, bool pathDiscovery = false) {
+     if (_kind == None || len <= 4) return None;
+@@ -25,11 +100,22 @@ public:
+       return None;
+     }
+     if ((_kind == Discovery) != pathDiscovery || memcmp(_key, key, sizeof(_key)) != 0) return None;
++    const bool echoed = taggedLogin(data, len);
+     if (_kind == Login) {
+-      // Login carries the server clock, not the request tag. The servers
+-      // send no response on failure, so an unrelated reply is not a rejection.
+-      if (!isLoginSuccess(data, len)) return None;
+-    } else if (tag != _tag) {
++      if (echoed) {
++        if (!_loginPeer || len < 16 || memcmp(data + 8, &_tag, sizeof(_tag))) return None;
++        _loginPeer->tagged = true;
++      } else {
++        if (!isLoginSuccess(data, len)) return None;
++        if (_loginPeer) {
++          if (data[4] == 0 && (data[6] > 1 || (data[6] == 1) != ((data[7] & 3) == 3))) return None;
++          if (!_allowLegacy || (_loginPeer->answered && tag <= _loginPeer->serverTime)) return None;
++          _loginPeer->serverTime = tag;
++          _loginPeer->answered = true;
++        }
++      }
++      if (_loginPeer) _loginPeer->unanswered = false;
++    } else if (echoed || tag != _tag) {
+       return None;
+     }
+     // A login reply uses the server clock, which can equal the STATUS tag.
+@@ -40,24 +126,33 @@ public:
+   }
+ 
+ private:
+-  static bool isLoginSuccess(const uint8_t* data, uint8_t len) {
+-    uint8_t used;
+-    if (len >= 6 && memcmp(data + 4, "OK", 2) == 0) {
+-      used = 6;  // legacy repeater
+-    } else if (len >= 13 && data[4] == 0 && data[6] <= 2) {
+-      used = 13; // RESP_SERVER_LOGIN_OK, including room guest mode and firmware level
+-    } else {
+-      return false;
+-    }
+-    // A PATH wrapper changes the alignment, leaving 0..15 bytes of zero padding.
+-    if (len - used >= CIPHER_BLOCK_SIZE) return false;
++  static bool padded(const uint8_t* data, uint8_t len, uint8_t used) {
++    if (len < used || len - used >= CIPHER_BLOCK_SIZE) return false;
+     while (used < len) {
+       if (data[used++] != 0) return false;
+     }
+     return true;
+   }
+ 
++  static bool isLoginSuccess(const uint8_t* data, uint8_t len) {
++    if (len >= 6 && !memcmp(data + 4, "OK", 2)) return padded(data, len, 6);
++    return len >= 13 && data[4] == 0 && data[6] <= 2 && padded(data, len, 13);
++  }
++
++  static constexpr uint32_t QuietMs = 60000;
++  static constexpr unsigned PeerCount = 4;
++  struct LegacyPeer {
++    uint8_t key[PUB_KEY_SIZE]{};
++    bool used = false, tagged = false, unanswered = false, answered = false;
++    uint32_t started = 0, guard = 0, serverTime = 0;
++    bool elapsed(uint32_t now) const { return now - started >= guard; }
++  };
++  LegacyPeer _recent[PeerCount]{};
++  LegacyPeer* _loginPeer = nullptr;
++  unsigned _replace = 0;
++  bool _allowLegacy = false, _overflow = false, _seeded = false;
++  uint32_t _overflowAt = 0, _sequence = 0;
+   Kind _kind = None;
+-  uint8_t _key[PUB_KEY_SIZE];
+-  uint32_t _tag, _start, _timeout;
++  uint8_t _key[PUB_KEY_SIZE]{};
++  uint32_t _tag = 0, _start = 0, _timeout = 0;
+ };
+diff --git a/examples/companion_radio/ui-new/UITask.cpp b/examples/companion_radio/ui-new/UITask.cpp
+index 3de55d0f..65052ba9 100644
+--- a/examples/companion_radio/ui-new/UITask.cpp
++++ b/examples/companion_radio/ui-new/UITask.cpp
+@@ -2817,7 +2817,8 @@ void UITask::loop() {
+       if (isBluetoothEnabled()) disableBluetooth();
+       ble_win_next_ms = millis() + 600000UL;
+     }
+-  } else if (isBluetoothEnabled() && last_ble_activity_ms != 0 && (millis() - last_ble_activity_ms > 900000UL)) {
++  } else if (isBluetoothEnabled() && (millis() - last_ble_activity_ms > 900000UL)) {
++    // begin() initializes the timer. Tick zero is valid at boot and after wraparound.
+     disableBluetooth();
+     ble_auto_slept = true;
+     ble_win_next_ms = millis() + 600000UL;
+diff --git a/src/helpers/BaseChatMesh.cpp b/src/helpers/BaseChatMesh.cpp
+index cfb6c47f..9c79d6a5 100644
+--- a/src/helpers/BaseChatMesh.cpp
++++ b/src/helpers/BaseChatMesh.cpp
+@@ -617,11 +617,12 @@ bool BaseChatMesh::importContact(const uint8_t src_buf[], uint8_t len) {
+   return false; // error
+ }
+ 
+-int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, uint32_t& est_timeout) {
++int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, uint32_t& est_timeout,
++                            const uint32_t* attempt) {
+   mesh::Packet* pkt;
+   {
+     int tlen;
+-    uint8_t temp[24];
++    uint8_t temp[4 + 15 + 1 + 3 + 4];
+     uint32_t now = getRTCClock()->getCurrentTimeUnique();
+     memcpy(temp, &now, 4);   // mostly an extra blob to help make packet_hash unique
+     if (recipient.type == ADV_TYPE_ROOM) {
+@@ -633,6 +634,16 @@ int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password,
+       int len = strlen(password); if (len > 15) len = 15;  // max 15 chars currently
+       memcpy(&temp[4], password, len);
+       tlen = 4 + len;
++      if (attempt && recipient.type == ADV_TYPE_REPEATER) {
++        // Old repeaters read a NUL-terminated password. Request the echo
++        // after that terminator, without changing the timestamp used by ACL.
++        temp[tlen++] = 0;
++        temp[tlen++] = 'Y';
++        temp[tlen++] = 'L';
++        temp[tlen++] = 1;
++        memcpy(temp + tlen, attempt, sizeof(*attempt));
++        tlen += sizeof(*attempt);
++      }
+     }
+ 
+     pkt = createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, self_id, recipient.id, recipient.getSharedSecret(self_id), temp, tlen);
+diff --git a/src/helpers/BaseChatMesh.h b/src/helpers/BaseChatMesh.h
+index 98e6a68b..636d0f95 100644
+--- a/src/helpers/BaseChatMesh.h
++++ b/src/helpers/BaseChatMesh.h
+@@ -162,7 +162,8 @@ public:
+   int  sendCommandData(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, uint8_t txt_type, const char* text, uint32_t& est_timeout);
+   bool sendGroupMessage(uint32_t timestamp, mesh::GroupChannel& channel, const char* sender_name, const char* text, int text_len);
+   bool sendGroupData(mesh::GroupChannel& channel, uint8_t* path, uint8_t path_len, uint16_t data_type, const uint8_t* data, int data_len);
+-  int  sendLogin(const ContactInfo& recipient, const char* password, uint32_t& est_timeout);
++  int  sendLogin(const ContactInfo& recipient, const char* password, uint32_t& est_timeout,
++                 const uint32_t* attempt = nullptr);
+   int  sendAnonReq(const ContactInfo& recipient, const uint8_t* data, uint8_t len, uint32_t& tag, uint32_t& est_timeout);
+   int  sendRequest(const ContactInfo& recipient, uint8_t req_type, uint32_t& tag, uint32_t& est_timeout);
+   int  sendRequest(const ContactInfo& recipient, const uint8_t* req_data, uint8_t data_len, uint32_t& tag, uint32_t& est_timeout);
+diff --git a/test/test_ylgr_login/test_login.cpp b/test/test_ylgr_login/test_login.cpp
+new file mode 100644
+index 00000000..6a88ab7a
+--- /dev/null
++++ b/test/test_ylgr_login/test_login.cpp
+@@ -0,0 +1,149 @@
++#include <gtest/gtest.h>
++#include "../../examples/companion_radio/YlgrPendingRequest.h"
++
++namespace {
++using Pending = YlgrPendingRequest;
++constexpr uint8_t hub[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 7};
++constexpr uint8_t other[PUB_KEY_SIZE] = {1, 2, 3, 4, 5, 6, 8};
++constexpr uint32_t first = 0x01234567, retry = 0x11234567;
++constexpr uint8_t admin[31] = {42, 0, 0, 0, 0, 0, 1, 3, 0x67, 0x45, 0x23, 0x01, 2, 'Y', 'L', 1};
++constexpr uint8_t guest[31] = {43, 0, 0, 0, 0, 0, 0, 0, 0x67, 0x45, 0x23, 0x11, 2, 'Y', 'L', 1};
++constexpr uint8_t legacy[29] = {44, 0, 0, 0, 0, 0, 1, 3, 9, 8, 7, 6, 2};
++constexpr uint8_t ok[22] = {45, 0, 0, 0, 'O', 'K'};
++
++TEST(YlgrLogin, LateAdminCannotGrantAccessOrConsumeGuestRetry) {
++  Pending p;
++  p.beginRepeaterLogin(hub, first, 0, 500);
++  p.beginRepeaterLogin(hub, retry, 1, 500);
++  EXPECT_EQ(Pending::None, p.take(hub, 42, admin, 16, 2));
++  EXPECT_EQ(Pending::None, p.take(hub, 44, legacy, 13, 3));
++  EXPECT_EQ(Pending::None, p.take(hub, 45, ok, 6, 4));
++  EXPECT_EQ(Pending::None, p.take(other, 43, guest, 16, 5));
++  EXPECT_EQ(Pending::None, p.take(hub, 43, guest, 16, 6, true));
++  EXPECT_EQ(Pending::Login, p.take(hub, 43, guest, 31, 7));
++  EXPECT_EQ(Pending::None, p.take(hub, 43, guest, 31, 8));
++}
++
++TEST(YlgrLogin, SingleLegacyLoginAcceptsZeroToFifteenPaddingBytes) {
++  for (int pad = 0; pad <= 15; ++pad) {
++    Pending p;
++    p.beginRepeaterLogin(hub, first, 0, 500);
++    EXPECT_EQ(Pending::None, p.take(hub, 44, legacy, 29, 1));
++    EXPECT_EQ(Pending::Login, p.take(hub, 44, legacy, 13 + pad, 2));
++    p.beginRepeaterLogin(other, retry, 3, 500);
++    EXPECT_EQ(Pending::None, p.take(other, 45, ok, 22, 4));
++    EXPECT_EQ(Pending::Login, p.take(other, 45, ok, 6 + pad, 5));
++  }
++}
++
++TEST(YlgrLogin, DuplicateLegacyAdminDoesNotConsumeNextLogin) {
++  Pending p;
++  p.beginRepeaterLogin(hub, first, 0, 500);
++  ASSERT_EQ(Pending::Login, p.take(hub, 44, legacy, 13, 1));
++  p.beginRepeaterLogin(hub, retry, 2, 500);
++  EXPECT_EQ(Pending::None, p.take(hub, 44, legacy, 13, 3));
++  EXPECT_EQ(Pending::Login, p.take(hub, 45, ok, 6, 4));
++}
++
++TEST(YlgrLogin, TaggedPeerCannotDowngradeEvenAfterAnotherPeerAndAMinute) {
++  Pending p;
++  p.beginRepeaterLogin(hub, first, 0, 500);
++  ASSERT_EQ(Pending::Login, p.take(hub, 42, admin, 16, 1));
++  p.beginRepeaterLogin(other, first, 2, 500);
++  EXPECT_EQ(Pending::Login, p.take(other, 44, legacy, 13, 3));
++  p.beginRepeaterLogin(hub, retry, 61000, 500);
++  EXPECT_EQ(Pending::None, p.take(hub, 44, legacy, 13, 61001));
++  EXPECT_EQ(Pending::None, p.take(hub, 45, ok, 6, 61002));
++  EXPECT_EQ(Pending::Login, p.take(hub, 43, guest, 16, 61003));
++}
++
++TEST(YlgrLogin, MalformedTagAndPaddingLeaveLoginPending) {
++  Pending p;
++  p.beginRepeaterLogin(hub, first, 0, 500);
++  uint8_t data[32] = {};
++  memcpy(data, admin, sizeof(admin));
++  for (int len : {14, 15, 32}) EXPECT_EQ(Pending::None, p.take(hub, 42, data, len, 1));
++  for (int i : {4, 5, 6, 13, 14, 15, 30}) {
++    data[i] ^= 0x80;
++    EXPECT_EQ(Pending::None, p.take(hub, 42, data, 31, 2)) << i;
++    data[i] ^= 0x80;
++  }
++  data[7] = 0;
++  EXPECT_EQ(Pending::None, p.take(hub, 42, data, 16, 3));
++  data[7] = 3;
++  data[12] = 3;  // A later firmware level does not change the echo format.
++  EXPECT_EQ(Pending::Login, p.take(hub, 42, data, 16, 4));
++}
++
++TEST(YlgrLogin, TimeoutAcrossWrapSuppressesLegacyEvenWithoutPolling) {
++  for (bool poll : {false, true}) {
++    Pending p;
++    p.beginRepeaterLogin(hub, first, UINT32_MAX - 9, 20);
++    if (poll) {
++      EXPECT_EQ(Pending::None, p.take(hub, 42, admin, 16, 10));
++    }
++    p.beginRepeaterLogin(hub, retry, 11, 500);
++    EXPECT_EQ(Pending::None, p.take(hub, 44, legacy, 13, 12));
++    EXPECT_EQ(Pending::Login, p.take(hub, 43, guest, 16, 13));
++  }
++}
++
++TEST(YlgrLogin, CancelRetainsHistoryButDoesNotBlockLegacyForever) {
++  for (const uint8_t* key : {hub, static_cast<const uint8_t*>(nullptr)}) {
++    Pending p;
++    p.beginRepeaterLogin(hub, first, 0, 500);
++    p.cancelLogin(key);
++    EXPECT_EQ(Pending::None, p.take(hub, 42, admin, 16, 1));
++    p.beginRepeaterLogin(hub, retry, 2, 500);
++    EXPECT_EQ(Pending::None, p.take(hub, 45, ok, 6, 3));
++    p.cancelLogin();
++    p.beginRepeaterLogin(hub, retry + 1, 61000, 500);
++    EXPECT_EQ(Pending::Login, p.take(hub, 45, ok, 6, 61001));
++  }
++}
++
++TEST(YlgrLogin, SwitchingPeersPreservesEachUnansweredLogin) {
++  Pending p;
++  p.beginRepeaterLogin(hub, first, 0, 500);
++  p.beginRepeaterLogin(other, first, 1, 500);
++  p.beginRepeaterLogin(hub, retry, 2, 500);
++  p.cancelLogin(other);
++  EXPECT_EQ(Pending::None, p.take(hub, 44, legacy, 13, 3));
++  EXPECT_EQ(Pending::Login, p.take(hub, 43, guest, 16, 4));
++}
++
++TEST(YlgrLogin, ServerClockCollisionDoesNotReplaceOtherCommandsOrForgetLogin) {
++  const uint8_t response[64] = {42};
++  for (auto kind : {Pending::Status, Pending::Telemetry, Pending::Binary}) {
++    Pending p;
++    p.beginRepeaterLogin(hub, first, 0, 500);
++    p.begin(kind, hub, 42, 1, 500);
++    p.cancelLogin(hub);
++    EXPECT_EQ(Pending::None, p.take(hub, 42, admin, 16, 2));
++    EXPECT_EQ(Pending::None, p.take(hub, 42, admin, 15, 3));
++    EXPECT_EQ(kind, p.take(hub, 42, response, sizeof(response), 4));
++    p.beginRepeaterLogin(hub, retry, 5, 500);
++    EXPECT_EQ(Pending::None, p.take(hub, 44, legacy, 13, 6));
++    EXPECT_EQ(Pending::Login, p.take(hub, 43, guest, 16, 7));
++  }
++}
++TEST(YlgrLogin, LegacyClockMayRestartAfterQuietInterval) {
++  Pending p;
++  p.beginRepeaterLogin(hub, first, 100, 500);
++  EXPECT_EQ(Pending::Login, p.take(hub, 100000, legacy, 13, 110));
++  p.beginRepeaterLogin(hub, retry, 60100, 500);
++  EXPECT_EQ(Pending::Login, p.take(hub, 161, legacy, 13, 60110));
++}
++
++TEST(YlgrLogin, BinaryOwnerNameWithLettersDoesNotMatchLogin) {
++  Pending p;
++  const uint8_t owner[16] = {42,0,0,0,0,0x23,1,0x6B,'1','2','3','4','5','Y','L','\n'};
++  p.begin(Pending::Binary, hub, 42, 0, 100);
++  EXPECT_EQ(Pending::Binary, p.take(hub, 42, owner, sizeof(owner), 1));
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/variants/heltec_v4/platformio.ini b/variants/heltec_v4/platformio.ini
+index bf57b69f..2c5f6a67 100644
+--- a/variants/heltec_v4/platformio.ini
++++ b/variants/heltec_v4/platformio.ini
+@@ -30,7 +30,7 @@ build_flags =
+   -D RADIO_FEM_TXGAIN=1
+   -D AUTO_OFF_MILLIS=10000
+   -D UI_MSG_PREVIEW_SIZE=200
+-  -D FIRMWARE_VERSION='"Ylgr v9.0.0"'
++  -D FIRMWARE_VERSION='"Ylgr v9.0.1"'
+   -D LORA_TX_POWER=10 ;If it is configured as 10 here, the final output will be 22 dbm.
+   -D MAX_LORA_TX_POWER=22 ; Max SX1262 output
+   -D SX126X_REGISTER_PATCH=1       ; Patch register 0x8B5 for improved RX

@@ -10,7 +10,7 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.0 is a stable release. Hub v7.3.4 is a source candidate with host tests pending hardware acceptance. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
+[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.0 remains the stable release. Pager v9.0.1 and hub v7.3.5 are paired candidates with fixes for BLE sleep and delayed login replies. Hardware acceptance is pending. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
 
 *Ylgr* is Old Norse for "she-wolf". The project was called MeshWolf before.
 
@@ -97,7 +97,7 @@ Prebuilt pager images are on the [releases page](https://github.com/therudywolf/
 ## Repository layout
 
 ```text
-patches/pager/, patches/repeater/   5 pager and 3 repeater patches, bases and trees in sources.json
+patches/pager/, patches/repeater/   6 pager and 4 repeater patches, bases and trees in sources.json
 overlays/pager/, overlays/repeater/ the changed files as they are after the patch, for reading and diffing
 scripts/                            build.py, sources.py, flash_safe.py, flash_repeater_safe.py, check.py, font and icon generators
 tools/ui_preview/                   host preview of the OLED rendering code
@@ -118,7 +118,7 @@ python3 -IB tools/release_check/pager_power.py
 python3 -IB tools/release_check/pair_flow.py
 ```
 
-After restoring the clones to the project root, run the [repeater bench](tools/repeater_bench/README.md) and the pager tests. The v9.0.0 `native` profile has 101 active tests.
+After restoring the clones to the project root, run the [repeater bench](tools/repeater_bench/README.md) and the pager tests. The v9.0.1 `native` profile has 112 active tests.
 
 ```sh
 python3 -IB tools/repeater_bench/run.py --sanitize --with-rf-kill

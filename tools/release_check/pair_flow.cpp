@@ -12,7 +12,7 @@
 #define MESH_DEBUG_PRINTLN(...) ((void)0)
 using Frame = std::vector<uint8_t>;
 constexpr int TXT_TYPE_CLI_DATA = 1, TXT_TYPE_PLAIN = 0, PAYLOAD_TYPE_TXT_MSG = 2;
-constexpr int ADV_TYPE_REPEATER = 2, MSG_SEND_FAILED = -1;
+constexpr int ADV_TYPE_REPEATER = 2, ADV_TYPE_ROOM = 3, MSG_SEND_FAILED = -1, MSG_SEND_SENT_FLOOD = 2;
 constexpr auto sample = u8"Проверка связи · Ёж";
 
 struct Clock {
@@ -73,8 +73,17 @@ struct MyMesh : Clock {
     CHECK(n == 60);
     return Frame(reply_data, reply_data + n);
   }
-  int loginReply(ClientInfo* client) {
+  int loginReply(ClientInfo* client, const uint8_t* data, size_t data_len) {
 #include "login.inc"
+  }
+  Frame response(const Frame& request, uint8_t permissions, bool legacy = false) {
+    CHECK(request.size() >= 4);
+    user.permissions = permissions;
+    const uint8_t* body = request.data() + 4;
+    size_t n = request.size() - 4;
+    if (legacy) n = strnlen(reinterpret_cast<const char*>(body), n);
+    const int used = loginReply(&user, body, n);
+    return Frame(reply_data, reply_data + used);
   }
   void handleCommand(uint32_t, char* command, char* reply) {
     *reply = 0;
@@ -102,7 +111,36 @@ enum { SUB_NONE, SUB_HUB_MENU, SUB_HUB_CLI };
 struct ContactInfo {
   struct { uint8_t pub_key[PUB_KEY_SIZE]{1, 2, 3, 4, 5, 6}; } id;
   int type = ADV_TYPE_REPEATER;
+  uint32_t sync_since = 33;
+  uint8_t out_path_len = 0, out_path[64]{};
+  uint32_t lastmod = 0;
 };
+
+// Model only the copy operation on the one fixed two-byte path used below.
+namespace mesh {
+struct Packet {
+  static bool isValidPathLen(uint8_t n) { return n == 0x41; }
+  static int writePath(uint8_t* dst, const uint8_t* src, uint8_t n) {
+    CHECK(isValidPathLen(n));
+    memcpy(dst, src, 2);
+    return 2;
+  }
+  static uint8_t copyPath(uint8_t* dst, const uint8_t* src, uint8_t n) {
+    writePath(dst, src, n);
+    return n;
+  }
+};
+}
+constexpr uint8_t PAYLOAD_TYPE_RESPONSE = 1, PAYLOAD_TYPE_ACK = 3;
+struct BaseChatMesh : Clock {
+  int txt_send_timeout = 0;
+  int* processAck(uint8_t*) { throw std::runtime_error("unexpected ACK"); }
+  void onContactPathUpdated(const ContactInfo&) {}
+  virtual void onContactResponse(const ContactInfo&, const uint8_t*, uint8_t) = 0;
+  virtual bool onContactPathRecv(ContactInfo&, uint8_t*, uint8_t, uint8_t*, uint8_t,
+                                 uint8_t, uint8_t*, uint8_t);
+};
+#include "base_path.inc"
 struct StrHelper {
   static void strncpy(char* dst, const char* src, size_t n) {
     CHECK(strlen(src) < n);
@@ -111,7 +149,7 @@ struct StrHelper {
 };
 
 // Combine listener, UI and mesh fixtures; forwarding and all IO stay in memory.
-struct MyMesh : Clock {
+struct MyMesh : BaseChatMesh {
   ContactInfo peer;
   MyMesh& the_mesh = *this;
   MyMesh *_task = this, *_listener = this, *_serial = this;
@@ -151,26 +189,159 @@ struct MyMesh : Clock {
   bool onUnhandledResponse(const ContactInfo& from, uint32_t tag, const uint8_t* data, uint8_t len) {
     return handleHubResponse(from, tag, data, len);
   }
-  void onContactResponse(const ContactInfo&, const uint8_t*, uint8_t);
+  void onContactResponse(const ContactInfo&, const uint8_t*, uint8_t) override;
+  bool onContactPathRecv(ContactInfo&, uint8_t*, uint8_t, uint8_t*, uint8_t,
+                         uint8_t, uint8_t*, uint8_t) override;
+  int probes = 0;
+  void onProbePath(const ContactInfo&, uint32_t) { ++probes; }
+  bool pathReply(Frame data) {
+    uint8_t in[2] = {3,4}, out[2] = {5,6};
+    return onContactPathRecv(peer, in, 0x41, out, 0x41, PAYLOAD_TYPE_RESPONSE,
+                              data.data(), data.size());
+  }
   bool sendHubCliCommand(const uint8_t*, const char*);
 #include "ui.inc"
   void tick() {
 #include "timeout.inc"
   }
   void receive(const Frame& data) { onContactResponse(peer, data.data(), data.size()); }
+  Frame sent;
+  bool failSend = false;
+  int errors = 0;
+  void stopConnection(const uint8_t*) {}
+  void writeOKFrame() {}
+  void writeErrFrame(int) { ++errors; }
+  ContactInfo* lookupContactByPubKey(const uint8_t* key, size_t n) { return resolvePeer(key, n); }
+  int sendLogin(const ContactInfo& recipient, const char* password, uint32_t& timeout, const uint32_t* attempt) {
+#include "login_payload.inc"
+    if (failSend) return MSG_SEND_FAILED;
+    sent.assign(temp, temp + tlen);
+    timeout = 6000;
+    return MSG_SEND_SENT_FLOOD;
+  }
+  void appCommand(uint8_t command, const std::string& value = "") {
+    uint8_t cmd_frame[64]{};
+    cmd_frame[0] = command;
+    memcpy(cmd_frame + 1, peer.id.pub_key, PUB_KEY_SIZE);
+    const size_t len = 1 + PUB_KEY_SIZE + value.size();
+    CHECK(len < sizeof(cmd_frame));
+    memcpy(cmd_frame + 1 + PUB_KEY_SIZE, value.c_str(), value.size());
+    if (false) {
+#include "app_login.inc"
+    }
+  }
+  Frame requestLogin(const std::string& value = "") {
+    const size_t frames = phone.size();
+    appCommand(CMD_SEND_LOGIN, value);
+    CHECK(phone.size() == frames + 1 && phone.back().size() == 10 && phone.back()[0] == RESP_CODE_SENT);
+    phone.pop_back();
+    return sent;
+  }
   void login(hub::MyMesh& server, uint8_t permissions) {
-    hub_access.begin(peer.id.pub_key);
-    pending_phone.begin(YlgrPendingRequest::Login, peer.id.pub_key, 42, now, 6000);
-    server.user.permissions = permissions;
-    const int n = server.loginReply(&server.user);
-    CHECK(n == 13);
-    onContactResponse(peer, server.reply_data, n);
+    auto answer = server.response(requestLogin(), permissions);
+    CHECK(answer.size() == 16);
+    receive(answer);
+    CHECK(!phone.empty());
     CHECK(phone.back().size() == 14 && phone.back()[0] == 0x85);
     CHECK(phone.back()[12] == permissions && phone.back()[1] == (permissions == 3));
   }
 };
 #include "pager_methods.inc"
 }  // namespace pager
+
+static void loginFlow() {
+  hub::MyMesh server;
+  for (int pad = 0; pad <= 15; ++pad) {
+    pager::MyMesh ui;
+    const Frame first = ui.requestLogin(std::string(16, 'x'));
+    CHECK(first.size() == 27 && first[19] == 0);
+    Frame admin = server.response(first, 3);
+    const Frame next = ui.requestLogin();
+    CHECK(next.size() == 12 && next[4] == 0);
+    Frame guest = server.response(next, 0);
+    CHECK(admin.size() == 16 && guest.size() == 16);
+    CHECK(memcmp(admin.data() + 8, guest.data() + 8, 4));
+    admin.resize(16 + pad);
+    guest.resize(16 + pad);
+    ui.receive(admin);
+    CHECK(ui.phone.empty() && !ui.hubAdmin());
+    ui.receive(guest);
+    CHECK(ui.phone.size() == 1 && ui.phone.back().size() == 14);
+    CHECK(!memcmp(ui.phone.back().data() + 8, guest.data(), 4));
+    CHECK(ui.phone.back()[1] == 0 && ui.phone.back()[12] == 0);
+    CHECK(ui.hubRole(ui.peer.id.pub_key) == ylgr::HubAccess::Guest);
+    ui.receive(admin);
+    ui.receive(guest);
+    CHECK(ui.phone.size() == 1 && !ui.hubAdmin());
+  }
+  pager::MyMesh ui;
+  Frame late = server.response(ui.requestLogin(), 3);
+  ui.appCommand(CMD_LOGOUT);
+  ui.receive(late);
+  CHECK(ui.phone.empty() && !ui.hubAdmin());
+  late = server.response(ui.requestLogin(), 3);
+  ui.failSend = true;
+  ui.appCommand(CMD_SEND_LOGIN);
+  ui.receive(late);
+  CHECK(ui.errors == 1 && ui.phone.empty() && !ui.hubAdmin());
+  ui.failSend = false;
+  late = server.response(ui.requestLogin(), 3);
+  ui.now += 6000;
+  ui.receive(late);
+  CHECK(ui.phone.empty() && !ui.hubAdmin());
+  ui.login(server, 3);
+  CHECK(ui.hubAdmin());
+  puts("PASS shared LOGIN wire: stale admin before guest, padding 0..15, logout, failed retry, timeout and fresh admin");
+}
+
+static void mixedVersions() {
+  hub::MyMesh server;
+  pager::MyMesh ui;
+  Frame legacy(16, 0);
+  CHECK(server.response(legacy, 0).size() == 13);
+  legacy[4] = 'x';
+  CHECK(server.response(legacy, 3).size() == 13);
+  const auto current = ui.requestLogin("x");
+  auto classic = server.response(current, 3, true);
+  CHECK(classic.size() == 13);
+  ui.receive(classic);
+  CHECK(ui.hubAdmin());
+  ui.phone.clear();
+  const auto old = server.response(ui.requestLogin(), 3, true);
+  const auto retry = ui.requestLogin();
+  ui.receive(old);
+  CHECK(!ui.hubAdmin() && ui.phone.empty());
+  ui.receive(server.response(retry, 0));
+  CHECK(ui.phone.size() == 1 && !ui.hubAdmin());
+  ui.peer.type = ADV_TYPE_ROOM;
+  const auto room = ui.requestLogin("x");
+  CHECK(room.size() == 9 && room[4] == 33 && room[8] == 'x');
+  puts("PASS mixed versions: unmarked 13-byte reply, single legacy login, ambiguous retry rejected, ROOM unchanged");
+}
+
+static void loginInPath() {
+  hub::MyMesh server;
+  pager::MyMesh ui;
+  auto stale = server.response(ui.requestLogin(), 3);
+  auto latest = server.response(ui.requestLogin(), 0);
+  stale.resize(28);
+  latest.resize(28);
+  CHECK(ui.pathReply(stale));
+  CHECK(ui.phone.empty() && !ui.hubAdmin() && ui.probes == 0);
+  CHECK(ui.pathReply(latest));
+  CHECK(ui.phone.size() == 1 && ui.phone.back().front() == PUSH_CODE_LOGIN_SUCCESS);
+  CHECK(ui.hubRole(ui.peer.id.pub_key) == ylgr::HubAccess::Guest && ui.probes == 0);
+  CHECK(ui.peer.out_path_len == 0x41 && ui.peer.out_path[1] == 6);
+  uint32_t collision;
+  memcpy(&collision, stale.data(), 4);
+  ui.pending_phone.begin(YlgrPendingRequest::Discovery, ui.peer.id.pub_key, collision, ui.now, 6000);
+  CHECK(ui.pathReply(stale));
+  CHECK(ui.phone.size() == 1 && ui.probes == 0);
+  auto real = server.status(collision, REQ_TYPE_GET_STATUS);
+  CHECK(!ui.pathReply(real));
+  CHECK(ui.phone.size() == 2 && ui.phone.back().front() == PUSH_CODE_PATH_DISCOVERY_RESPONSE);
+  puts("PASS wrapped PATH login, actual dispatch, stale role and discovery tag collision");
+}
 
 static void statusFlow() {
   hub::MyMesh server;
@@ -181,7 +352,8 @@ static void statusFlow() {
   ui.walk.begin(ui.now);
   CHECK(ui.sendHubPing() && !ui.sendHubPing());
   const Frame reply = server.status(ui.hub_status.tag, ui.request_type);
-  CHECK(reply[0] == 0x79 && reply[3] == 0x12);
+  CHECK(ui.hub_status.tag == 0x1234567a); // login and status each consume one RTC tick
+  CHECK(!memcmp(reply.data(), &ui.hub_status.tag, sizeof(ui.hub_status.tag)));
   const uint32_t tag = ui.getCurrentTimeUnique();
   ui.pending_phone.begin(YlgrPendingRequest::Status, ui.peer.id.pub_key, tag, ui.now, 6000);
   Frame other = server.status(tag, ui.request_type);
@@ -273,6 +445,9 @@ int main() {
     statusFlow();
     timeoutFlow();
     cliFlow();
+    loginFlow();
+    mixedVersions();
+    loginInPath();
     puts("LIMIT Local overlay excerpts only. Simulated ACL, clocks, sensors, Wi-Fi text and transport.");
     puts("LIMIT No authentication, device, link, delivery or display validation.");
   } catch (const std::exception& e) {

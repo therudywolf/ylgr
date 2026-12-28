@@ -344,6 +344,7 @@ uint8_t MyMesh::getAutoAddMaxHops() const {
 }
 
 void MyMesh::onContactOverwrite(const uint8_t* pub_key) {
+  pending_phone.cancelLogin(pub_key);
   hub_access.revoke(pub_key);
   _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE); // delete from storage
   if (_serial && _serial->isConnected()) {
@@ -703,6 +704,9 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
   uint32_t tag;
   memcpy(&tag, data, 4);
   auto matched = pending_phone.take(contact.id.pub_key, tag, data, len, millis());
+  // An old echo is not unsolicited telemetry or a reply to a route probe.
+  if (matched == YlgrPendingRequest::None && contact.type == ADV_TYPE_REPEATER &&
+      pending_phone.discardUnmatchedLogin(contact.id.pub_key, data, len, millis())) return;
 
   if (matched == YlgrPendingRequest::Login) {
     if (contact.type == ADV_TYPE_REPEATER) hub_access.matched(contact.id.pub_key, data, len);
@@ -800,7 +804,8 @@ bool MyMesh::onContactPathRecv(ContactInfo& contact, uint8_t* in_path, uint8_t i
   // Record a probe only after the new route was installed. An embedded ACK
   // from the same contact can also update the path but never answers a probe.
   const bool accepted = BaseChatMesh::onContactPathRecv(contact, in_path, in_path_len, out_path, out_path_len, extra_type, extra, extra_len);
-  if (accepted && _listener && extra_type == PAYLOAD_TYPE_RESPONSE && extra_len > 4) {
+  if (accepted && _listener && extra_type == PAYLOAD_TYPE_RESPONSE && extra_len > 4 &&
+      !YlgrPendingRequest::taggedLogin(extra, extra_len)) {
     uint32_t tag;
     memcpy(&tag, extra, sizeof(tag));
     _listener->onProbePath(contact, tag);
@@ -1084,6 +1089,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     _serial->writeFrame(out_frame, i);
   } else if (cmd_frame[0] == CMD_APP_START &&
              len >= 8) { // sent when app establishes connection, respond with node ID
+    pending_phone.cancelLogin();
     //  cmd_frame[1..7]  reserved future
     char *app_name = (char *)&cmd_frame[8];
     cmd_frame[len] = 0; // make app_name null terminated
@@ -1360,6 +1366,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     uint8_t *pub_key = &cmd_frame[1];
     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
     if (recipient && removeContact(*recipient)) {
+      pending_phone.cancelLogin(pub_key);
       hub_access.revoke(pub_key);
       _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE);
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
@@ -1553,6 +1560,7 @@ void MyMesh::handleCmdFrame(size_t len) {
         mesh::LocalIdentity identity;
         identity.readFrom(&cmd_frame[1], 64);
         if (_store->saveMainIdentity(identity)) {
+          pending_phone.cancelLogin();
           hub_access = {};
           self_id = identity;
           writeOKFrame();
@@ -1589,17 +1597,25 @@ void MyMesh::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_SEND_LOGIN && len >= 1 + PUB_KEY_SIZE) {
     uint8_t *pub_key = &cmd_frame[1];
     ContactInfo *recipient = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    // Cancel even if lookup, allocation or transmission of the retry fails.
+    pending_phone.cancelLogin();
     hub_access.revoke(pub_key);
     char *password = (char *)&cmd_frame[1 + PUB_KEY_SIZE];
     cmd_frame[len] = 0; // ensure null terminator in password
     if (recipient) {
       uint32_t est_timeout;
-      int result = sendLogin(*recipient, password, est_timeout);
+      const bool repeater = recipient->type == ADV_TYPE_REPEATER;
+      const uint32_t attempt = repeater ? pending_phone.nextLoginTag(*getRNG()) : 0;
+      int result = sendLogin(*recipient, password, est_timeout, repeater ? &attempt : nullptr);
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
       } else {
-        pending_phone.begin(YlgrPendingRequest::Login, recipient->id.pub_key, 0, millis(), est_timeout);
-        if (recipient->type == ADV_TYPE_REPEATER) hub_access.begin(recipient->id.pub_key);
+        if (repeater) {
+          pending_phone.beginRepeaterLogin(recipient->id.pub_key, attempt, millis(), est_timeout);
+          hub_access.begin(recipient->id.pub_key);
+        } else {
+          pending_phone.begin(YlgrPendingRequest::Login, recipient->id.pub_key, 0, millis(), est_timeout);
+        }
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
         memcpy(&out_frame[2], recipient->id.pub_key, 4);
@@ -1754,6 +1770,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
   } else if (cmd_frame[0] == CMD_LOGOUT && len >= 1 + PUB_KEY_SIZE) {
     uint8_t *pub_key = &cmd_frame[1];
+    pending_phone.cancelLogin(pub_key);
     hub_access.revoke(pub_key);
     stopConnection(pub_key);
     writeOKFrame();

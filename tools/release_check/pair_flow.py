@@ -41,6 +41,10 @@ def sources():
     hub = HUB / "MyMesh.cpp"
     pager = PAGER / "MyMesh.cpp"
     header = PAGER / "MyMesh.h"
+    base = PAGER.parents[1] / "src/helpers/BaseChatMesh.cpp"
+    login = section(base, "int BaseChatMesh::sendLogin(", "int BaseChatMesh::sendAnonReq(")
+    if login.count("    int tlen;") != 1 or login.count("pkt = createAnonDatagram(") != 1:
+        raise ValueError("review login request framing")
     ui = PAGER / "ui-new/UITask.cpp"
     return {
         # The unchanged Ylgr* headers include MeshCore.h for two constants.
@@ -51,6 +55,11 @@ def sources():
                               "  if (payload[0] == REQ_TYPE_GET_TELEMETRY_DATA)") + "return 0;\n}\n",
         "login.inc": section(hub, "  uint32_t now = getRTCClock()->getCurrentTimeUnique();\n  memcpy(reply_data,",
                              "\n}\n\nuint8_t MyMesh::handleAnonRegionsReq("),
+        "login_payload.inc": "    int tlen;" + login.split("    int tlen;")[1].split("pkt = createAnonDatagram(")[0],
+        "app_login.inc": section(pager, "  } else if (cmd_frame[0] == CMD_SEND_LOGIN &&",
+                                 "  } else if (cmd_frame[0] == CMD_SEND_ANON_REQ &&")
+        + section(pager, "  } else if (cmd_frame[0] == CMD_LOGOUT &&",
+                  "  } else if (cmd_frame[0] == CMD_GET_CHANNEL &&"),
         # Skip the legacy plain-text ACK path. Capture CLI_DATA before datagram creation.
         "cli.inc": section(hub, "if (type == PAYLOAD_TYPE_TXT_MSG && len > 5 && client->isAdmin())",
                            "      if (flags == TXT_TYPE_PLAIN)")
@@ -61,9 +70,12 @@ def sources():
         + section(hub, 'if (memcmp(command, "get wifi.status", 15) == 0)',
                   '  } else if (strcmp(command, "wifi.scan")') + "}\n",
         "pager.inc": definitions(header, "REQ_TYPE_GET_STATUS")
+        + definitions(pager, "CMD_SEND_LOGIN CMD_LOGOUT ERR_CODE_TABLE_FULL ERR_CODE_NOT_FOUND "
+                       "RESP_CODE_SENT PUSH_CODE_PATH_DISCOVERY_RESPONSE")
         + definitions(pager, "PUSH_CODE_LOGIN_SUCCESS PUSH_CODE_BINARY_RESPONSE "
                       "PUSH_CODE_TELEMETRY_RESPONSE PUSH_CODE_STATUS_RESPONSE"),
-        "pager_methods.inc": section(pager, "void MyMesh::onContactResponse(", "bool MyMesh::onContactPathRecv(")
+        "base_path.inc": section(base, "bool BaseChatMesh::onContactPathRecv(", "void BaseChatMesh::onAckRecv("),
+        "pager_methods.inc": section(pager, "void MyMesh::onContactResponse(", "void MyMesh::onControlDataRecv(")
         + section(pager, "bool MyMesh::sendHubCliCommand(", "void MyMesh::recordContactSnr("),
         "ui.inc": section(header, "  bool requestRepeaterStatus(", "  // Never fall back to a public channel")
         + section(ui, "  ylgr::HubRequest hub_status;", "  static const int kHubMenuItems")
@@ -83,7 +95,7 @@ def main():
         binary = Path(temp) / "pair_flow"
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Werror", "-no-pie",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                        "-I", temp, "-I", PAGER, HERE / "pair_flow.cpp", "-o", binary], check=True)
+                        "-I", temp, "-I", PAGER, HERE / "pair_flow.cpp", "-o", binary], check=True, timeout=60)
         subprocess.run([binary], check=True, timeout=15)
 
 

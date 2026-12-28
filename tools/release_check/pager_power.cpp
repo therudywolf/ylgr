@@ -142,6 +142,36 @@ static void reconnect(uint32_t start) {
   idle();
 }
 
+static void zeroActivity() {
+  // The phone disconnects just after the last connected tick wraps to zero.
+  now = UINT32_MAX;
+  ui_task.setProfileBle(true);
+  linkState.phone = true;
+  step(1, "СВЯЗЬ", true);
+  linkState.phone = false;
+  step(900001, "СОН", false);
+
+  now = UINT32_MAX;
+  ui_task.begin();
+  ui_task.manualBleToggle();  // manual OFF
+  step(1, "ВЫКЛ", false);
+  ui_task.manualBleToggle();  // manual ON at zero
+  idle();
+
+  now = UINT32_MAX - 900001;
+  ui_task.begin();
+  idle();
+  board.usb = true;
+  step(1, "ПОИСК", true);     // USB host wakes BLE at zero
+  board.usb = false;
+  idle();
+
+  reconnect(0);                 // boot at zero
+  reconnect(0U - 1500001U);     // first window starts at zero
+  reconnect(0U - 1530001U);     // missed window ends at zero
+  std::puts("PASS BLE tick zero at disconnect, manual ON, USB wake, boot and window deadlines");
+}
+
 static void chargeAndRate() {
   const auto samples = [](int mv, int count) {
     for (int i = 0; i < count; ++i) {
@@ -252,15 +282,7 @@ int main() {
   expectSleep(true);
   std::puts("PASS Light Sleep gates, held button, 4.5 s timer, DIO1 wake and rising-edge restore");
 
-  now = UINT32_MAX;
-  ui_task.setProfileBle(true);
-  linkState.phone = true;
-  step(1, "СВЯЗЬ", true);
-  linkState.phone = false;
-  now += 900001;
-  ui_task.tick();
-  if (ui_task.isBluetoothEnabled())
-    std::puts("LIMIT Last activity exactly at millis() == 0 suppresses auto-sleep until new activity.");
+  zeroActivity();
   chargeAndRate();
   std::puts("LIMIT Virtual inputs only. No BLE stack, RF, physical sleep, energy or real-time measurements.");
 }

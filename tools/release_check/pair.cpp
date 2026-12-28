@@ -61,12 +61,16 @@ static void login() {
     CHECK(access.forPeer(id) == Access::Unknown);
   }
   std::puts("PASS single LOGIN, guest/admin, foreign reply and revocation");
-  // The server returns its own timestamp. A previous response from the same
-  // peer can arrive during the new request. Report separately from passes.
-  request.begin(Request::Login, id, 50, 0, 6000);
-  request.begin(Request::Login, id, 51, 100, 6000);
-  const bool indistinguishable = request.take(id, 200, reply, sizeof(reply), 130) == Request::Login;
-  if (indistinguishable) std::puts("LIMIT LOGIN: no per-attempt correlation for the same peer");
+  request.beginRepeaterLogin(id, 50, 0, 6000);
+  request.beginRepeaterLogin(id, 51, 100, 6000);
+  CHECK(request.take(id, 200, reply, sizeof(reply), 130) == Request::None);
+  uint8_t echoed[16] = {200,0,0,0,0,0,1,3,50,0,0,0,2,'Y','L',1};
+  CHECK(request.take(id, 200, echoed, sizeof(echoed), 140) == Request::None);
+  echoed[6] = echoed[7] = 0;
+  echoed[8] = 51;
+  CHECK(request.take(id, 200, echoed, sizeof(echoed), 150) == Request::Login);
+  CHECK(request.take(id, 200, echoed, sizeof(echoed), 160) == Request::None);
+  std::puts("PASS overlapping LOGIN: ambiguous legacy and stale admin rejected, fresh guest accepted once");
 }
 
 static void traceAndText() {

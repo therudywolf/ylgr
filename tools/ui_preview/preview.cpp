@@ -162,7 +162,7 @@ public:
 // Fixtures use synthetic data only. Coordinates, typography, animation and
 // overflow handling come from the firmware. Legacy aliases feed demo_sheet.py.
 using namespace cyber;
-static constexpr const char* version = "Ylgr v9.0.0";
+static constexpr const char* version = "Ylgr v9.0.1";
 static const HomeView idle{"СВЯЗЬ",87,"RX 12с","5 пак/мин","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true};
 static const HomeView unread{"СВЯЗЬ",87,"ЛС 1  @0","СЕВЕР","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true};
 

@@ -4,15 +4,15 @@
     "upstream": "https://github.com/meshcore-dev/MeshCore.git",
     "base": "81dbae592ffad40b4212bc0b37e82b38da08f4bc",
     "branch": "ylgr-pager",
-    "commits": 5,
-    "tree": "4e8ded215adca8b04a0026e312830893eedbe339"
+    "commits": 6,
+    "tree": "8574eba7a6d2b50ef35ac4945d15f0b13b66ef8b"
   },
   "repeater": {
     "dir": "MeshCoreTel-firmware",
     "upstream": "https://github.com/VBart/MeshCoreTel-firmware.git",
     "base": "9aec4745065bab2fcdd51a90332e441dca6b8c29",
     "branch": "ylgr-repeater",
-    "commits": 3,
-    "tree": "a55bec9969c82588aecc6901765b6e556e4807fc"
+    "commits": 4,
+    "tree": "ffd78e3b6224bd6dcf255fba1109319e689774c9"
   }
 }
