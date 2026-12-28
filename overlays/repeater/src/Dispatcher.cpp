@@ -109,6 +109,7 @@ void Dispatcher::loop() {
       }
 
       _radio->onSendFinished();
+      last_completed_tx_ms = static_cast<uint32_t>(t);
       logTx(outbound, outbound->getRawLength());
       if (outbound->isRouteFlood()) {
         n_sent_flood++;

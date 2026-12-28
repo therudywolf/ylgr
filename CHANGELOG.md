@@ -4,6 +4,16 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Hub v7.3.6 — 2026-12-28 (source only)
+
+### Fixed
+
+- A failed TX power command on Heltec V4 now blocks further sends until the radio driver accepts the setting. The repeater keeps listening between retries. Check `get tx.state` on builds with the web panel.
+- TX telemetry reports elapsed transmit time without copying signal measurements from a previous reception. A direct packet with no hops left keeps its direct route.
+- The MQTT TX switch accepts only `on` or `off`. A failed save returns an error and leaves the running setting unchanged. Writes use a verified temporary file and a recovery copy. TX publication still defaults to off.
+
+2026-12-28 09:00 MSK | Hub TX diagnostics, MQTT and host regression tests | Repeater series, bench and reference | Previous source revision a790f05 | Check TX state, retained settings and observer data after restart.
+
 ## Pager v9.0.1 — 2026-12-28
 
 This release contains the public Heltec V4 pager build. Hub v7.3.5 is available as source only. Both versions passed PC tests. Hardware validation is pending.

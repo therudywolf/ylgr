@@ -1,9 +1,144 @@
 #include "bench.h"
 #include <helpers/mqtt/BrokerSession.h>
+#include "stubs/PrefsFS.h"
+#include <cstdio>
+
+#define WITH_MQTT_UPLINK 1
+#define FILESYSTEM PrefsFS
+using File = PrefsFS::Handle;
+#include <helpers/mqtt/MQTTPrefs.cpp>
+
+void StrHelper::strncpy(char* dest, const char* src, size_t size) {
+  std::snprintf(dest, size, "%s", src);
+}
 
 namespace {
 using Session = mqtt_uplink::BrokerSession;
 using Action = Session::Action;
+
+MQTTPrefs settings(bool tx) {
+  MQTTPrefs prefs;
+  MQTTPrefsStore::setDefaults(prefs);
+  prefs.tx_enabled = tx;
+  prefs.status_enabled = !tx;
+  std::strcpy(prefs.iata, "ABC");
+  return prefs;
+}
+
+void checkStored(PrefsFS& fs, bool tx) {
+  MQTTPrefs loaded;
+  CHECK(MQTTPrefsStore::load(&fs, loaded));
+  CHECK(loaded.tx_enabled == tx && loaded.status_enabled == !tx);
+  CHECK(!std::strcmp(loaded.iata, "ABC"));
+  CHECK(!fs.opened);
+}
+
+TEST(mqtt_prefs_format_defaults_and_legacy) {
+  PrefsFS fs;
+  MQTTPrefs prefs;
+  CHECK(!MQTTPrefsStore::load(&fs, prefs));
+  CHECK(prefs.status_enabled && !prefs.tx_enabled && prefs.packets_enabled);
+  CHECK(prefs.enabled_mask == 1 && prefs.status_interval_ms == 300000);
+  CHECK(fs.files.empty());
+  prefs = settings(true);
+  prefs.enabled_mask = 0xff;
+  prefs.status_interval_ms = 42;
+  prefs.legacy_wifi_powersave = 3;
+  const std::string raw(reinterpret_cast<const char*>(&prefs), sizeof(prefs));
+  CHECK(MQTTPrefsStore::save(&fs, prefs));
+  CHECK(fs.files.size() == 1 && fs.files.at("/mqtt_prefs") == raw);
+  fs.files.at("/mqtt_prefs").resize(offsetof(MQTTPrefs, owner_public_key));
+  checkStored(fs, true);
+  CHECK(MQTTPrefsStore::load(&fs, prefs));
+  CHECK(prefs.enabled_mask == 7 && prefs.status_interval_ms == 300000);
+  CHECK(prefs.legacy_wifi_powersave == 0 && !prefs.owner_public_key[0]);
+  fs.files.at("/mqtt_prefs") = "bad";
+  CHECK(!MQTTPrefsStore::load(&fs, prefs));
+  CHECK(MQTTPrefsStore::load(&fs, prefs));
+  CHECK(prefs.status_enabled && !prefs.tx_enabled);
+}
+
+TEST(mqtt_prefs_failed_write_verify_and_rename) {
+  for (auto fault : {PrefsFS::NoSpace, PrefsFS::ShortWrite, PrefsFS::BadWrite,
+                     PrefsFS::ShortRead, PrefsFS::MoveOld, PrefsFS::Install, PrefsFS::Rollback}) {
+    PrefsFS fs;
+    CHECK(MQTTPrefsStore::save(&fs, settings(true)));
+    const auto old = fs.files.at("/mqtt_prefs");
+    fs.fault = fault;
+    CHECK(!MQTTPrefsStore::save(&fs, settings(false)));
+    CHECK(fs.files.size() == 1 && fs.files.begin()->second == old);
+    if (fault == PrefsFS::Rollback) checkStored(fs, true);  // Restore itself still fails.
+    fs.fault = PrefsFS::None;
+    checkStored(fs, true);
+    CHECK(fs.files.at("/mqtt_prefs") == old);
+    CHECK(MQTTPrefsStore::save(&fs, settings(false)));
+    checkStored(fs, false);
+  }
+}
+
+TEST(mqtt_prefs_power_cut_and_reboot) {
+  // Stop after write, after moving the old file, and after installing the new one.
+  for (int step = 1; step <= 3; ++step) {
+    PrefsFS fs;
+    CHECK(MQTTPrefsStore::save(&fs, settings(true)));
+    fs.cutAfter = step;
+    try {
+      MQTTPrefsStore::save(&fs, settings(false));
+      CHECK(false);
+    } catch (const PrefsFS::PowerCut&) {}
+    PrefsFS reboot;
+    reboot.files = fs.files;
+    checkStored(reboot, step < 3);
+    CHECK(reboot.files.size() == 1 && reboot.exists("/mqtt_prefs"));
+    checkStored(reboot, step < 3);
+  }
+}
+
+TEST(mqtt_prefs_read_fault_and_stale_backup) {
+  PrefsFS fs;
+  CHECK(MQTTPrefsStore::save(&fs, settings(true)));
+  const auto old = fs.files;
+  fs.fault = PrefsFS::ShortRead;
+  MQTTPrefs loaded;
+  CHECK(!MQTTPrefsStore::load(&fs, loaded));
+  CHECK(fs.files == old);
+  fs.fault = PrefsFS::Cleanup;
+  CHECK(MQTTPrefsStore::save(&fs, settings(false)));
+  CHECK(fs.files.size() == 2);
+  checkStored(fs, false);
+  CHECK(!MQTTPrefsStore::save(&fs, settings(true)));
+  checkStored(fs, false);
+  fs.files.at("/mqtt_prefs")[0] ^= 1;
+  fs.fault = PrefsFS::None;
+  checkStored(fs, true);
+  CHECK(fs.files == old);
+}
+
+TEST(mqtt_prefs_transient_read_blocks_tx_changes_and_stale_enable) {
+  PrefsFS fs;
+  MQTTPrefs live;
+  CHECK(MQTTPrefsStore::save(&fs, settings(true)));
+  const auto original = fs.files;
+  fs.fault = PrefsFS::ShortRead;
+  CHECK(!MQTTPrefsStore::load(&fs, live) && !MQTTPrefsStore::ready(live));
+  CHECK(!MQTTPrefsStore::setTx(&fs, live, false));
+  CHECK(!MQTTPrefsStore::setTx(&fs, live, true));
+  CHECK(fs.files == original);
+  fs.fault = PrefsFS::None;
+  CHECK(MQTTPrefsStore::load(&fs, live) && live.tx_enabled);
+  fs.fault = PrefsFS::ShortWrite;
+  CHECK(!MQTTPrefsStore::setTx(&fs, live, false) && live.tx_enabled);
+  CHECK(fs.files == original);
+  fs.fault = PrefsFS::Cleanup;
+  CHECK(MQTTPrefsStore::setTx(&fs, live, false) && !live.tx_enabled);
+  CHECK(fs.files.size() == 2);
+  fs.fault = PrefsFS::MissingReadHandle;
+  CHECK(!MQTTPrefsStore::load(&fs, live));
+  CHECK(!live.tx_enabled && !MQTTPrefsStore::ready(live));
+  fs.fault = PrefsFS::None;
+  CHECK(MQTTPrefsStore::load(&fs, live) && !live.tx_enabled);
+  CHECK(!std::strcmp(live.iata, "ABC") && !live.status_enabled);
+}
 
 TEST(mqtt_wifi_loss_and_recovery) {
   Session broker;

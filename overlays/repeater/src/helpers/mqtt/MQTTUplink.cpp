@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <helpers/TxtDataHelpers.h>
+#include "PacketJson.h"
 #include <ctype.h>
 #include <string.h>
 #include <time.h>
@@ -399,51 +400,8 @@ int MQTTUplink::buildPacketJson(char* buffer, size_t buffer_size, const mesh::Pa
   char origin[80];
   const char* node_name = (_node_name != nullptr && _node_name[0] != 0) ? _node_name : _device_id;
   escapeJsonString(node_name, origin, sizeof(origin));
-  if (packet.isRouteDirect() && packet.path_len > 0) {
-    char path_info[128];
-    snprintf(path_info, sizeof(path_info), "path_%dx%d_%db", (int)packet.getPathHashCount(),
-             (int)packet.getPathHashSize(), (int)packet.getPathByteLen());
-    int len;
-    if (score >= 0) {
-      len = snprintf(buffer, buffer_size,
-                     "{\"origin\":\"%s\",\"origin_id\":\"%s\",\"timestamp\":\"%s\",\"type\":\"PACKET\","
-                     "\"direction\":\"%s\",\"time\":\"%s\",\"date\":\"%s\",\"len\":\"%d\",\"packet_type\":\"%u\","
-                     "\"route\":\"D\",\"payload_len\":\"%u\",\"raw\":\"%s\",\"SNR\":\"%.1f\",\"RSSI\":\"%d\","
-                     "\"score\":\"%d\",\"duration\":\"%d\",\"hash\":\"%s\",\"path\":\"%s\"}",
-                     origin, _device_id, ts, is_tx ? "tx" : "rx", time_only, date_only, raw_len,
-                     packet.getPayloadType(), packet.payload_len, raw_hex, snr, rssi, score, duration, hash_hex,
-                     path_info);
-    } else {
-      len = snprintf(buffer, buffer_size,
-                     "{\"origin\":\"%s\",\"origin_id\":\"%s\",\"timestamp\":\"%s\",\"type\":\"PACKET\","
-                     "\"direction\":\"%s\",\"time\":\"%s\",\"date\":\"%s\",\"len\":\"%d\",\"packet_type\":\"%u\","
-                     "\"route\":\"D\",\"payload_len\":\"%u\",\"raw\":\"%s\",\"SNR\":\"%.1f\",\"RSSI\":\"%d\","
-                     "\"hash\":\"%s\",\"path\":\"%s\"}",
-                     origin, _device_id, ts, is_tx ? "tx" : "rx", time_only, date_only, raw_len,
-                     packet.getPayloadType(), packet.payload_len, raw_hex, snr, rssi, hash_hex, path_info);
-    }
-    freeScratchBuffer(raw_hex);
-    return len;
-  }
-
-  int len;
-  if (score >= 0) {
-    len = snprintf(buffer, buffer_size,
-                   "{\"origin\":\"%s\",\"origin_id\":\"%s\",\"timestamp\":\"%s\",\"type\":\"PACKET\","
-                   "\"direction\":\"%s\",\"time\":\"%s\",\"date\":\"%s\",\"len\":\"%d\",\"packet_type\":\"%u\","
-                   "\"route\":\"F\",\"payload_len\":\"%u\",\"raw\":\"%s\",\"SNR\":\"%.1f\",\"RSSI\":\"%d\","
-                   "\"score\":\"%d\",\"duration\":\"%d\",\"hash\":\"%s\"}",
-                   origin, _device_id, ts, is_tx ? "tx" : "rx", time_only, date_only, raw_len,
-                   packet.getPayloadType(), packet.payload_len, raw_hex, snr, rssi, score, duration, hash_hex);
-  } else {
-    len = snprintf(buffer, buffer_size,
-                   "{\"origin\":\"%s\",\"origin_id\":\"%s\",\"timestamp\":\"%s\",\"type\":\"PACKET\","
-                   "\"direction\":\"%s\",\"time\":\"%s\",\"date\":\"%s\",\"len\":\"%d\",\"packet_type\":\"%u\","
-                   "\"route\":\"F\",\"payload_len\":\"%u\",\"raw\":\"%s\",\"SNR\":\"%.1f\",\"RSSI\":\"%d\","
-                   "\"hash\":\"%s\"}",
-                   origin, _device_id, ts, is_tx ? "tx" : "rx", time_only, date_only, raw_len,
-                   packet.getPayloadType(), packet.payload_len, raw_hex, snr, rssi, hash_hex);
-  }
+  const mqtt_uplink::PacketJson json{origin, _device_id, ts, time_only, date_only, raw_len, raw_hex, hash_hex};
+  const int len = json.writeTo(buffer, buffer_size, packet, is_tx, rssi, snr, score, duration);
   freeScratchBuffer(raw_hex);
   return len;
 }
@@ -657,6 +615,12 @@ void MQTTUplink::ensureBroker(BrokerState& broker, bool allow_new_connect) {
 void MQTTUplink::begin(FILESYSTEM* fs) {
   _fs = fs;
   MQTTPrefsStore::load(_fs, _prefs);
+  _retryPrefs = !MQTTPrefsStore::ready(_prefs);
+  if (_retryPrefs) {
+    _running = false;
+    _lastPrefsRead = millis();
+    return;
+  }
   uint8_t normalized_mask = normalizeEnabledMask(_prefs.enabled_mask & 0x07);
   if (normalized_mask != _prefs.enabled_mask) {
     _prefs.enabled_mask = normalized_mask;
@@ -668,6 +632,7 @@ void MQTTUplink::begin(FILESYSTEM* fs) {
 }
 
 void MQTTUplink::end() {
+  _retryPrefs = false;
   MQTT_LOG("end");
   publishStatus(false);
   for (BrokerState& broker : _brokers) {
@@ -678,6 +643,7 @@ void MQTTUplink::end() {
 }
 
 void MQTTUplink::loop(const MQTTStatusSnapshot& snapshot) {
+  if (_retryPrefs && static_cast<uint32_t>(millis() - _lastPrefsRead) >= 5000U) begin(_fs);
   if (!_running) {
     return;
   }
@@ -821,8 +787,7 @@ bool MQTTUplink::setStatusEnabled(bool enabled) {
 }
 
 bool MQTTUplink::setTxEnabled(bool enabled) {
-  _prefs.tx_enabled = enabled ? 1 : 0;
-  return savePrefs();
+  return MQTTPrefsStore::setTx(_fs, _prefs, enabled);
 }
 
 bool MQTTUplink::setIata(const char* iata) {

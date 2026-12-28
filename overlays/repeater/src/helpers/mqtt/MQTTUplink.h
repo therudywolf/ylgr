@@ -52,6 +52,7 @@ public:
   bool isRawEnabled() const { return _prefs.raw_enabled != 0; }
   bool setStatusEnabled(bool enabled);
   bool isStatusEnabled() const { return _prefs.status_enabled != 0; }
+  bool prefsReady() const { return MQTTPrefsStore::ready(_prefs); }
   bool setTxEnabled(bool enabled);
   bool isTxEnabled() const { return _prefs.tx_enabled != 0; }
   bool setIata(const char* iata);
@@ -99,6 +100,8 @@ private:
   mesh::LocalIdentity* _identity;
   MQTTPrefs _prefs;
   bool _running;
+  bool _retryPrefs = false;
+  uint32_t _lastPrefsRead = 0;
   MQTTStatusSnapshot _last_status;
   char _device_id[65];
   const char* _node_name;

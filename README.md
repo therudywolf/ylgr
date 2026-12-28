@@ -10,7 +10,7 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. [Pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5. The hub is available as source only. Hardware acceptance is pending. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
+[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. [Pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.6 adds TX power diagnostics and more reliable MQTT settings. The hub is available as source only. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
 
 *Ylgr* is Old Norse for "she-wolf". The project was called MeshWolf before.
 

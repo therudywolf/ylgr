@@ -14,7 +14,7 @@ GET http://<IP хаба>/api/health
 
 ```json
 {
-  "fw": "Ylgr v7.3.5 by RudyWolf",
+  "fw": "Ylgr v7.3.6 by RudyWolf",
   "core": {"battery_mv": 0, "uptime_secs": 86400, "core0_util": 3.1, "errors": 0, "queue_len": 0},
   "radio": {"noise_floor": -108, "last_rssi": -92, "last_snr": -4.5, "tx_air_secs": 120, "rx_air_secs": 900},
   "packets": {"recv": 5000, "sent": 1200, "flood_tx": 900, "direct_tx": 300, "flood_rx": 4000, "direct_rx": 1000, "recv_errors": 40},

@@ -856,7 +856,7 @@ void MyMesh::logTx(mesh::Packet *pkt, int len) {
   }
 #endif
 #ifdef WITH_MQTT_UPLINK
-  mqtt.publishPacket(*pkt, true, (int)_radio->getLastRSSI(), _radio->getLastSNR());
+  mqtt.publishPacket(*pkt, true, 0, 0.0f, -1, static_cast<int>(lastTxDurationMs()));
 #endif
 
   if (_logging) {
@@ -1468,7 +1468,7 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
 #endif
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
-  radio_driver.setTxPower(_prefs.tx_power_dbm);
+  applyTxPower();
 
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
   MESH_DEBUG_PRINTLN("RX Boosted Gain Mode: %s",
@@ -1588,6 +1588,16 @@ void MyMesh::dumpLogFile() {
     }
     f.close();
   }
+}
+
+void MyMesh::applyTxPower() {
+#if defined(HELTEC_LORA_V4)
+  const int8_t dbm = _prefs.tx_power_dbm;
+  const int16_t result = radio_driver.setTxPower(dbm);
+  _radioTasks.power.record(dbm, result, millis());
+#else
+  radio_driver.setTxPower(_prefs.tx_power_dbm);
+#endif
 }
 
 void MyMesh::setTxPower(int8_t power_dbm) {
@@ -2288,6 +2298,20 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
   } else if (strcmp(command, "get web.status") == 0 || strcmp(command, "get web") == 0) {
     web.formatWebStatusReply(reply, 160);
+#if defined(HELTEC_LORA_V4)
+  } else if (strcmp(command, "get tx.state") == 0) {
+#if defined(LORA_RF_KILL) && LORA_RF_KILL
+    strcpy(reply, "> disabled RF_KILL");
+#else
+    const auto& power = _radioTasks.power;
+    char accepted[8] = "unknown";
+    if (power.known) snprintf(accepted, sizeof(accepted), "%d", (int)power.accepted);
+    const char* state = power.error ? "retry" : (_radioTasks.configPending || !power.known ? "pending" : "ok");
+    snprintf(reply, 160, "> requested:%d driver:%s state:%s code:%d failures:%lu dropped:%lu",
+             (int)_prefs.tx_power_dbm, accepted, state, (int)power.error, (unsigned long)power.failures,
+             (unsigned long)power.dropped);
+#endif
+#endif
   } else if (strcmp(command, "get lna.state") == 0) {
     // real state of the KCT8103L LNA: "get radio.fem.rxgain" shows the pref, which stays "on" while Auto-LNA holds a bypass
     if (!board.canControlLoRaFemLna()) {
@@ -2458,16 +2482,16 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
   } else if (memcmp(command, "get mqtt.raw", 12) == 0) {
     sprintf(reply, "> %s", mqtt.isRawEnabled() ? "on" : "off");
   } else if (memcmp(command, "get mqtt.tx", 11) == 0) {
-    sprintf(reply, "> %s", mqtt.isTxEnabled() ? "on" : "off");
+    if (!mqtt.prefsReady()) strcpy(reply, "Err - MQTT settings unreadable");
+    else sprintf(reply, "> %s", mqtt.isTxEnabled() ? "on" : "off");
   } else if (memcmp(command, "get mqtt.meshcoretel", 21) == 0) {
     sprintf(reply, "> %s", mqtt.isEndpointEnabled(0x01) ? "on" : "off");
   } else if (memcmp(command, "get mqtt.letsmesh-eu", 21) == 0 || memcmp(command, "get mqtt.letsmesh.eu", 21) == 0) {
     sprintf(reply, "> %s", mqtt.isEndpointEnabled(0x02) ? "on" : "off");
   } else if (memcmp(command, "get mqtt.letsmesh-us", 21) == 0 || memcmp(command, "get mqtt.letsmesh.us", 21) == 0) {
     sprintf(reply, "> %s", mqtt.isEndpointEnabled(0x04) ? "on" : "off");
-  } else if (memcmp(command, "set mqtt.tx ", 12) == 0) {
-    mqtt.setTxEnabled(memcmp(&command[12], "on", 2) == 0);
-    strcpy(reply, "OK");
+  } else if (strncmp(command, "set mqtt.tx ", 12) == 0) {
+    strcpy(reply, ylgr::setTxPublication(mqtt, command + 12));
   } else if (memcmp(command, "set mqtt.iata ", 14) == 0) {
     if (mqtt.setIata(&command[14])) {
       strcpy(reply, "OK");
@@ -2896,6 +2920,7 @@ void MyMesh::loop() {
   uptime_millis += now - last_millis;
   last_millis = now;
 
+  _radioTasks.power.protectRx(*_mgr, now);
   mesh::Mesh::loop();
 
   // Take a fresh time after the dispatcher: processing a command may have
@@ -2914,8 +2939,8 @@ void MyMesh::loop() {
     } else if (work == ylgr::RadioTasks::Restore) {
       radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
     }
-    if (work != ylgr::RadioTasks::Reset || _radioTasks.configPending) {
-      radio_driver.setTxPower(_prefs.tx_power_dbm);
+    if (work != ylgr::RadioTasks::Reset || _radioTasks.configPending || _radioTasks.power.retryDue(radioNow)) {
+      applyTxPower();
       radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
       _radioTasks.configPending = false;
     }
@@ -3044,5 +3069,6 @@ bool MyMesh::hasPendingWork() const {
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
   if (web.isWebEnabled()) return true;
 #endif
-  return hasActiveTransmission() || _mgr->getOutboundTotal() > 0 || _radioTasks.configPending;
+  return hasActiveTransmission() || _mgr->getOutboundTotal() > 0 ||
+         _radioTasks.configPending || _radioTasks.power.error != 0;
 }

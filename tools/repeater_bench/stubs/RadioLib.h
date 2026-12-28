@@ -30,7 +30,9 @@ struct PhysicalLayer {
   void standby() {}
   void sleep(bool = true) { ++sleeps; }
   uint32_t getTimeOnAir(int) { return 80000; }
-  int setOutputPower(int8_t) { return 0; }
+  int powerError = 0;
+  int8_t power = 0;
+  int setOutputPower(int8_t value) { power = value; return powerError; }
   int getRSSI() { return -90; }
   float getSNR() { return 4.5f; }
   uint32_t random(uint32_t) { return 0; }

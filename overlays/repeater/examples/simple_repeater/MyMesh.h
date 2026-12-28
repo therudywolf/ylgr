@@ -136,6 +136,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks, public WebPanelComm
   unsigned long next_local_advert, next_flood_advert;
   uint32_t _next_health_check_ms;
   ylgr::RadioTasks _radioTasks;
+  void applyTxPower();
   bool settingsPending() const override { return _radioTasks.settingsPending(millis()); }
   ylgr::AutoLna _lna;
   ylgr::Alerts _alerts;

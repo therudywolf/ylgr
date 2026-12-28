@@ -4,6 +4,51 @@
 
 namespace ylgr {
 
+template<class Client>
+const char* setTxPublication(Client& client, const char* value) {
+  if (strcmp(value, "on") && strcmp(value, "off")) return "Err - expected on or off";
+  return client.setTxEnabled(!strcmp(value, "on")) ? "OK" : "Err - MQTT settings not saved";
+}
+
+// A driver acknowledgement is not an RF power measurement. Do not start a
+// transmission with unknown settings after a failed SPI command.
+struct TxPowerState {
+  int16_t error = 0;
+  uint32_t failures = 0;
+  uint32_t failedAt = 0;
+  uint32_t firstFailure = 0, dropped = 0;
+  int8_t accepted = 0;
+  bool known = false;
+
+  void record(int8_t dbm, int16_t rc, uint32_t now) {
+    if (!error && rc) firstFailure = now;
+    error = rc;
+    known = rc == 0;
+    if (known) {
+      accepted = dbm;
+    } else {
+      ++failures;
+      failedAt = now;
+    }
+  }
+
+  bool retryDue(uint32_t now) const { return error != 0 && now - failedAt >= 5000U; }
+
+  // Keep the shared pool available for RX even if TX cannot recover.
+  // Never transmit a backlog accumulated over a prolonged radio fault.
+  template<class Pool>
+  void protectRx(Pool& pool, uint32_t now) {
+    if (!error) return;
+    const bool stale = now - firstFailure >= 10000U;
+    while (pool.getOutboundTotal() > 0 && (stale || pool.getFreeCount() < 2)) {
+      auto packet = pool.removeOutboundByIdx(pool.getOutboundTotal() - 1);
+      if (!packet) break;
+      pool.free(packet);
+      ++dropped;
+    }
+  }
+};
+
 // The dispatcher removes the last packet from the queue before TX starts.
 // A quiet queue is not proof of an idle radio. tryResetAGC() is the final
 // driver-level interlock and never does a channel scan.
@@ -11,6 +56,7 @@ struct RadioTasks {
   enum Action { None, Reset, Restore, Temporary };
   bool agcPending = false;
   bool configPending = false;
+  TxPowerState power;
   bool active = false;
   bool scheduled = false;
   uint32_t requested = 0, duration = 0;
@@ -29,7 +75,8 @@ struct RadioTasks {
 
   bool settingsPending(uint32_t now) const {
     const uint32_t elapsed = now - requested;
-    return configPending || (scheduled && elapsed >= 2000U) || (active && elapsed >= duration);
+    return configPending || power.error != 0 ||
+           (scheduled && elapsed >= 2000U) || (active && elapsed >= duration);
   }
 
   template<class Radio>
@@ -43,7 +90,8 @@ struct RadioTasks {
     const bool apply = scheduled && elapsed >= 2000U && !expire;
     const bool watchdog = !scheduled && now - lastRx >= 1200000U &&
                           (driver.isInRecvMode() || rxFault);
-    if (!expire && !apply && !configPending && (queued || (!watchdog && !agcPending))) return None;
+    if (!expire && !apply && !configPending && !power.retryDue(now) &&
+        (queued || (!watchdog && !agcPending))) return None;
     if (!driver.tryResetAGC()) return None;
     agcPending = false;
     if (expire || apply) {

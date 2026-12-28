@@ -53,7 +53,13 @@ struct Relay : mesh::Dispatcher {
   mesh::DispatcherAction onRecvPacket(mesh::Packet*) override { return ACTION_RETRANSMIT(0); }
   void logRxRaw(float, float, const uint8_t*, int len) override { rawLen = len; }
   void logRx(mesh::Packet*, int len, float) override { rxLen = len; }
-  void logTx(mesh::Packet*, int len) override { txLen = len; }
+  int completed = 0;
+  uint32_t elapsedTx = 0;
+  void logTx(mesh::Packet*, int len) override {
+    txLen = len;
+    elapsedTx = lastTxDurationMs();
+    ++completed;
+  }
   void logTxFail(mesh::Packet*, int len) override { failLen = len; }
 };
 
@@ -191,6 +197,7 @@ TEST(relay_transport_timeout_releases_packet) {
   relay.loop();
   CHECK(!link.sending && pool.getFreeCount() == 1);
   CHECK(relay.failLen == static_cast<int>(link.out.size()) && relay.txLen == 0);
+  CHECK(relay.completed == 0);
   CHECK(relay.getNumSentFlood() == 0);
 }
 
@@ -215,6 +222,46 @@ TEST(relay_late_interrupt_requeues_the_same_frame_once) {
   ++clock.now;
   relay.loop();
   CHECK(pool.getFreeCount() == 1 && relay.getNumSentFlood() == 1);
+  CHECK(relay.completed == 1 && relay.elapsedTx == 1);
+}
+
+TEST(relay_waits_for_confirmed_power_and_logs_only_actual_airtime) {
+  Clock clock;
+  Link link;
+  Relay relay(link, clock);
+  link.in = frame(ROUTE_TYPE_FLOOD, 0x40, 0, {0x61});
+  relay.maintenance.power.record(21, -1, 0);
+  ++clock.now;
+  relay.loop();
+  CHECK(link.attempts == 0 && pool.getOutboundTotal() == 1);
+  clock.now = 5000;
+  relay.loop();
+  CHECK(link.attempts == 0 && relay.completed == 0);
+  relay.maintenance.power.record(21, 0, clock.now);
+  ++clock.now;
+  relay.loop();
+  CHECK(link.sending && link.attempts == 1 && relay.completed == 0);
+  clock.now += 16;
+  relay.loop();
+  CHECK(relay.completed == 1 && relay.elapsedTx == 16);
+  CHECK(pool.getFreeCount() == 1);
+}
+
+TEST(relay_persistent_power_error_keeps_receiving) {
+  Clock clock;
+  Link link;
+  Relay relay(link, clock);
+  relay.maintenance.power.record(21, -1, 0);
+  for (int i = 0; i < 40; ++i) {
+    ++clock.now;
+    relay.maintenance.power.protectRx(pool, clock.now);
+    CHECK(pool.getFreeCount() == 1);
+    link.in = frame(ROUTE_TYPE_FLOOD, 0x40, 0, {static_cast<uint8_t>(i)});
+    relay.loop();
+    CHECK(pool.getOutboundTotal() == 1 && link.attempts == 0);
+  }
+  relay.maintenance.power.protectRx(pool, clock.now);
+  CHECK(relay.maintenance.power.dropped == 40 && pool.getFreeCount() == 1);
 }
 
 TEST(relay_power_change_precedes_queued_transmit) {

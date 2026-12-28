@@ -47,14 +47,15 @@ uint32_t RadioLibWrapper::getRngSeed() {
   return _radio->random(0x7FFFFFFF);
 }
 
-void RadioLibWrapper::setTxPower(int8_t dbm) {
+int16_t RadioLibWrapper::setTxPower(int8_t dbm) {
 #if defined(LORA_RF_KILL) && LORA_RF_KILL
   (void)dbm;
-  _radio->setOutputPower(-9);
+  const int16_t rc = _radio->setOutputPower(-9);
   _radio->standby();
-  return;
+  return rc;
+#else
+  return _radio->setOutputPower(dbm);
 #endif
-  _radio->setOutputPower(dbm);
 }
 
 void RadioLibWrapper::idle() {

@@ -125,6 +125,22 @@ TEST(radio_send_error_restores_receive_and_no_phantom_tx) {
 }
 #endif
 
+TEST(radio_power_status_propagates_driver_errors) {
+  Board b;
+  PhysicalLayer hw;
+  Radio radio(hw, b);
+  hw.powerError = -13;
+  CHECK(radio.setTxPower(21) == -13);
+#if defined(LORA_RF_KILL) && LORA_RF_KILL
+  CHECK(hw.power == -9);
+#else
+  CHECK(hw.power == 21);
+#endif
+  hw.powerError = 0;
+  CHECK(radio.setTxPower(21) == 0);
+  CHECK(!b.tx && hw.transmissions == 0);
+}
+
 TEST(radio_preamble_longer_than_estimated_packet) {
   Board b;
   PhysicalLayer hw;

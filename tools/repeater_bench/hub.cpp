@@ -16,6 +16,78 @@ struct Controller {
   }
 };
 
+TEST(hub_tx_retry_is_idle_only_and_wrap_safe) {
+  RadioTasks tasks;
+  Controller chip;
+  const uint32_t start = UINT32_MAX - 4999;
+  tasks.noteRx(start, 0);
+  tasks.power.record(21, 0, start);
+  CHECK(tasks.power.known && tasks.power.accepted == 21 && !tasks.settingsPending(start));
+  tasks.power.record(18, -17, start);
+  CHECK(!tasks.power.known && tasks.power.error == -17 && tasks.settingsPending(start));
+  CHECK(tasks.poll(chip, start + 4999, 0, false, true, false) == RadioTasks::None);
+  CHECK(tasks.poll(chip, 0, 0, true, true, false) == RadioTasks::None);
+  CHECK(chip.resets == 0);
+  chip.busy = true;
+  CHECK(tasks.poll(chip, 1, 0, false, true, false) == RadioTasks::None);
+  chip.busy = false;
+  CHECK(tasks.poll(chip, 2, 0, false, true, false) == RadioTasks::Reset);
+  tasks.power.record(18, -3, 2);
+  CHECK(tasks.poll(chip, 5001, 0, false, true, false) == RadioTasks::None);
+  CHECK(tasks.poll(chip, 5002, 0, false, true, false) == RadioTasks::Reset);
+  tasks.power.record(18, 0, 5002);
+  CHECK(!tasks.settingsPending(5002) && tasks.power.accepted == 18);
+  CHECK(tasks.power.known && tasks.power.failures == 2 && chip.resets == 2);
+}
+
+TEST(hub_tx_guard_preserves_short_wait_but_expires_stale_frames) {
+  struct Pool {
+    int used = 3, slot = 0;
+    int getFreeCount() const { return 4 - used; }
+    int getOutboundTotal() const { return used; }
+    int* removeOutboundByIdx(int i) { CHECK(i == used - 1); return &slot; }
+    void free(int* p) { CHECK(p == &slot); --used; }
+  } pool;
+  TxPowerState power;
+  const uint32_t start = UINT32_MAX - 9000;
+  power.protectRx(pool, start);
+  CHECK(pool.used == 3);
+  power.record(21, -1, start);
+  power.protectRx(pool, start + 1);
+  CHECK(pool.used == 2 && power.dropped == 1);
+  power.record(21, -1, start + 5000);
+  power.protectRx(pool, start + 9999);
+  CHECK(pool.used == 2);
+  power.protectRx(pool, start + 10000);
+  CHECK(pool.used == 0 && power.dropped == 3);
+  power.record(21, 0, start + 10001);
+  pool.used = 3;
+  power.protectRx(pool, start + 10002);
+  CHECK(pool.used == 3 && power.dropped == 3);
+}
+
+TEST(hub_tx_publication_requires_exact_value_and_persistence) {
+  struct Client {
+    unsigned called = 0;
+    bool enabled = false, writable = true;
+    bool setTxEnabled(bool value) {
+      ++called;
+      if (!writable) return false;
+      enabled = value;
+      return true;
+    }
+  } mqtt;
+  CHECK(!strcmp(setTxPublication(mqtt, "on"), "OK") && mqtt.enabled);
+  for (const char* bad : {"", "o", "ON", "only", "off!", "on off"}) {
+    CHECK(strncmp(setTxPublication(mqtt, bad), "Err", 3) == 0);
+  }
+  CHECK(mqtt.called == 1 && mqtt.enabled);
+  mqtt.writable = false;
+  CHECK(strncmp(setTxPublication(mqtt, "off"), "Err", 3) == 0 && mqtt.enabled);
+  mqtt.writable = true;
+  CHECK(!strcmp(setTxPublication(mqtt, "off"), "OK") && !mqtt.enabled);
+}
+
 TEST(hub_watchdog_and_temporary_profile_during_tx) {
   RadioTasks tasks;
   Controller chip;

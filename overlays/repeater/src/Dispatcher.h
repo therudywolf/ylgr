@@ -130,6 +130,7 @@ typedef uint32_t  DispatcherAction;
 class Dispatcher {
   Packet* outbound;  // current outbound packet
   unsigned long outbound_expiry, outbound_start, total_air_time, rx_air_time;
+  uint32_t last_completed_tx_ms = 0;
   unsigned long next_tx_time;
   unsigned long cad_busy_start;
   unsigned long radio_nonrx_start;
@@ -147,6 +148,7 @@ class Dispatcher {
 protected:
   // getOutboundTotal() counts queued packets only, not the one already on air.
   bool hasActiveTransmission() const { return outbound != nullptr; }
+  uint32_t lastTxDurationMs() const { return last_completed_tx_ms; }
   virtual bool settingsPending() const { return false; }
   PacketManager* _mgr;
   Radio* _radio;

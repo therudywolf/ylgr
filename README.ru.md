@@ -10,7 +10,7 @@
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. В [пейджере v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. Для репитера доступны только исходники. Приёмка на платах ещё впереди. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
+Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. В [пейджере v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 и новее пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. В v7.3.6 добавлена диагностика мощности и улучшено сохранение настроек MQTT. Для репитера доступны только исходники. Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
 
 *Ylgr* по-древнескандинавски «волчица». Раньше проект назывался MeshWolf.
 
