@@ -947,17 +947,28 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
 #endif
 }
 
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+ylgr::storage::Fault MyMesh::prepareStorage(bool fresh) {
+  using ylgr::storage::Fault;
+  if (!fresh && !_store->loadMainIdentity(self_id)) return Fault::Identity;
+  if (fresh) {
+#else
 void MyMesh::begin() {
   BaseChatMesh::begin();
 
   if (!_store->loadMainIdentity(self_id)) {
+#endif
     self_id = radio_new_identity(); // create new random identity
     int count = 0;
     while (count < 10 && (self_id.pub_key[0] == 0x00 || self_id.pub_key[0] == 0xFF)) { // reserved id hashes
       self_id = radio_new_identity();
       count++;
     }
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+    if (!_store->createMainIdentity(self_id)) return Fault::Write;
+#else
     _store->saveMainIdentity(self_id);
+#endif
   }
 
 // if name is provided as a build flag, use that as default node name instead
@@ -982,7 +993,22 @@ void MyMesh::begin() {
 #endif
 
   // load persisted prefs
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  if (!fresh && !_store->loadPrefs(_prefs)) return Fault::Settings;
+  resetContacts();
+  if (!fresh && !_store->loadContacts(this)) return Fault::Contacts;
+  addChannel("Public", PUBLIC_GROUP_PSK);
+  if (!fresh && !_store->loadChannels(this)) return Fault::Channels;
+  if (fresh && !_store->savePrefs(_prefs)) return Fault::Write;
+  _store->protectIdentity(self_id);
+  return Fault::None;
+}
+
+void MyMesh::begin() {
+  BaseChatMesh::begin();
+#else
   _store->loadPrefs(_prefs);
+#endif
   sensors.node_lat = _prefs.node_lat;
   sensors.node_lon = _prefs.node_lon;
 
@@ -1006,16 +1032,24 @@ void MyMesh::begin() {
       _prefs.agc_reset_interval = 15; // 60s periodic SX1262 AGC + 869.618 MHz recalibration
     }
     _prefs.wolf5_migrated = 1;
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+    if (!_store->recovered) savePrefs();
+#else
     savePrefs();
+#endif
   }
 
   _active_ble_pin = _prefs.ble_pin;
 
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  bootstrapRTCfromContacts();
+#else
   resetContacts();
   _store->loadContacts(this);
   bootstrapRTCfromContacts();
   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
   _store->loadChannels(this);
+#endif
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
 #ifdef HELTEC_LORA_V4
@@ -1571,7 +1605,10 @@ void MyMesh::handleCmdFrame(size_t len) {
           writeOKFrame();
           // re-load contacts, to invalidate ecdh shared_secrets
           resetContacts();
-          _store->loadContacts(this);
+          if (!_store->loadContacts(this)) {
+            // Import is already committed. Never persist an incomplete reload.
+            _contactsLocked = true;
+          }
         } else {
           writeErrFrame(ERR_CODE_FILE_IO_ERROR);
         }
@@ -1802,9 +1839,14 @@ void MyMesh::handleCmdFrame(size_t len) {
     StrHelper::strncpy(channel.name, (char *)&cmd_frame[2], 32);
     memset(channel.channel.secret, 0, sizeof(channel.channel.secret));
     memcpy(channel.channel.secret, &cmd_frame[2 + 32], 16); // NOTE: only 128-bit supported
-    if (setChannel(channel_idx, channel)) {
-      saveChannels();
-      writeOKFrame();
+    ChannelDetails previous;
+    if (getChannel(channel_idx, previous) && setChannel(channel_idx, channel)) {
+      if (saveChannels()) {
+        writeOKFrame();
+      } else {
+        setChannel(channel_idx, previous);
+        writeErrFrame(ERR_CODE_FILE_IO_ERROR);
+      }
     } else {
       writeErrFrame(ERR_CODE_NOT_FOUND); // bad channel_idx
     }
@@ -1992,7 +2034,10 @@ void MyMesh::handleCmdFrame(size_t len) {
     } else {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG); // invalid stats sub-type
     }
-  } else if (cmd_frame[0] == CMD_FACTORY_RESET && memcmp(&cmd_frame[1], "reset", 5) == 0) {
+  } else if (cmd_frame[0] == CMD_FACTORY_RESET && len >= 6 && memcmp(&cmd_frame[1], "reset", 5) == 0) {
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+    if (_store->recovered) { writeErrFrame(ERR_CODE_FILE_IO_ERROR); return; }
+#endif
     if (_serial) {
       MESH_DEBUG_PRINTLN("Factory reset: disabling serial interface to prevent reconnects (BLE/WiFi)");
       _serial->disable(); // Phone app disconnects before we can send OK frame so it's safe here
@@ -2097,7 +2142,7 @@ static bool save_filter(const ContactInfo& c) {
 }
 
 void MyMesh::saveContacts() {
-  _store->saveContacts(this, save_filter);
+  if (!_contactsLocked) _store->saveContacts(this, save_filter);
 }
 
 void MyMesh::enterCLIRescue() {
@@ -2323,6 +2368,12 @@ void MyMesh::checkCLIRescueCmd() {
     if (handleCommand(cli_command, 0, reply_buf)) {
       // command was handled, print reply output
       Serial.print("  "); Serial.print(reply_buf); Serial.println();
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+    } else if (!strcmp(cli_command, "rebuild") || !strcmp(cli_command, "erase") ||
+               !strncmp(cli_command, "cat", 3) || !strncmp(cli_command, "rm", 2) ||
+               (_store->recovered && strcmp(cli_command, "reboot") != 0)) {
+      Serial.println("  Storage protected");
+#else
     } else if (strcmp(cli_command, "rebuild") == 0) {
       bool success = _store->formatFileSystem();
       if (success) {
@@ -2341,6 +2392,7 @@ void MyMesh::checkCLIRescueCmd() {
       } else {
         Serial.println("  Error: erase failed");
       }
+#endif
     } else if (memcmp(cli_command, "ls", 2) == 0) {
 
       // get path from command e.g: "ls /adafruit"

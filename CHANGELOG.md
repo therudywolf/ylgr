@@ -4,6 +4,20 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Pager v9.0.4 — 2026-12-30 (unreleased)
+
+### Changed
+
+- Retry a failed SPIFFS mount once with formatting disabled. Stop before normal radio, Bluetooth and background writes when storage cannot be trusted. The display and USB report which check failed.
+- Check the original 96-byte MeshCore identity, derive and compare its public half, and keep a verified reserve inside the same partition. Stage and read back imports. A missing file on an existing volume never authorizes generating a replacement.
+- Keep a previous settings generation, validate the full record before applying it, and verify contact and channel snapshots before switching files. Show recovery and incomplete backup warnings on the display.
+- Require explicit button confirmation on a mounted empty volume. An unformatted partition needs separate preparation. The pager rescue console no longer accepts erase, rebuild, file dump or delete commands. Intentional factory reset remains destructive and is blocked on fallback.
+
+### Validation and rollback
+
+- Run `python3 -IB tools/release_check/pager_storage.py` against the working or restored source tree. See [storage recovery](docs/PAGER-STORAGE.md) for limitations.
+- Keep a separate offline backup before updating. Roll back only with a healthy primary identity and settings. The previous firmware can format storage on a mount error.
+
 ## Pager v9.0.3 — 2026-12-30 (unreleased)
 
 ### Fixed

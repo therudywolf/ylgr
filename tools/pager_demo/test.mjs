@@ -31,7 +31,7 @@ const test=()=>{
   assert.equal(new Set(nav()).size,7);assert.equal(S.ble,mode==='phone'?'link':'off');
   for(const tab of nav()){assert.equal(S.tab,tab);frame();tap()}assert.equal(S.tab,0);
  }
- assert.equal(version,'v9.0.3');
+ assert.equal(version,'v9.0.4');
  const homePa=name=>{
   assert.equal(S.tab,0);sub('');frame();
   const expected=newD();

@@ -121,6 +121,9 @@ public:
 
   MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store);
 
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  ylgr::storage::Fault prepareStorage(bool fresh);
+#endif
   void begin();
   void startInterface(BaseSerialInterface &serial);
   void setListener(Listener* listener) { _listener = listener; }
@@ -298,7 +301,8 @@ private:
   bool isValidClientRepeatFreq(uint32_t f) const;
 
   // helpers, short-cuts
-  void saveChannels() { _store->saveChannels(this); }
+  bool saveChannels() { return _store->saveChannels(this); }
+  bool _contactsLocked = false;
   void saveContacts();
 
   DataStore* _store;

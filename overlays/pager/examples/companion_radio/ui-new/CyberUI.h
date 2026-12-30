@@ -374,6 +374,15 @@ inline int cliReply(DisplayDriver& d, const char* text, int page) {
 inline const char* shortVerTag(const char* ver) {
   return strncmp(ver, "Ylgr ", 5) == 0 ? ver + 5 : ver;
 }
+inline void storageNotice(DisplayDriver& d, const char* ver, const char* code,
+                          const char* text, const char* hint) {
+  d.startFrame();
+  d.setTextSize(1);
+  on(d);
+  center(d, 1, ver);
+  popup(d, code, text);
+  footer(d, hint);
+}
 inline void boot(DisplayDriver& d, const char* reset, const char* ver) {
   landscape(d);
   d.setTextSize(2); d.setCursor(2, 1); d.print("YLGR");

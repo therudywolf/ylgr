@@ -12,15 +12,14 @@ constexpr const char* Pending = "/prefs.tmp";
 
 template<class Storage>
 const char* recover(Storage& fs) {
-  // A new name is committed only by the last rename. A leftover temporary
-  // file must never take precedence over either known good copy.
-  if (!fs.exists(Live) && fs.exists(Backup) && !fs.rename(Backup, Live)) return Backup;
-  return Live;
+  // Selecting a file must never modify the filesystem.
+  return !fs.exists(Live) && fs.exists(Backup) ? Backup : Live;
 }
 
 template<class Storage>
 bool replace(Storage& fs, const uint8_t* bytes, size_t count) {
-  if (!count || !bytes) return false;
+  // The caller validates the current generation before rotating it.
+  if (!count || !bytes || (!fs.exists(Live) && !fs.exists(Backup) && fs.exists(Pending))) return false;
   auto file = fs.open(Pending, "w", true);
   if (!file) return false;
   bool ok = file.write(bytes, count) == count;
@@ -35,15 +34,18 @@ bool replace(Storage& fs, const uint8_t* bytes, size_t count) {
     }
     if (check) check.close();
   }
+  bool moved = false;
   if (ok && fs.exists(Live)) {
     if (fs.exists(Backup)) ok = fs.remove(Backup);
-    if (ok) ok = fs.rename(Live, Backup);
+    if (ok) {
+      moved = fs.rename(Live, Backup);
+      ok = moved;
+    }
   }
-  if (ok && fs.rename(Pending, Live)) {
-    if (fs.exists(Backup)) fs.remove(Backup);
-    return true;
-  }
-  recover(fs);
+  // Keep the previous generation after commit. If rollback fails the loader
+  // can still open it directly without another rename.
+  if (ok && fs.rename(Pending, Live)) return true;
+  if (moved && !fs.exists(Live)) fs.rename(Backup, Live);
   fs.remove(Pending);
   return false;
 }

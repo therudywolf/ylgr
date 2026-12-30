@@ -2,25 +2,40 @@
 #include "DataStore.h"
 
 #if defined(ESP32) && defined(HELTEC_LORA_V4)
-#include <StreamString.h>
-#include "YlgrSettings.h"
+#include <helpers/BaseChatMesh.h>
+#include "YlgrPrefs.h"
+#include "YlgrRecords.h"
+#include <sys/stat.h>
+#include <errno.h>
 
 namespace {
-class PrefsStream : public StreamString {
+// Arduino SPIFFS::exists opens the file and cannot distinguish absence
+// from an exhausted descriptor table. Only ENOENT means an optional file
+// is absent. Any other lookup error inhibits mutation for this operation.
+class CheckedFS {
+  FILESYSTEM& fs;
+  bool failed = false;
 public:
-  bool complete = true;
-  size_t write(uint8_t b) override {
-    size_t n = StreamString::write(b);
-    if (n != 1) complete = false;
-    return n;
+  explicit CheckedFS(FILESYSTEM& storage) : fs(storage) {}
+  bool exists(const char* path) {
+    char full[48];
+    struct stat status;
+    const int n = snprintf(full, sizeof(full), "/spiffs%s", path);
+    if (n > 0 && size_t(n) < sizeof(full)) {
+      if (::stat(full, &status) == 0) return true;
+      if (errno == ENOENT) return false;
+    }
+    failed = true;
+    return true;
   }
-  size_t write(const uint8_t* bytes, size_t count) override {
-    size_t n = StreamString::write(bytes, count);
-    if (n != count) complete = false;
-    return n;
+  File open(const char* path, const char* mode = "r", bool create = false) {
+    return failed ? File() : fs.open(path, mode, create);
   }
+  bool remove(const char* path) { return !failed && fs.remove(path); }
+  bool rename(const char* from, const char* to) { return !failed && fs.rename(from, to); }
 };
 }
+
 #endif
 
 #if defined(EXTRAFS) || defined(QSPIFLASH)
@@ -80,8 +95,11 @@ void DataStore::begin() {
   migrateToSecondaryFS();
   #endif
 #else
+  // SPIFFS has a flat namespace. Avoid writing anything during preflight.
+#if !defined(ESP32) || !defined(HELTEC_LORA_V4)
   // init 'blob store' support
   _fs->mkdir("/bl");
+#endif
 #endif
 }
 
@@ -195,7 +213,11 @@ bool DataStore::formatFileSystem() {
 #elif defined(RP2040_PLATFORM)
   return LittleFS.format();
 #elif defined(ESP32)
+  #if defined(HELTEC_LORA_V4)
+  if (recovered) return false;
+  #endif
   bool fs_success = ((fs::SPIFFSFS *)_fs)->format();
+  if (!fs_success) return false;
   esp_err_t nvs_err = nvs_flash_erase(); // no need to reinit, will be done by reboot
   return fs_success && (nvs_err == ESP_OK);
 #else
@@ -203,19 +225,57 @@ bool DataStore::formatFileSystem() {
 #endif
 }
 
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+bool DataStore::createMainIdentity(mesh::LocalIdentity& identity) {
+  CheckedFS disk(*_fs);
+  return ylgr::storage::store(disk, identity, true);
+}
+
+void DataStore::protectIdentity(mesh::LocalIdentity& identity) {
+  if (!recovered) {
+    CheckedFS disk(*_fs);
+    keyMirror = ylgr::storage::ensureMirror(disk, identity);
+    prefsMirror = ylgr::prefs::ensureBackup(disk);
+  }
+  allowImport = keyMirror;
+}
+#endif
+
 bool DataStore::loadMainIdentity(mesh::LocalIdentity &identity) {
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  using ylgr::storage::Source;
+  CheckedFS disk(*_fs);
+  const Source source = ylgr::storage::load(disk, identity);
+  recovered = source == Source::Reserve || source == Source::Interrupted;
+  return source != Source::Invalid;
+#else
   return identity_store.load("_main", identity);
+#endif
 }
 
 bool DataStore::saveMainIdentity(const mesh::LocalIdentity &identity) {
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  mesh::LocalIdentity next = identity;
+  CheckedFS disk(*_fs);
+  if (!allowImport || !ylgr::storage::store(disk, next, false)) return false;
+  protectIdentity(next);
+  return true;
+#else
   return identity_store.save("_main", identity);
+#endif
 }
 
-void DataStore::loadPrefs(NodePrefs& prefs) {
-  const char* settingsPath = "/prefs.json";
+bool DataStore::loadPrefs(NodePrefs& prefs) {
 #if defined(ESP32) && defined(HELTEC_LORA_V4)
-  settingsPath = ylgr::settings::recover(*_fs);
-#endif
+  using ylgr::prefs::Result;
+  CheckedFS disk(*_fs);
+  const Result r = ylgr::prefs::load(disk, prefs);
+  if (r == Result::Invalid || r == Result::Missing) return false;
+  prefsLocked = r == Result::Backup && disk.exists(ylgr::settings::Live);
+  recovered |= r != Result::Live;
+  return true;
+#else
+  const char* settingsPath = "/prefs.json";
   if (_fs->exists(settingsPath)) {
     File file = openRead(_fs, settingsPath);
     if (file) {
@@ -228,6 +288,8 @@ void DataStore::loadPrefs(NodePrefs& prefs) {
       //_fs->remove("/new_prefs"); // remove old
     }
   }
+  return true;
+#endif
 }
 
 void DataStore::loadPrefsInt(const char *filename, NodePrefs& _prefs) {
@@ -274,9 +336,8 @@ void DataStore::loadPrefsInt(const char *filename, NodePrefs& _prefs) {
 
 bool DataStore::savePrefs(NodePrefs& _prefs) {
 #if defined(ESP32) && defined(HELTEC_LORA_V4)
-  PrefsStream stream;
-  if (!_prefs.saveSerial(stream) || !stream.complete) return false;
-  return ylgr::settings::replace(*_fs, reinterpret_cast<const uint8_t*>(stream.c_str()), stream.length());
+  CheckedFS disk(*_fs);
+  return !prefsLocked && ylgr::prefs::save(disk, _prefs);
 #else
   File file = openWrite(_fs, "/prefs.json");
   if (file) {
@@ -288,7 +349,13 @@ bool DataStore::savePrefs(NodePrefs& _prefs) {
 #endif
 }
 
-void DataStore::loadContacts(DataStoreHost* host) {
+bool DataStore::loadContacts(DataStoreHost* host) {
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  CheckedFS disk(*_fs);
+  const auto result = ylgr::records::loadContacts(disk, host);
+  recovered |= result == ylgr::records::Result::Backup;
+  return result != ylgr::records::Result::Invalid;
+#else
 File file = openRead(_getContactsChannelsFS(), "/contacts3");
     if (file) {
       bool full = false;
@@ -317,9 +384,15 @@ File file = openRead(_getContactsChannelsFS(), "/contacts3");
       }
       file.close();
     }
+  return true;
+#endif
 }
 
 void DataStore::saveContacts(DataStoreHost* host, bool (*filter)(const ContactInfo& c)) {
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  CheckedFS disk(*_fs);
+  ylgr::records::saveContacts(disk, host, filter);
+#else
   File file = openWrite(_getContactsChannelsFS(), "/contacts3");
   if (file) {
     uint32_t idx = 0;
@@ -350,9 +423,16 @@ void DataStore::saveContacts(DataStoreHost* host, bool (*filter)(const ContactIn
     }
     file.close();
   }
+#endif
 }
 
-void DataStore::loadChannels(DataStoreHost* host) {
+bool DataStore::loadChannels(DataStoreHost* host) {
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  CheckedFS disk(*_fs);
+  const auto result = ylgr::records::loadChannels(disk, host);
+  recovered |= result == ylgr::records::Result::Backup;
+  return result != ylgr::records::Result::Invalid;
+#else
     File file = openRead(_getContactsChannelsFS(), "/channels2");
     if (file) {
       bool full = false;
@@ -375,9 +455,15 @@ void DataStore::loadChannels(DataStoreHost* host) {
       }
       file.close();
     }
+  return true;
+#endif
 }
 
-void DataStore::saveChannels(DataStoreHost* host) {
+bool DataStore::saveChannels(DataStoreHost* host) {
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  CheckedFS disk(*_fs);
+  return ylgr::records::saveChannels(disk, host);
+#else
   File file = openWrite(_getContactsChannelsFS(), "/channels2");
   if (file) {
     uint8_t channel_idx = 0;
@@ -395,6 +481,8 @@ void DataStore::saveChannels(DataStoreHost* host) {
     }
     file.close();
   }
+  return true;
+#endif
 }
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)

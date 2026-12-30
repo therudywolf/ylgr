@@ -1,6 +1,9 @@
 #include <Arduino.h>   // needed for PlatformIO
 #ifdef ESP32
   #include <esp_sleep.h>
+  #if defined(HELTEC_LORA_V4)
+    #include <esp_spiffs.h>
+  #endif
   #include <driver/gpio.h>
   #include <soc/gpio_struct.h>
   #include <rom/rtc.h>      // rtc_get_reset_reason(): сырой код причины сброса
@@ -277,6 +280,52 @@ void halt() {
   bool wifi_enabled = false;   // set at boot from prefs; false also when the effective SSID is blank
 #endif
 
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+using ylgr::storage::Fault;
+
+#ifdef DISPLAY_CLASS
+static DisplayDriver* storageDisplay = nullptr;
+#endif
+
+static void storageNotice(const char* code, const char* text, const char* hint) {
+#ifdef DISPLAY_CLASS
+  if (storageDisplay) {
+    auto& d = *storageDisplay;
+    cyber::storageNotice(d, FIRMWARE_VERSION, code, text, hint);
+    d.endFrame();
+  }
+#endif
+}
+
+[[noreturn]] static void storageHold(Fault reason) {
+  const char* code = ylgr::storage::label(reason);
+  storageNotice(code, "Запуск остановлен", "Проверьте память");
+  for (;;) {
+    Serial.printf("YLGR_STORAGE %s HOLD %s\n", FIRMWARE_VERSION, code);
+    delay(5000);
+  }
+}
+
+// Only a mounted, demonstrably empty volume may enter provisioning.
+// Never format flash, infer a new device from a missing file, or run the
+// normal loop from the recovery screen.
+static bool emptyStorage() {
+  size_t total = 0, used = 0;
+  if (esp_spiffs_info(nullptr, &total, &used) != ESP_OK || !total || used > total)
+    storageHold(Fault::Mount);
+  return used == 0;
+}
+
+static void confirmFirstStart() {
+  storageNotice("ПУСТАЯ ПАМЯТЬ", "Создать ключ?", "PRG 5 с и отпустить");
+  Serial.printf("YLGR_STORAGE %s EMPTY\n", FIRMWARE_VERSION);
+  pinMode(PIN_USER_BTN, INPUT_PULLUP);
+  ylgr::storage::Consent button;
+  while (!button.update(digitalRead(PIN_USER_BTN) == LOW, millis())) delay(20);
+  if (!emptyStorage()) storageHold(Fault::Identity);
+}
+#endif
+
 void setup() {
   wolfdiag::begin();
   Serial.begin(115200);
@@ -299,6 +348,9 @@ void setup() {
   DisplayDriver* disp = NULL;
   if (display.begin()) {
     disp = &display;
+  #if defined(ESP32) && defined(HELTEC_LORA_V4)
+    storageDisplay = disp;
+  #endif
     disp->startFrame();
   #ifdef ST7789
     disp->setTextSize(2);
@@ -316,6 +368,17 @@ void setup() {
     disp->drawTextCentered(disp->width() / 2, 28, "Loading...");
   #endif
     disp->endFrame();
+  }
+#endif
+
+#if defined(ESP32) && defined(HELTEC_LORA_V4)
+  if (!ylgr::storage::mount(SPIFFS)) storageHold(Fault::Mount);
+  const bool fresh = emptyStorage();
+  if (fresh) {
+    confirmFirstStart();
+  } else {
+    const Fault fault = the_mesh.prepareStorage(false);
+    if (fault != Fault::None) storageHold(fault);
   }
 #endif
 
@@ -344,11 +407,30 @@ void setup() {
   store.begin();
   the_mesh.begin();
 #elif defined(ESP32)
-  SPIFFS.begin(true);
+  #if defined(HELTEC_LORA_V4)
+    // New identities require the radio noise source, after confirmation.
+    if (fresh) {
+      const Fault fault = the_mesh.prepareStorage(true);
+      if (fault != Fault::None) storageHold(fault);
+    }
+    if (store.recovered || !store.keyMirror || !store.prefsMirror) {
+      const char* status = store.recovered ? "BACKUP" : "NO MIRROR";
+      Serial.printf("YLGR_STORAGE %s %s\n", FIRMWARE_VERSION, status);
+      storageNotice(status, store.recovered ? "Из резерва" : "Резерв неполный", "Проверьте память");
+      delay(2500);
+    }
+  #else
+    if (!SPIFFS.begin(false)) { halt(); }
+  #endif
   store.begin();
   the_mesh.begin();
-  wolfdiag::persist();
-  wolfdiag::logBoot(board.isExternalPowered());
+  #if defined(HELTEC_LORA_V4)
+  if (!store.recovered)
+  #endif
+  {
+    wolfdiag::persist();
+    wolfdiag::logBoot(board.isExternalPowered());
+  }
 #else
   #error "need to define filesystem"
 #endif

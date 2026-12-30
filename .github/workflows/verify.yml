@@ -51,6 +51,9 @@ jobs:
       - name: Restore the upstream clones from the patch series and compare trees
         run: python scripts/sources.py restore
 
+      - name: Pager storage recovery and interrupted writes
+        run: python3 -IB tools/release_check/pager_storage.py
+
       - name: First boot, persistence, error handling and an in-memory TLS connection
         run: python3 -IB tools/release_check/device_tls.py
 

@@ -162,7 +162,7 @@ public:
 // Fixtures use synthetic data only. Coordinates, typography, animation and
 // overflow handling come from the firmware. Legacy aliases feed demo_sheet.py.
 using namespace cyber;
-static constexpr const char* version = "Ylgr v9.0.3";
+static constexpr const char* version = "Ylgr v9.0.4";
 static const HomeView idle{"СВЯЗЬ",87,"RX 12с","5 пак/мин","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true,PaEco};
 static const HomeView unread{"СВЯЗЬ",87,"ЛС 1  @0","СЕВЕР","Холм","MOW 21:47","СЕВЕР",false,UINT32_MAX,true,PaEco};
 
@@ -223,6 +223,11 @@ int main(int argc, char** argv) {
   bootScene(d,1600); save("01_04_diagnostics");
   bootScene(d,2700); save("01_05_ready");
   bootScene(d,2700,true); save("01_06_mismatch");
+  storageNotice(d,version,"SPIFFS","Запуск остановлен","Проверьте память"); save("01_07_hold");
+  storageNotice(d,version,"KEY","Запуск остановлен","Проверьте память"); save("01_08_key");
+  storageNotice(d,version,"BACKUP","Из резерва","Проверьте память"); save("01_09_backup");
+  storageNotice(d,version,"NO MIRROR","Резерв неполный","Проверьте память"); save("01_10_mirror");
+  storageNotice(d,version,"ПУСТАЯ ПАМЯТЬ","Создать ключ?","PRG 5 с и отпустить"); save("01_11_empty");
 
   drawHome(d,idle); save("02_01_idle","03_home_idle");
   auto v=idle;
