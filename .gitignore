@@ -21,8 +21,8 @@ channels2
 wolf_boot.txt
 wolf_rep_v4
 
-# Firmware images are GitHub release assets, never committed. A hub image embeds its web panel TLS key
-# (generated at build time in MeshCoreTel-firmware/src/helpers/mqtt/generated/), so hub images are never published.
+# Only neutral builds belong in release assets. Older hub builds include a web panel private key.
+# From hub v7.3.7 the device generates its own HTTPS key. Private builds still stay local.
 *.bin
 *.elf
 *.hex
@@ -68,3 +68,7 @@ venv/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Local project notes
+/HANDOFF.md
+/docs/STATUS.md

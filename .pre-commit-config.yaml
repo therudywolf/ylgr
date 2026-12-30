@@ -1,4 +1,5 @@
-# Once per clone: pip install pre-commit && pre-commit install
+# Once per clone: pip install pre-commit && pre-commit install (it will not install while core.hooksPath is set)
+# Commit messages and the checks before a push: python scripts/install_hooks.py
 # Run on everything: pre-commit run --all-files
 
 repos:
@@ -6,7 +7,7 @@ repos:
     rev: v8.30.1
     hooks:
       - id: gitleaks
-        args: [--config, .gitleaks.toml, --verbose]
+        args: [--config, .gitleaks.toml, --redact]
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -20,7 +21,7 @@ repos:
   - repo: local
     hooks:
       - id: ylgr-check
-        name: ylgr checks (scripts/check.py)
-        entry: python scripts/check.py
+        name: ylgr file checks (scripts/check.py --files-only)
+        entry: python scripts/check.py --files-only
         language: python
         pass_filenames: false
