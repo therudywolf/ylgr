@@ -18,19 +18,21 @@ Not covered: bugs in MeshCore or MeshCoreTel-firmware code that Ylgr did not cha
 
 ### What the firmware exposes
 
-- **Hub web panel**: HTTPS with a self-signed certificate generated at the first build; its private key is compiled into the image, so hub images are never published and you should not share yours. The admin password, Wi-Fi and MQTT settings are upstream defaults until you change them on the device: change the admin password first.
+- **Hub web panel.** On Heltec V4.3 since v7.3.7, each new hub creates its HTTPS key and self-signed certificate on the device. Configure access over a trusted USB connection and [verify the certificate fingerprint](docs/HUB-SETUP.md) before signing in. Legacy builds can contain private keys. Keep those binaries and all device backups private.
 - **Hub `/api/health`** (only with `WEB_PUBLIC_HEALTH=1`): plain HTTP on port 80 without a login, read-only: firmware version, counters, Wi-Fi state. No SSID, IP, settings or commands. Anyone in the same network can read it.
 - **Hub remote CLI over LoRa**: accepted only from the admins in the hub's access list, as in upstream.
-- **Pager**: BLE pairing with a PIN as in upstream MeshCore; the hub page only talks to the hub key prefix set at build time.
+- **Pager.** Bluetooth pairing uses a PIN. Select a repeater from contacts on the device. The public image ships without a preset repeater. Access rights are enforced by the repeater.
 
-### Guarantees and what enforces them
+### Safeguards and limits
+
+Back up the active application, boot selection, NVS and SPIFFS before updating. See the [pager](docs/PAGER-STORAGE.md) and [hub](docs/HUB-STORAGE.md) recovery guides. Both current builds stop on a mount failure. A reserve on the same flash cannot recover a lost partition.
 
 | What | Enforced by |
 |---|---|
-| Flashing never erases keys and settings | `scripts/flash_safe.py` and `flash_repeater_safe.py` write only `0x10000`, refuse merged images and the other board's image, check the board's MAC |
+| Application-only USB update | Both USB scripts check the application marker and write to `0x10000`. Verify the board, MAC and active slot first. `--backup` saves data and continues with the write. |
 | The hub's amplifier is not powered into an open antenna connector by the scripts | `flash_repeater_safe.py` leaves the hub in the ROM bootloader after writing unless you pass `--boot-with-antenna` |
-| No secrets in the repository | `.gitignore` (dumps, `*.bin`, `backups/`, `*.local.json`, generated TLS key), `.gitleaks.toml` (default rules plus local paths and board MACs), a pre-commit hook, a CI job scanning the full history; GitHub secret scanning with push protection |
-| Release images carry no build machine paths | CI builds them with `build.py pager --public` (`-ffile-prefix-map`) and checks the image before upload |
+| Checks before publication | `.gitignore` (dumps, `*.bin`, `backups/`, `*.local.json`, generated TLS key), `.gitleaks.toml` (default rules plus local paths and board MACs), a pre-commit hook, a CI job scanning the full history; GitHub secret scanning with push protection |
+| Neutral builds | CI uses `--public` with each target, omits local board configuration and maps build paths. |
 
 ### Hardware safety
 
@@ -52,19 +54,21 @@ Never run a board with its radio on and no 868 MHz antenna: the reflected power 
 
 ### Что прошивка открывает наружу
 
-- **Веб-панель хаба**: HTTPS с самоподписанным сертификатом, который создаётся при первой сборке; его закрытый ключ вшит в образ, поэтому образы хаба не публикуются, и свой никому не отдавайте. Пароль админа, Wi-Fi и MQTT — значения upstream, пока вы не смените их на устройстве: пароль админа смените первым делом.
+- **Веб-панель хаба.** На Heltec V4.3 начиная с v7.3.7 каждый новый хаб создаёт ключ HTTPS и самоподписанный сертификат на устройстве. Настройте доступ по доверенному USB-соединению и [сверьте отпечаток сертификата](docs/HUB-SETUP.md#первый-запуск) до входа. Старые сборки могут содержать закрытый ключ. Храните их и резервные копии устройства в защищённом месте.
 - **`/api/health` хаба** (только с `WEB_PUBLIC_HEALTH=1`): обычный HTTP на порту 80 без логина, только чтение: версия, счётчики, состояние Wi-Fi. SSID, IP, настроек и команд нет. Прочитать может любой в той же сети.
 - **LoRa-пульт хаба**: команды принимаются только от админов из списка доступа хаба, как в upstream.
-- **Пейджер**: сопряжение BLE по PIN, как в upstream MeshCore; страница хаба говорит только с хабом, префикс ключа которого задан при сборке.
+- **Пейджер.** Сопряжение BLE использует PIN. Репитер выбирают из контактов на устройстве. Публичный образ поставляется без закрепа. Права доступа проверяет репитер.
 
-### Гарантии и чем они обеспечены
+### Защита и ограничения
+
+Перед обновлением сохраните работающее приложение, выбор загрузчика, NVS и SPIFFS. Сверьтесь с инструкциями для [пейджера](docs/PAGER-STORAGE.md) и [хаба](docs/HUB-STORAGE.md). Обе текущие версии останавливаются при отказе монтирования. Резерв на той же плате не спасает при потере раздела.
 
 | Что | Чем обеспечено |
 |---|---|
-| Прошивка не стирает ключи и настройки | `scripts/flash_safe.py` и `flash_repeater_safe.py` пишут только `0x10000`, отказываются от склеенных образов и образа другой платы, сверяют MAC платы |
+| Запись приложения по USB | Оба скрипта сверяют маркер образа и записывают приложение по адресу `0x10000`. Сначала сверьте плату, MAC и активный слот. `--backup` сохраняет данные и сразу продолжает запись. |
 | Скрипты не включают усилитель хаба на пустой разъём | `flash_repeater_safe.py` после записи оставляет хаб в загрузчике ROM, если не передан `--boot-with-antenna` |
-| Секретов в репозитории нет | `.gitignore` (дампы, `*.bin`, `backups/`, `*.local.json`, сгенерированный ключ TLS), `.gitleaks.toml` (стандартные правила плюс локальные пути и MAC плат), хук pre-commit, задача CI по всей истории; сканирование секретов GitHub с защитой при push |
-| В образах выпусков нет путей машины сборки | CI собирает их командой `build.py pager --public` (`-ffile-prefix-map`) и проверяет образ перед выкладкой |
+| Проверки перед публикацией | `.gitignore` (дампы, `*.bin`, `backups/`, `*.local.json`, сгенерированный ключ TLS), `.gitleaks.toml` (стандартные правила плюс локальные пути и MAC плат), хук pre-commit, задача CI по всей истории; сканирование секретов GitHub с защитой при push |
+| Нейтральная сборка | CI применяет `--public` к обеим целям, исключает локальные параметры плат и заменяет пути сборки. |
 
 ### Безопасность железа
 

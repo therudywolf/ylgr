@@ -1,4 +1,5 @@
 Required Notice: Copyright (c) 2026 Rudy Wolf (https://github.com/therudywolf)
+Required Notice: Original project: https://github.com/therudywolf/ylgr
 
 Ylgr is a set of changes to two upstream projects, kept as patches (patches/) and as complete copies of the
 changed files (overlays/):
