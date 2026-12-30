@@ -382,6 +382,75 @@ static void statusFlow() {
   puts("PASS STATUS guest: 60 bytes, 11 UI fields, local RSSI, concurrent phone, stale and short replies");
 }
 
+static void changedPinFlow() {
+  hub::MyMesh server;
+  pager::MyMesh ui;
+  const auto a = ui.peer;
+  auto b = a, other = a;
+  ++b.id.pub_key[PUB_KEY_SIZE - 1];
+  other.id.pub_key[PUB_KEY_SIZE - 1] += 2;
+  const auto started = ui.now;
+  CHECK(ui.sendHubPing());
+  const auto tagA = ui.hub_status.tag;
+  const Frame replyA = server.status(tagA, ui.request_type);
+  ui.hub_status.pending = false;  // stop or select a different pin
+  ui.peer = b;
+  ++ui.now;
+  CHECK(ui.sendHubPing());
+  const auto tagB = ui.hub_status.tag;
+  const Frame replyB = server.status(tagB, ui.request_type);
+  ui.now += 2000;  // rollover between request and response
+  ui.onContactResponse(a, replyA.data(), replyA.size());
+  CHECK(ui.phone.empty() && ui.hub_status.pending && !ui.hub_has_data && ui.acks == 0);
+  ui.onContactResponse(other, replyA.data(), replyA.size());
+  CHECK(ui.phone.size() == 1 && ui.phone.back()[0] == PUSH_CODE_BINARY_RESPONSE);
+  ui.hub_status.pending = false;
+  ui.peer = a;
+  CHECK(ui.sendHubPing());
+  ui.onContactResponse(b, replyB.data(), replyB.size());
+  ui.receive(replyA);
+  CHECK(ui.phone.size() == 1 && ui.hub_status.pending && ui.acks == 0);
+  ui.receive(server.status(ui.hub_status.tag, ui.request_type));
+  CHECK(ui.hub_has_data && !ui.hub_status.pending && ui.acks == 1);
+  CHECK(ui.hub_status.owns(a.id.pub_key, tagA, started + 59999U));
+  CHECK(!ui.hub_status.owns(a.id.pub_key, tagA, started + 60000U));
+
+  const uint16_t token = ylgr::cliToken(7);
+  const char result[] = {char(token >> 8), char(token), '|', 'O', 'K', 0};
+  ui.hub_cli.start(a.id.pub_key, token, started);
+  ui.hub_cli.pending = false;
+  ui.hub_cli.start(b.id.pub_key, token, ui.now);
+  CHECK(ui.handleHubCliReply(a, result) && ui.hub_cli.pending);
+  CHECK(!ui.handleHubCliReply(other, result) && ui.hub_cli.pending);
+  CHECK(ui.handleHubCliReply(b, result) && !ui.hub_cli.pending);
+  CHECK(!ui.hub_cli_reply[0]);  // no current administrator role
+  puts("PASS STATUS and CLI after pin changes: A-B-A, same prefix, unrelated phone reply, tag reuse, wrap and expiry");
+}
+
+static void walkFlow() {
+  hub::MyMesh server;
+  pager::MyMesh ui;
+  const uint32_t started = ui.now;
+  ui.walk.begin(started);
+  CHECK(ui.sendHubPing());
+  for (unsigned n = 1; n <= 120; ++n) {
+    CHECK(ui.hub_status.pending && ui.walk.sent == n);
+    ui.receive(server.status(ui.hub_status.tag, ui.request_type));
+    CHECK(!ui.hub_status.pending && ui.walk.replies == n);
+    ui.now = started + 15000U * n - 1;
+    ui.tick();
+    CHECK(ui.walk.active && !ui.hub_status.pending && ui.walk.sent == n);
+    ++ui.now;
+    ui.tick();
+  }
+  CHECK(!ui.walk.active && !ui.hub_status.pending && ui.walk.sent == 120);
+  CHECK(ui.alert == u8"Автостоп: 30 мин");
+  ui.now += 15000;
+  ui.tick();
+  CHECK(!ui.hub_status.pending && ui.walk.sent == 120);
+  puts("PASS virtual coverage walk: 120 exchanges at 15 s, automatic stop at 30 min across wrap");
+}
+
 static void timeoutFlow() {
   hub::MyMesh server;
   pager::MyMesh ui;
@@ -444,12 +513,14 @@ static void cliFlow() {
 int main() {
   try {
     statusFlow();
+    changedPinFlow();
+    walkFlow();
     timeoutFlow();
     cliFlow();
     loginFlow();
     mixedVersions();
     loginInPath();
-    puts("LIMIT Local overlay excerpts only. Simulated ACL, clocks, sensors, Wi-Fi text and transport.");
+    puts("LIMIT Local firmware excerpts only. Simulated ACL, clocks, sensors, Wi-Fi text and transport.");
     puts("LIMIT No authentication, device, link, delivery or display validation.");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL %s\n", e.what());

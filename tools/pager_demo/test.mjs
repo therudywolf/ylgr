@@ -31,7 +31,7 @@ const test=()=>{
   assert.equal(new Set(nav()).size,7);assert.equal(S.ble,mode==='phone'?'link':'off');
   for(const tab of nav()){assert.equal(S.tab,tab);frame();tap()}assert.equal(S.tab,0);
  }
- assert.equal(version,'v9.0.2');
+ assert.equal(version,'v9.0.3');
  const homePa=name=>{
   assert.equal(S.tab,0);sub('');frame();
   const expected=newD();
@@ -97,7 +97,11 @@ const test=()=>{
   eventAction('sos');hold();wait(4600);assert(sosState().done);frame();tap();sub('');assert.equal(S.tab,0)
  }
  start();changeMode('timeout',15);wait(15050);assert(S.asleep);receive();assert(S.asleep);tap();assert(!S.asleep);assert.equal(S.tab,0);
- start();setBle('search');wait(900000);assert.equal(S.ble,'sleep');wait(600000);assert.equal(S.ble,'window');wait(30000);assert.equal(S.ble,'sleep');
+ start();setBle('search');wait(900000);assert.equal(S.ble,'search');wait(1);assert.equal(S.ble,'sleep');
+ wait(599999);assert.equal(S.ble,'sleep');wait(1);assert.equal(S.ble,'window');
+ wait(29999);assert.equal(S.ble,'window');wait(1);assert.equal(S.ble,'sleep');
+ wait(600000);assert.equal(S.ble,'window');wait(7000);setBle('link');wait(900001);assert.equal(S.ble,'link');
+ setBle('sleep');
  receive();assert.equal(S.ble,'search');setBle('off');receive();assert.equal(S.ble,'off');
  start();eventAction('sos');hold();wait(2500);assert(sosState().done);assert.equal(sosState().text,'ACK 2/2');
  wait(900);assert(sosState().done);assert(!sosState().msg.includes('попытка'));
@@ -105,7 +109,18 @@ const test=()=>{
  for(const ev of ['sos','boot','sleep','message']){eventAction(ev);assert(S.off);assert.equal(S.power,'empty')}
  changeMode('power','usb');assert(!S.off);changeMode('ble','window');assert.equal(S.power,'battery');
  start(4);hold();select(1);wait(1501);tap();wait(15001);assert(!S.walk);assert.equal(S.sent,1);
- start();pin('shore');setMode('walk');S.radio='lost';hold();wait(6100);hold();assert(S.walkResult);
+ for(const sec of [15,30,60,120,300]){
+  start();pin('hill');setMode('walk');changeMode('timeout',sec);hold();
+  for(let n=1;n<=120;n++){
+   wait(1300);assert.equal(S.ok,n);assert.equal(S.sent,n);
+   wait(13699);assert(S.walk&&!S.asleep);assert.equal(S.sent,n);wait(1);
+  }
+  assert(!S.walk&&S.walkResult);assert.equal(S.sent,120);assert.equal(S.ok,120);
+  wait(sec*1000-1);assert(!S.asleep);wait(1);assert(S.asleep);
+ }
+ start();pin('shore');setMode('walk');S.radio='lost';hold();wait(5999);assert(S.walk);
+ wait(1);assert(!S.walk&&S.walkResult);assert.equal(S.sent,1);assert.equal(S.ok,0);frame();
+ wait(15000);assert.equal(S.sent,1);
  assert.equal(hints()[1],'Пробы');hold();sub('remote');S.radio='ok';hold();wait(1400);assert(!S.walkResult);assert.equal(S.hub,'data');frame();
  start();pin('hill');setMode('walk');hold();wait(200);changeMode('power','usb');wait(1700);
  assert(!S.walk);assert(S.walkResult);assert.equal(S.hub,'cancelled');assert.equal(S.ok,0);back();sub('settings');

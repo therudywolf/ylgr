@@ -10,6 +10,7 @@
 #include "WolfDiag.h"
 #if defined(DISPLAY_CLASS) && defined(HELTEC_LORA_V4)
   #include "ui-new/CyberUI.h"
+  #include "YlgrUsbReady.h"
 #endif
 
 // ---- MeshWolf reset diagnostics (reason of every reset + boot counter + previous run length) ----
@@ -483,19 +484,12 @@ void loop() {
   rtc_clock.tick();
   board.loop();
 #if defined(HELTEC_LORA_V4) && defined(BLE_PIN_CODE) && !defined(ENABLE_USB_INTERFACE) && defined(DISPLAY_CLASS)
-  // The USB host can miss setup() during enumeration. A bounded, read-only
-  // startup report confirms that both the UI and the mesh loop are running.
-  static uint8_t startup_report = 0;
-  const uint32_t uptime = millis();
-  if (startup_report < 2 && uptime >= (startup_report ? 30000UL : 6000UL)) {
-    ++startup_report;
-    if (uptime < 60000UL && board.isExternalPowered() && Serial) {
-      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u pa=%u sx=%d power_rc=%d\n", FIRMWARE_VERSION,
-                    (unsigned long)(uptime / 1000UL), (unsigned)ui_task.hasDisplay(),
-                    (unsigned)ui_task.isBluetoothEnabled(), (unsigned)board.txPaMode(),
-                    (int)the_mesh.getNodePrefs()->tx_power_dbm, (int)the_mesh.txPowerResult());
-    }
-  }
+  // A late USB reader can observe the running pager without resetting it.
+  static ylgr::UsbReady usb_ready;
+  usb_ready.tick(millis(), board, Serial, [] {
+    return ylgr::UsbStatus{FIRMWARE_VERSION, ui_task.hasDisplay(), ui_task.isBluetoothEnabled(),
+                           board.txPaMode(), the_mesh.getNodePrefs()->tx_power_dbm, the_mesh.txPowerResult()};
+  });
 #endif
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
@@ -522,7 +516,7 @@ void loop() {
 #elif defined(ESP32) && defined(CONFIG_IDF_TARGET_ESP32S3) && defined(HELTEC_LORA_V4) && defined(DISPLAY_CLASS)
     // True ESP32-S3 Hardware Light Sleep (~0.8 mA MCU, ~7-9 mA total = 4-5 days battery!)
     // Only engages on battery when OLED is OFF, BLE is OFF/auto-slept, and LoRa is idle RX.
-    if (!board.isExternalPowered() &&
+    if (!board.isExternalPowered() && !board.isSleepInhibited() &&
         millis() > 15000UL &&
         !ui_task.isDisplayOn() &&
         !ui_task.isBluetoothEnabled() &&

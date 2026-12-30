@@ -18,9 +18,10 @@ class SerialBLEInterface : public BaseSerialInterface, BLESecurityCallbacks, BLE
   uint16_t last_conn_id;
   uint32_t _pin_code;
   unsigned long _last_write;
-  unsigned long adv_restart_time;
+  unsigned long adv_restart_since;
   unsigned long adv_started_at;
   bool adv_slow_mode;
+  bool adv_restart_pending;
 
   struct Frame {
     uint8_t len;
@@ -35,6 +36,7 @@ class SerialBLEInterface : public BaseSerialInterface, BLESecurityCallbacks, BLE
   Frame send_queue[FRAME_QUEUE_SIZE];
 
   void clearBuffers();
+  void scheduleAdvertisingRestart();
 
 protected:
   // BLESecurityCallbacks methods
@@ -59,7 +61,8 @@ public:
     pService = NULL;
     deviceConnected = false;
     oldDeviceConnected = false;
-    adv_restart_time = 0;
+    adv_restart_since = 0;
+    adv_restart_pending = false;
     adv_started_at = 0;
     adv_slow_mode = false;
     _isEnabled = false;

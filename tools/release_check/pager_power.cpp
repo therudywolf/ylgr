@@ -12,7 +12,8 @@
 static uint32_t now;
 static uint32_t millis() { return now; }
 struct Board {
-  bool usb = false;
+  bool usb = false, inhibited = false;
+  bool isSleepInhibited() const { return inhibited; }
   bool isExternalPowered() const { return usb; }
 } board;
 struct Display {
@@ -21,7 +22,7 @@ struct Display {
   void turnOn() { on = true; }
 } oled;
 struct Link {
-  bool enabled = false, phone = false;
+  bool enabled = false, phone = false, tcp = false;
   bool isBluetoothConnected() const { return phone; }
 } linkState;
 
@@ -32,7 +33,7 @@ struct UITask {
   Link* _interfaceManager = &linkState;
   uint32_t _auto_off = 0, _next_refresh = 0;
   void updateDayNightContrast() {}
-  bool hasConnection() const { return linkState.phone; }
+  bool hasConnection() const { return linkState.phone || linkState.tcp; }
   bool isBluetoothEnabled() const { return linkState.enabled; }
   void enableBluetooth() { linkState.enabled = true; }
   void disableBluetooth() { linkState.enabled = false; }
@@ -282,6 +283,23 @@ int main() {
   expectSleep(true);
   std::puts("PASS Light Sleep gates, held button, 4.5 s timer, DIO1 wake and rising-edge restore");
 
+#ifdef YLGR_WIFI_GATES
+  pressed = false;
+  now = 100000;
+  ui_task.begin();
+  board.inhibited = true;
+  linkState.tcp = true;
+  idle();
+  step(1, "СОН", false);
+  expectSleep(false);
+  step(599999, "ОКНО", true);
+  step(30000, "СОН", false);
+  linkState.tcp = false;
+  expectSleep(false); // Wi-Fi reconnect still owns the inhibit flag.
+  board.inhibited = false;
+  expectSleep(true);
+  std::puts("PASS Wi-Fi transport does not wake BLE or block auto-off, inhibit gates Light Sleep");
+#endif
   zeroActivity();
   chargeAndRate();
   std::puts("LIMIT Virtual inputs only. No BLE stack, RF, physical sleep, energy or real-time measurements.");

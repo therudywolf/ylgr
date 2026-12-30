@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline compatibility checks for this Ylgr pair. No device or network access."""
+import argparse
 from pathlib import Path
 import json
 import re
@@ -60,7 +61,10 @@ def status_packet(hub_header, hub, ui):
 
 
 def main():
-    companion = PAGER / "examples/companion_radio"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--working-pager", action="store_true", help="use the MeshCore working tree")
+    args = parser.parse_args()
+    companion = (ROOT / "MeshCore" if args.working_pager else PAGER) / "examples/companion_radio"
     repeater = HUB / "examples/simple_repeater"
     pager = read(companion / "MyMesh.cpp")
     hub = read(repeater / "MyMesh.cpp")

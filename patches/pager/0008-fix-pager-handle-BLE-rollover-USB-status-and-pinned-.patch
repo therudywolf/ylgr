@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 18:10:10 +0300
+Subject: [PATCH] fix(pager): handle BLE rollover, USB status and pinned
+ replies in v9.0.3
+
+---
+ examples/companion_radio/YlgrDelivery.h    | 16 ++++----
+ examples/companion_radio/YlgrUsbReady.h    | 48 ++++++++++++++++++++++
+ examples/companion_radio/main.cpp          | 22 ++++------
+ examples/companion_radio/ui-new/UITask.cpp | 12 ++++--
+ examples/companion_radio/ui-new/UITask.h   |  1 +
+ src/helpers/ESP32Board.h                   |  2 +
+ src/helpers/esp32/SerialBLEInterface.cpp   | 31 ++++++++------
+ src/helpers/esp32/SerialBLEInterface.h     |  7 +++-
+ test/test_ylgr_delivery/test_delivery.cpp  | 23 +++++++++++
+ variants/heltec_v4/platformio.ini          |  2 +-
+ 10 files changed, 122 insertions(+), 42 deletions(-)
+ create mode 100644 examples/companion_radio/YlgrUsbReady.h
+
+diff --git a/examples/companion_radio/YlgrDelivery.h b/examples/companion_radio/YlgrDelivery.h
+index eb79d6cd..d1115688 100644
+--- a/examples/companion_radio/YlgrDelivery.h
++++ b/examples/companion_radio/YlgrDelivery.h
+@@ -126,21 +126,21 @@ struct HubRequest {
+   uint32_t started = 0;
+   uint32_t tag = 0;
+   bool pending = false;
+-  // Do not feed stale UI responses into the phone's unrelated inbox.
++  // A pin change cancels the waiter, but not replies already in flight.
++  // Keep the full identity for each of the last three UI requests.
+   struct Recent {
++    Binding peer;
+     uint32_t tag;
+     uint32_t start;
+   } recent[3] = {};
+   uint8_t count = 0;
+ 
+   void start(const uint8_t* key, uint32_t id, uint32_t now) {
+-    if (peer.matches(key)) {
++    if (peer.present()) {
+       recent[2] = recent[1];
+       recent[1] = recent[0];
+-      recent[0] = {tag, started};
++      recent[0] = {peer, tag, started};
+       if (count < 3) ++count;
+-    } else {
+-      count = 0;
+     }
+     memcpy(peer.id, key, sizeof(peer.id));
+     tag = id;
+@@ -148,10 +148,10 @@ struct HubRequest {
+     pending = true;
+   }
+   bool owns(const uint8_t* key, uint32_t id, uint32_t now) const {
+-    if (!peer.matches(key)) return false;
+-    if (tag == id && now - started < 60000) return true;
++    if (tag == id && now - started < 60000 && peer.matches(key)) return true;
+     for (uint8_t i = 0; i < count; ++i) {
+-      if (id == recent[i].tag && now - recent[i].start < 60000) return true;
++      const auto& old = recent[i];
++      if (id == old.tag && now - old.start < 60000 && old.peer.matches(key)) return true;
+     }
+     return false;
+   }
+diff --git a/examples/companion_radio/YlgrUsbReady.h b/examples/companion_radio/YlgrUsbReady.h
+new file mode 100644
+index 00000000..b7848ca4
+--- /dev/null
++++ b/examples/companion_radio/YlgrUsbReady.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include <stdint.h>
++#include <stdio.h>
++
++namespace ylgr {
++struct UsbStatus {
++  const char* version;
++  bool oled, ble;
++  unsigned pa;
++  int sx, power_rc;
++};
++
++class UsbReady {
++  static constexpr uint32_t kPeriodMs = 30000;
++  static constexpr uint32_t kRetryMs = 1000;
++  uint32_t last_ms_ = 0;
++  uint32_t wait_ms_ = 6000;
++  bool startup_ = true;
++
++public:
++  template<class Board, class Port, class Snapshot>
++  void tick(uint32_t now, Board& board, Port& port, Snapshot snapshot) {
++    if (now - last_ms_ < wait_ms_) return;
++    last_ms_ = now;
++    // The first HWCDC probe can arm the TX interrupt and still return false.
++    // Keep retries bounded even with a stalled host or a full TX buffer.
++    wait_ms_ = kRetryMs;
++    if (now >= kPeriodMs) startup_ = false;
++    if (!board.isExternalPowered() || !port) return;
++
++    const UsbStatus s = snapshot();
++    char line[128];
++    const int n = snprintf(line, sizeof(line),
++                           "YLGR_READY %s up=%lu oled=%u ble=%u pa=%u sx=%d power_rc=%d\n",
++                           s.version, (unsigned long)(now / 1000U), (unsigned)s.oled,
++                           (unsigned)s.ble, s.pa, s.sx, s.power_rc);
++    // HWCDC can wait for space even with a zero TX timeout. Never split a line.
++    if (n <= 0 || (size_t)n >= sizeof(line) || port.availableForWrite() < n) return;
++
++    // Keep the 30 s boot report, coalescing a late first report within 1 s of it.
++    // Once running, never replay missed intervals or restart at millis() wrap.
++    wait_ms_ = startup_ && now <= kPeriodMs - kRetryMs ? kPeriodMs - now : kPeriodMs;
++    startup_ = false;
++    port.write((const uint8_t*)line, (size_t)n);
++  }
++};
++}  // namespace ylgr
+diff --git a/examples/companion_radio/main.cpp b/examples/companion_radio/main.cpp
+index ebb91db7..ea8f62f1 100644
+--- a/examples/companion_radio/main.cpp
++++ b/examples/companion_radio/main.cpp
+@@ -10,6 +10,7 @@
+ #include "WolfDiag.h"
+ #if defined(DISPLAY_CLASS) && defined(HELTEC_LORA_V4)
+   #include "ui-new/CyberUI.h"
++  #include "YlgrUsbReady.h"
+ #endif
+ 
+ // ---- MeshWolf reset diagnostics (reason of every reset + boot counter + previous run length) ----
+@@ -483,19 +484,12 @@ void loop() {
+   rtc_clock.tick();
+   board.loop();
+ #if defined(HELTEC_LORA_V4) && defined(BLE_PIN_CODE) && !defined(ENABLE_USB_INTERFACE) && defined(DISPLAY_CLASS)
+-  // The USB host can miss setup() during enumeration. A bounded, read-only
+-  // startup report confirms that both the UI and the mesh loop are running.
+-  static uint8_t startup_report = 0;
+-  const uint32_t uptime = millis();
+-  if (startup_report < 2 && uptime >= (startup_report ? 30000UL : 6000UL)) {
+-    ++startup_report;
+-    if (uptime < 60000UL && board.isExternalPowered() && Serial) {
+-      Serial.printf("YLGR_READY %s up=%lu oled=%u ble=%u pa=%u sx=%d power_rc=%d\n", FIRMWARE_VERSION,
+-                    (unsigned long)(uptime / 1000UL), (unsigned)ui_task.hasDisplay(),
+-                    (unsigned)ui_task.isBluetoothEnabled(), (unsigned)board.txPaMode(),
+-                    (int)the_mesh.getNodePrefs()->tx_power_dbm, (int)the_mesh.txPowerResult());
+-    }
+-  }
++  // A late USB reader can observe the running pager without resetting it.
++  static ylgr::UsbReady usb_ready;
++  usb_ready.tick(millis(), board, Serial, [] {
++    return ylgr::UsbStatus{FIRMWARE_VERSION, ui_task.hasDisplay(), ui_task.isBluetoothEnabled(),
++                           board.txPaMode(), the_mesh.getNodePrefs()->tx_power_dbm, the_mesh.txPowerResult()};
++  });
+ #endif
+ #ifdef HAS_EXTERNAL_WATCHDOG
+   external_watchdog.loop();
+@@ -522,7 +516,7 @@ void loop() {
+ #elif defined(ESP32) && defined(CONFIG_IDF_TARGET_ESP32S3) && defined(HELTEC_LORA_V4) && defined(DISPLAY_CLASS)
+     // True ESP32-S3 Hardware Light Sleep (~0.8 mA MCU, ~7-9 mA total = 4-5 days battery!)
+     // Only engages on battery when OLED is OFF, BLE is OFF/auto-slept, and LoRa is idle RX.
+-    if (!board.isExternalPowered() &&
++    if (!board.isExternalPowered() && !board.isSleepInhibited() &&
+         millis() > 15000UL &&
+         !ui_task.isDisplayOn() &&
+         !ui_task.isBluetoothEnabled() &&
+diff --git a/examples/companion_radio/ui-new/UITask.cpp b/examples/companion_radio/ui-new/UITask.cpp
+index 0c013ef2..1a4d1de6 100644
+--- a/examples/companion_radio/ui-new/UITask.cpp
++++ b/examples/companion_radio/ui-new/UITask.cpp
+@@ -2409,6 +2409,8 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
+   vibration.begin();
+ #endif
+ 
++  _rescueOpen = true;
++  next_batt_chck = millis();
+   ui_started_at = millis();
+   last_ble_activity_ms = ui_started_at;   // start the 15 min BLE auto-sleep timer at boot, not at the first phone connection
+   _alert_expiry = 0;
+@@ -2676,6 +2678,8 @@ bool UITask::isButtonPressed() const {
+ }
+ 
+ void UITask::loop() {
++  // Close the boot-only rescue window permanently, even across millis() wrap.
++  if (_rescueOpen && (uint32_t)(millis() - ui_started_at) >= 8000U) _rescueOpen = false;
+   char c = 0;
+ #if UI_HAS_JOYSTICK
+   int ev = user_btn.check();
+@@ -2807,7 +2811,7 @@ void UITask::loop() {
+   }
+ 
+   // Auto-sleep BLE after 15 minutes of no phone connected on battery -> unlocks ESP32-S3 Light Sleep (~4-5 days!)
+-  if (hasConnection() || board.isExternalPowered()) {
++  if (phoneLinked() || board.isExternalPowered()) {
+     last_ble_activity_ms = millis();
+     ble_win_open = false;
+     if (ble_auto_slept) wakeBleIfAutoSlept();
+@@ -2861,7 +2865,7 @@ void UITask::loop() {
+     }
+ #if AUTO_OFF_MILLIS > 0
+     if (home && ((HomeScreen *)home)->isCoverageWalkActive()) {
+-      _auto_off = millis() + 20000UL;
++      _auto_off = millis() + wolfAutoOffMs();
+     }
+     if ((int32_t)(millis() - _auto_off) >= 0) {
+       if (home) static_cast<HomeScreen*>(home)->cancelReaction();
+@@ -2889,7 +2893,7 @@ void UITask::loop() {
+ 
+ 
+ #ifdef AUTO_SHUTDOWN_MILLIVOLTS
+-  if (millis() > next_batt_chck) {
++  if ((int32_t)(millis() - next_batt_chck) >= 0) {
+     // Decide on the resting level (median-filtered history, sampled outside LoRa TX) and require
+     // 3 consecutive low checks (~24 s), so one TX voltage sag cannot power the pager off.
+     static uint8_t low_batt_cnt = 0;
+@@ -2977,7 +2981,7 @@ char UITask::checkDisplayOn(char c) {
+ }
+ 
+ char UITask::handleLongPress(char c) {
+-  if (millis() - ui_started_at < 8000) {
++  if (_rescueOpen && (uint32_t)(millis() - ui_started_at) < 8000U) {
+     the_mesh.enterCLIRescue();
+     c = 0;
+   } else if (_display != NULL && !_display->isOn()) {
+diff --git a/examples/companion_radio/ui-new/UITask.h b/examples/companion_radio/ui-new/UITask.h
+index a8b95bd3..e582b4b6 100644
+--- a/examples/companion_radio/ui-new/UITask.h
++++ b/examples/companion_radio/ui-new/UITask.h
+@@ -70,6 +70,7 @@ class UITask : public AbstractUITask {
+   bool ble_win_open = false;                              // BLE advertising window after auto-sleep (see UITask::loop)
+   unsigned long ble_win_next_ms = 0, ble_win_until_ms = 0;
+   int next_backlight_btn_check = 0;
++  bool _rescueOpen = true;
+ #ifdef PIN_STATUS_LED
+   int led_state = 0;
+   int next_led_change = 0;
+diff --git a/src/helpers/ESP32Board.h b/src/helpers/ESP32Board.h
+index 3f95e692..cd276113 100644
+--- a/src/helpers/ESP32Board.h
++++ b/src/helpers/ESP32Board.h
+@@ -159,6 +159,8 @@ public:
+ 
+   bool startOTAUpdate(const char* id, char reply[]) override;
+ 
++  bool isSleepInhibited() const { return inhibit_sleep; }
++
+   void setInhibitSleep(bool inhibit) {
+     inhibit_sleep = inhibit;
+   }
+diff --git a/src/helpers/esp32/SerialBLEInterface.cpp b/src/helpers/esp32/SerialBLEInterface.cpp
+index 0f4bb3af..71264eed 100644
+--- a/src/helpers/esp32/SerialBLEInterface.cpp
++++ b/src/helpers/esp32/SerialBLEInterface.cpp
+@@ -83,7 +83,7 @@ void SerialBLEInterface::onAuthenticationComplete(esp_ble_auth_cmpl_t cmpl) {
+ 
+     //pServer->removePeerDevice(pServer->getConnId(), true);
+     pServer->disconnect(pServer->getConnId());
+-    adv_restart_time = millis() + ADVERT_RESTART_DELAY;
++    scheduleAdvertisingRestart();
+   }
+ }
+ 
+@@ -105,7 +105,7 @@ void SerialBLEInterface::onDisconnect(BLEServer* pServer) {
+   BLE_DEBUG_PRINTLN("onDisconnect()");
+   deviceConnected = false;
+   if (_isEnabled) {
+-    adv_restart_time = millis() + ADVERT_RESTART_DELAY;
++    scheduleAdvertisingRestart();
+   }
+ }
+ 
+@@ -135,6 +135,12 @@ void SerialBLEInterface::clearBuffers() {
+   send_queue_len = 0;
+ }
+ 
++void SerialBLEInterface::scheduleAdvertisingRestart() {
++  // Both the request and its deadline can land on tick zero.
++  adv_restart_since = millis();
++  adv_restart_pending = true;
++}
++
+ void SerialBLEInterface::enable() { 
+   if (_isEnabled) return;
+ 
+@@ -150,7 +156,7 @@ void SerialBLEInterface::enable() {
+   pServer->getAdvertising()->setMinInterval(160);
+   pServer->getAdvertising()->setMaxInterval(320);
+   pServer->getAdvertising()->start();
+-  adv_restart_time = 0;
++  adv_restart_pending = false;
+   adv_started_at = millis();
+   adv_slow_mode = false;
+ }
+@@ -164,7 +170,7 @@ void SerialBLEInterface::disable() {
+   pServer->disconnect(last_conn_id);
+   pService->stop();
+   oldDeviceConnected = deviceConnected = false;
+-  adv_restart_time = 0;
++  adv_restart_pending = false;
+ }
+ 
+ size_t SerialBLEInterface::writeFrame(const uint8_t src[], size_t len) {
+@@ -191,13 +197,11 @@ size_t SerialBLEInterface::writeFrame(const uint8_t src[], size_t len) {
+ #define  BLE_WRITE_MIN_INTERVAL   60
+ 
+ bool SerialBLEInterface::isWriteBusy() const {
+-  return millis() < _last_write + BLE_WRITE_MIN_INTERVAL;   // still too soon to start another write?
++  return millis() - _last_write < BLE_WRITE_MIN_INTERVAL;
+ }
+ 
+ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
+-  if (send_queue_len > 0   // first, check send queue
+-    && millis() >= _last_write + BLE_WRITE_MIN_INTERVAL    // space the writes apart
+-  ) {
++  if (send_queue_len > 0 && !isWriteBusy()) {
+     _last_write = millis();
+     pTxCharacteristic->setValue(send_queue[0].buf, send_queue[0].len);
+     pTxCharacteristic->notify();
+@@ -226,19 +230,20 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
+       //pServer->getAdvertising()->setMinInterval(500);
+       //pServer->getAdvertising()->setMaxInterval(1000);
+ 
+-      adv_restart_time = millis() + ADVERT_RESTART_DELAY;
++      // Preserve the disconnect callback's timestamp if the loop ran late.
++      if (!adv_restart_pending) scheduleAdvertisingRestart();
+     } else {
+       BLE_DEBUG_PRINTLN("SerialBLEInterface -> stopping advertising");
+       BLE_DEBUG_PRINTLN("SerialBLEInterface -> connecting...");
+       // connecting
+       // do stuff here on connecting
+       pServer->getAdvertising()->stop();
+-      adv_restart_time = 0;
++      adv_restart_pending = false;
+     }
+     oldDeviceConnected = deviceConnected;
+   }
+ 
+-  if (adv_restart_time && millis() >= adv_restart_time) {
++  if (adv_restart_pending && millis() - adv_restart_since >= ADVERT_RESTART_DELAY) {
+     if (pServer->getConnectedCount() == 0) {
+       BLE_DEBUG_PRINTLN("SerialBLEInterface -> re-starting advertising");
+       pServer->getAdvertising()->setMinInterval(160);
+@@ -247,11 +252,11 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
+       adv_started_at = millis();
+       adv_slow_mode = false;
+     }
+-    adv_restart_time = 0;
++    adv_restart_pending = false;
+   }
+ 
+   // Adaptive BLE Advertising: after 2 minutes without phone connected, slow interval to 1000..1500ms to save battery
+-  if (_isEnabled && !deviceConnected && !adv_slow_mode && adv_restart_time == 0 && (millis() - adv_started_at > 120000UL)) {
++  if (_isEnabled && !deviceConnected && !adv_slow_mode && !adv_restart_pending && (millis() - adv_started_at > 120000UL)) {
+     pServer->getAdvertising()->stop();
+     pServer->getAdvertising()->setMinInterval(1600); // 1000ms
+     pServer->getAdvertising()->setMaxInterval(2400); // 1500ms
+diff --git a/src/helpers/esp32/SerialBLEInterface.h b/src/helpers/esp32/SerialBLEInterface.h
+index bd4e46e9..c2722741 100644
+--- a/src/helpers/esp32/SerialBLEInterface.h
++++ b/src/helpers/esp32/SerialBLEInterface.h
+@@ -18,9 +18,10 @@ class SerialBLEInterface : public BaseSerialInterface, BLESecurityCallbacks, BLE
+   uint16_t last_conn_id;
+   uint32_t _pin_code;
+   unsigned long _last_write;
+-  unsigned long adv_restart_time;
++  unsigned long adv_restart_since;
+   unsigned long adv_started_at;
+   bool adv_slow_mode;
++  bool adv_restart_pending;
+ 
+   struct Frame {
+     uint8_t len;
+@@ -35,6 +36,7 @@ class SerialBLEInterface : public BaseSerialInterface, BLESecurityCallbacks, BLE
+   Frame send_queue[FRAME_QUEUE_SIZE];
+ 
+   void clearBuffers();
++  void scheduleAdvertisingRestart();
+ 
+ protected:
+   // BLESecurityCallbacks methods
+@@ -59,7 +61,8 @@ public:
+     pService = NULL;
+     deviceConnected = false;
+     oldDeviceConnected = false;
+-    adv_restart_time = 0;
++    adv_restart_since = 0;
++    adv_restart_pending = false;
+     adv_started_at = 0;
+     adv_slow_mode = false;
+     _isEnabled = false;
+diff --git a/test/test_ylgr_delivery/test_delivery.cpp b/test/test_ylgr_delivery/test_delivery.cpp
+index badc4ae7..ba8780e0 100644
+--- a/test/test_ylgr_delivery/test_delivery.cpp
++++ b/test/test_ylgr_delivery/test_delivery.cpp
+@@ -120,6 +120,29 @@ TEST(YlgrDelivery, StatusInEitherOrderWithPhoneAndPager) {
+   }
+ }
+ 
++TEST(YlgrDelivery, RecentRepliesStayBoundAcrossPinChanges) {
++  HubRequest screen;
++  Binding a = {{1}}, b = a, stranger = a;
++  b.id[31] = 2;
++  stranger.id[31] = 3;
++  const uint32_t t = UINT32_MAX - 100;
++  screen.start(a.id, 12, t);
++  screen.pending = false;
++  screen.start(b.id, 12, t + 200);
++  EXPECT_TRUE(screen.owns(a.id, 12, t + 201));
++  EXPECT_FALSE(screen.owns(stranger.id, 12, t + 201));
++  EXPECT_FALSE(screen.accept(a.id, 12, t + 201, 6000));
++  EXPECT_TRUE(screen.accept(b.id, 12, t + 202, 6000));
++  screen.start(a.id, 13, t + 300);
++  screen.start(b.id, 14, t + 400);
++  EXPECT_TRUE(screen.owns(a.id, 12, t + 59999));
++  EXPECT_FALSE(screen.owns(a.id, 12, t + 60000));
++  EXPECT_TRUE(screen.owns(b.id, 12, t + 60000));
++  screen.start(a.id, 15, t + 60001);
++  EXPECT_FALSE(screen.owns(a.id, 12, t + 60002));
++  EXPECT_TRUE(screen.owns(b.id, 12, t + 60002));
++}
++
+ TEST(YlgrDelivery, OnlyTheCurrentCliReplyCanCompleteTheRequest) {
+   HubRequest command;
+   Binding peer = {{5}}, other = {{6}};
+diff --git a/variants/heltec_v4/platformio.ini b/variants/heltec_v4/platformio.ini
+index 6a13a718..9513f4d6 100644
+--- a/variants/heltec_v4/platformio.ini
++++ b/variants/heltec_v4/platformio.ini
+@@ -30,7 +30,7 @@ build_flags =
+   -D RADIO_FEM_TXGAIN=1
+   -D AUTO_OFF_MILLIS=10000
+   -D UI_MSG_PREVIEW_SIZE=200
+-  -D FIRMWARE_VERSION='"Ylgr v9.0.2"'
++  -D FIRMWARE_VERSION='"Ylgr v9.0.3"'
+   -D LORA_TX_POWER=10 ;If it is configured as 10 here, the final output will be 22 dbm.
+   -D MAX_LORA_TX_POWER=22 ; Max SX1262 output
+   -D SX126X_REGISTER_PATCH=1       ; Patch register 0x8B5 for improved RX

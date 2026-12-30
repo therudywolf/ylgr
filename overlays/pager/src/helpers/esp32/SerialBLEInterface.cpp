@@ -83,7 +83,7 @@ void SerialBLEInterface::onAuthenticationComplete(esp_ble_auth_cmpl_t cmpl) {
 
     //pServer->removePeerDevice(pServer->getConnId(), true);
     pServer->disconnect(pServer->getConnId());
-    adv_restart_time = millis() + ADVERT_RESTART_DELAY;
+    scheduleAdvertisingRestart();
   }
 }
 
@@ -105,7 +105,7 @@ void SerialBLEInterface::onDisconnect(BLEServer* pServer) {
   BLE_DEBUG_PRINTLN("onDisconnect()");
   deviceConnected = false;
   if (_isEnabled) {
-    adv_restart_time = millis() + ADVERT_RESTART_DELAY;
+    scheduleAdvertisingRestart();
   }
 }
 
@@ -135,6 +135,12 @@ void SerialBLEInterface::clearBuffers() {
   send_queue_len = 0;
 }
 
+void SerialBLEInterface::scheduleAdvertisingRestart() {
+  // Both the request and its deadline can land on tick zero.
+  adv_restart_since = millis();
+  adv_restart_pending = true;
+}
+
 void SerialBLEInterface::enable() { 
   if (_isEnabled) return;
 
@@ -150,7 +156,7 @@ void SerialBLEInterface::enable() {
   pServer->getAdvertising()->setMinInterval(160);
   pServer->getAdvertising()->setMaxInterval(320);
   pServer->getAdvertising()->start();
-  adv_restart_time = 0;
+  adv_restart_pending = false;
   adv_started_at = millis();
   adv_slow_mode = false;
 }
@@ -164,7 +170,7 @@ void SerialBLEInterface::disable() {
   pServer->disconnect(last_conn_id);
   pService->stop();
   oldDeviceConnected = deviceConnected = false;
-  adv_restart_time = 0;
+  adv_restart_pending = false;
 }
 
 size_t SerialBLEInterface::writeFrame(const uint8_t src[], size_t len) {
@@ -191,13 +197,11 @@ size_t SerialBLEInterface::writeFrame(const uint8_t src[], size_t len) {
 #define  BLE_WRITE_MIN_INTERVAL   60
 
 bool SerialBLEInterface::isWriteBusy() const {
-  return millis() < _last_write + BLE_WRITE_MIN_INTERVAL;   // still too soon to start another write?
+  return millis() - _last_write < BLE_WRITE_MIN_INTERVAL;
 }
 
 size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
-  if (send_queue_len > 0   // first, check send queue
-    && millis() >= _last_write + BLE_WRITE_MIN_INTERVAL    // space the writes apart
-  ) {
+  if (send_queue_len > 0 && !isWriteBusy()) {
     _last_write = millis();
     pTxCharacteristic->setValue(send_queue[0].buf, send_queue[0].len);
     pTxCharacteristic->notify();
@@ -226,19 +230,20 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
       //pServer->getAdvertising()->setMinInterval(500);
       //pServer->getAdvertising()->setMaxInterval(1000);
 
-      adv_restart_time = millis() + ADVERT_RESTART_DELAY;
+      // Preserve the disconnect callback's timestamp if the loop ran late.
+      if (!adv_restart_pending) scheduleAdvertisingRestart();
     } else {
       BLE_DEBUG_PRINTLN("SerialBLEInterface -> stopping advertising");
       BLE_DEBUG_PRINTLN("SerialBLEInterface -> connecting...");
       // connecting
       // do stuff here on connecting
       pServer->getAdvertising()->stop();
-      adv_restart_time = 0;
+      adv_restart_pending = false;
     }
     oldDeviceConnected = deviceConnected;
   }
 
-  if (adv_restart_time && millis() >= adv_restart_time) {
+  if (adv_restart_pending && millis() - adv_restart_since >= ADVERT_RESTART_DELAY) {
     if (pServer->getConnectedCount() == 0) {
       BLE_DEBUG_PRINTLN("SerialBLEInterface -> re-starting advertising");
       pServer->getAdvertising()->setMinInterval(160);
@@ -247,11 +252,11 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
       adv_started_at = millis();
       adv_slow_mode = false;
     }
-    adv_restart_time = 0;
+    adv_restart_pending = false;
   }
 
   // Adaptive BLE Advertising: after 2 minutes without phone connected, slow interval to 1000..1500ms to save battery
-  if (_isEnabled && !deviceConnected && !adv_slow_mode && adv_restart_time == 0 && (millis() - adv_started_at > 120000UL)) {
+  if (_isEnabled && !deviceConnected && !adv_slow_mode && !adv_restart_pending && (millis() - adv_started_at > 120000UL)) {
     pServer->getAdvertising()->stop();
     pServer->getAdvertising()->setMinInterval(1600); // 1000ms
     pServer->getAdvertising()->setMaxInterval(2400); // 1500ms

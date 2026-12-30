@@ -70,6 +70,7 @@ class UITask : public AbstractUITask {
   bool ble_win_open = false;                              // BLE advertising window after auto-sleep (see UITask::loop)
   unsigned long ble_win_next_ms = 0, ble_win_until_ms = 0;
   int next_backlight_btn_check = 0;
+  bool _rescueOpen = true;
 #ifdef PIN_STATUS_LED
   int led_state = 0;
   int next_led_change = 0;

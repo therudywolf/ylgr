@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compile selected production paths from the local overlays into a host-only test."""
+"""Exercise the local overlays or the working pager against the hub overlay."""
+import argparse
 from pathlib import Path
 import re
 import subprocess
@@ -8,8 +9,10 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
-OVERLAYS = HERE.parents[1] / "overlays"
+ROOT = HERE.parents[1]
+OVERLAYS = ROOT / "overlays"
 PAGER = OVERLAYS / "pager/examples/companion_radio"
+WORKING_PAGER = ROOT / "MeshCore/examples/companion_radio"
 HUB = OVERLAYS / "repeater/examples/simple_repeater"
 
 
@@ -23,7 +26,7 @@ def section(path, first, after):
     if start >= end:
         raise ValueError(f"{path.name}: reversed boundaries at {first!r}")
     number = src.count("\n", 0, start) + 1
-    return f'#line {number} "{path.relative_to(OVERLAYS).as_posix()}"\n' + src[start:end] + "\n"
+    return f'#line {number} "{path.relative_to(ROOT).as_posix()}"\n' + src[start:end] + "\n"
 
 
 def definitions(path, names):
@@ -37,15 +40,15 @@ def definitions(path, names):
     return result
 
 
-def sources():
+def sources(pager_dir=PAGER):
     hub = HUB / "MyMesh.cpp"
-    pager = PAGER / "MyMesh.cpp"
-    header = PAGER / "MyMesh.h"
-    base = PAGER.parents[1] / "src/helpers/BaseChatMesh.cpp"
+    pager = pager_dir / "MyMesh.cpp"
+    header = pager_dir / "MyMesh.h"
+    base = pager_dir.parents[1] / "src/helpers/BaseChatMesh.cpp"
     login = section(base, "int BaseChatMesh::sendLogin(", "int BaseChatMesh::sendAnonReq(")
     if login.count("    int tlen;") != 1 or login.count("pkt = createAnonDatagram(") != 1:
         raise ValueError("review login request framing")
-    ui = PAGER / "ui-new/UITask.cpp"
+    ui = pager_dir / "ui-new/UITask.cpp"
     return {
         # The unchanged Ylgr* headers include MeshCore.h for two constants.
         "MeshCore.h": "#pragma once\n#define PUB_KEY_SIZE 32\n#define CIPHER_BLOCK_SIZE 16\n",
@@ -83,20 +86,31 @@ def sources():
         + section(ui, "  bool hubAdmin() {", "  void openHub() {")
         + section(ui, "  void hubMissingAlert() {", "  void addPersonalMsg(")
         + section(ui, "  void stopWalk() {", "  void toggleWalk() {"),
-        "timeout.inc": section(ui, "    if (hub_cli.pending &&", "    if (walk.expired(now)) {\n      stopWalk();"),
+        "timeout.inc": section(ui, "    if (hub_cli.pending &&",
+                               "  }\n\n  int render(DisplayDriver& display) override {\n    char tmp[88];"),
     }
 
 
-def main():
-    parts = sources()
+def run(pager_dir=PAGER):
+    parts = sources(pager_dir)
+    print(f"Pager {pager_dir.relative_to(ROOT).as_posix()}, hub overlay", flush=True)
     with tempfile.TemporaryDirectory(prefix="ylgr-flow-") as temp:
         for name, body in parts.items():
             (Path(temp) / name).write_text(body, encoding="utf-8")
         binary = Path(temp) / "pair_flow"
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Werror", "-no-pie",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                        "-I", temp, "-I", PAGER, HERE / "pair_flow.cpp", "-o", binary], check=True, timeout=60)
+                        "-I", temp, "-I", pager_dir, HERE / "pair_flow.cpp", "-o", binary],
+                       check=True, timeout=60)
         subprocess.run([binary], check=True, timeout=15)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--working-pager", action="store_true",
+                        help="read the pager from MeshCore/")
+    args = parser.parse_args()
+    run(WORKING_PAGER if args.working_pager else PAGER)
 
 
 if __name__ == "__main__":

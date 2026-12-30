@@ -303,7 +303,7 @@ const people=['Север','Ветер','Туман','Ручей','Кедр','О
 const choices=[0,15,30,60,120,300];
 const btLabel={link:'СВЯЗЬ',search:'ПОИСК',off:'ВЫКЛ',window:'ОКНО',sleep:'СОН'};
 const led=['НОЧЬ','ВЫКЛ','ВКЛ'];
-const version='v9.0.2';
+const version='v9.0.3';
 // Saved values match YlgrPa.h. The menu visits Normal before Turbo.
 const paModes=[
  {name:'ЭКО',next:2,alert:'ЭКО: PA только SOS'},
@@ -411,6 +411,7 @@ function beginWalk(){
  go(4);ping();note('Проба раз в 15 с, до 30 мин. Удерживай для остановки. Измеряется приём пейджера, без GPS и отправки на карту.')
 }
 function stopWalk(){
+ S.actionAt=T;
  S.walk=false;S.walkResult=true;
  if(S.hub==='wait')S.hub='cancelled';
  note('Тест остановлен. Ответы '+S.ok+'/'+S.sent+'. Данные остались в макете.')
@@ -689,7 +690,7 @@ function advance(now){
  if(S.sub==='sosRun'&&T-S.since>8800)go(0);
  if(S.power==='usb'&&['sleep','window'].includes(S.ble))setBle('search');
  if(S.power==='usb'&&S.ble==='search')S.bleSince=T;
- if(S.ble==='search'&&S.power!=='usb'&&T-S.bleSince>=900000)setBle('sleep');
+ if(S.ble==='search'&&S.power!=='usb'&&T-S.bleSince>900000)setBle('sleep');
  if(S.ble==='window'&&T-S.bleSince>=30000)setBle('sleep');
  if(S.ble==='sleep'&&S.win&&T-S.bleSince>=600000)setBle('window');
  if(S.hub==='wait'&&T-S.hubAt>=(badSignal()?6000:1300)){
@@ -700,10 +701,11 @@ function advance(now){
     if(S.walk){S.ok++;S.range.push(db)}
   }
  }
- if(S.walk&&T-S.walkAt>=1800000){stopWalk();toast('ПОКРЫТИЕ','Автостоп / 30 мин')}
+ if(S.walk&&S.hub==='fail'&&!S.ok){stopWalk();toast('ПОКРЫТИЕ','Нет ответа: стоп',0,1800)}
+ if(S.walk&&T-S.walkAt>=1800000){stopWalk();toast('ПОКРЫТИЕ','Автостоп / 30 мин',0,1500)}
  if(S.walk&&T-S.hubAt>=15000)ping();
  if(S.sub==='cli'&&!badSignal()&&T-S.since>=1100&&(S.cmd===5||S.cmd===6))S.lna=S.cmd===5;
- if(S.timeout&&!S.asleep&&!(S.usbKeep&&['usb','charge'].includes(S.power))&&
+ if(S.timeout&&!S.walk&&!S.asleep&&!(S.usbKeep&&['usb','charge'].includes(S.power))&&
    !['boot','sosRun','flat','release'].includes(S.sub)&&T-S.actionAt>=S.timeout*1000)nap();
 }
 

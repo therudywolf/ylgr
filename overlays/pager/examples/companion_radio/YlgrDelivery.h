@@ -126,21 +126,21 @@ struct HubRequest {
   uint32_t started = 0;
   uint32_t tag = 0;
   bool pending = false;
-  // Do not feed stale UI responses into the phone's unrelated inbox.
+  // A pin change cancels the waiter, but not replies already in flight.
+  // Keep the full identity for each of the last three UI requests.
   struct Recent {
+    Binding peer;
     uint32_t tag;
     uint32_t start;
   } recent[3] = {};
   uint8_t count = 0;
 
   void start(const uint8_t* key, uint32_t id, uint32_t now) {
-    if (peer.matches(key)) {
+    if (peer.present()) {
       recent[2] = recent[1];
       recent[1] = recent[0];
-      recent[0] = {tag, started};
+      recent[0] = {peer, tag, started};
       if (count < 3) ++count;
-    } else {
-      count = 0;
     }
     memcpy(peer.id, key, sizeof(peer.id));
     tag = id;
@@ -148,10 +148,10 @@ struct HubRequest {
     pending = true;
   }
   bool owns(const uint8_t* key, uint32_t id, uint32_t now) const {
-    if (!peer.matches(key)) return false;
-    if (tag == id && now - started < 60000) return true;
+    if (tag == id && now - started < 60000 && peer.matches(key)) return true;
     for (uint8_t i = 0; i < count; ++i) {
-      if (id == recent[i].tag && now - recent[i].start < 60000) return true;
+      const auto& old = recent[i];
+      if (id == old.tag && now - old.start < 60000 && old.peer.matches(key)) return true;
     }
     return false;
   }

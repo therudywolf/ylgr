@@ -4,6 +4,20 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Pager v9.0.3 — 2026-12-30 (unreleased)
+
+### Fixed
+
+- Keep late STATUS and CLI replies associated with the previous repeater after switching pins. The last three requests retain their full peer identities for up to 60 seconds.
+- Handle clock rollover in BLE notification spacing, advertising restart, the low-battery timer and the boot-only recovery window. Restore the selected display timeout after a coverage walk.
+- Use the Bluetooth link for the BLE idle timer and respect the board sleep inhibit flag while Wi-Fi runs.
+- Repeat the USB status line every 30 seconds when a host is present and the transmit buffer has room. This lets a late reader observe the running pager without a reboot.
+- Align the interactive demo with the 6-second stop on a missing first response, the 30-minute coverage limit and the BLE idle boundary.
+
+### Validation and rollback
+
+- The [offline tests](https://github.com/therudywolf/ylgr/tree/main/tools/release_check) use simulated input. The update is pending hardware validation. No storage migration is required. Keep a backup of the current application and settings before considering any update. The previous stable release is [Pager v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2).
+
 ## Hub v7.3.7 — 2026-12-28
 
 ### Added

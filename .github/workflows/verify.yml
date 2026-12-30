@@ -44,6 +44,8 @@ jobs:
       - name: Pager timers and paired STATUS, LOGIN and CLI on simulated hardware
         run: |
           python3 -IB tools/release_check/pager_power.py
+          python3 -IB tools/release_check/pager_ble_driver.py
+          python3 -IB tools/release_check/pager_runtime.py
           python3 -IB tools/release_check/pair_flow.py
 
       - name: Restore the upstream clones from the patch series and compare trees

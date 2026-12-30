@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile selected pager v9 power paths against a virtual clock and board."""
+import argparse
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -10,12 +11,15 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 PAGER = HERE.parents[1] / "overlays/pager/examples/companion_radio"
+WORKING_PAGER = HERE.parents[1] / "MeshCore/examples/companion_radio"
+BASE = "3b023c16216cfb0cb754016d76703bf73a497e0bfe2d79a00a35d87e04c7a3fe"
+CURRENT = "15bf2fe2ba26edca7e5ab551da0cccb27cd755d407af34af7beecc2f95e3b708"
 
 
-def extract():
-    ui = (PAGER / "ui-new/UITask.cpp").read_text(encoding="utf-8")
-    header = (PAGER / "ui-new/UITask.h").read_text(encoding="utf-8")
-    main = (PAGER / "main.cpp").read_text(encoding="utf-8")
+def extract(pager=PAGER):
+    ui = (pager / "ui-new/UITask.cpp").read_text(encoding="utf-8")
+    header = (pager / "ui-new/UITask.h").read_text(encoding="utf-8")
+    main = (pager / "main.cpp").read_text(encoding="utf-8")
 
     def section(source, start, end):
         if source.count(start) != 1 or source.count(end) != 1 or source.index(start) >= source.index(end):
@@ -36,13 +40,18 @@ def extract():
     }
     # Pin only the exercised fragments. Review both boundaries and stubs on changes.
     digest = sha256("\0".join(parts.values()).encode()).hexdigest()
-    if digest != "3b023c16216cfb0cb754016d76703bf73a497e0bfe2d79a00a35d87e04c7a3fe":
+    if digest not in (BASE, CURRENT):
         raise ValueError(f"pager power source changed, review host coverage ({digest})")
-    return parts
+    return parts, digest
 
 
 def main():
-    parts = extract()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--working-pager", action="store_true", help="read the current MeshCore checkout")
+    args = parser.parse_args()
+    pager = WORKING_PAGER if args.working_pager else PAGER
+    parts, digest = extract(pager)
+    flags = ["-DYLGR_WIFI_GATES"] if args.working_pager or digest == CURRENT else []
     with tempfile.TemporaryDirectory(prefix="ylgr-power-") as directory:
         work = Path(directory)
         for name, code in parts.items():
@@ -53,7 +62,7 @@ def main():
         exe = work / "pager_power"
         subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-no-pie",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", str(work),
-                        "-I", str(PAGER / "ui-new"), str(HERE / "pager_power.cpp"),
+                        *flags, "-I", str(pager / "ui-new"), str(HERE / "pager_power.cpp"),
                         "-o", str(exe)], check=True, timeout=30)
         subprocess.run([str(exe)], check=True, timeout=5)
 

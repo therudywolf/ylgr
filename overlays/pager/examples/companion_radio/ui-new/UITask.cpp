@@ -2409,6 +2409,8 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   vibration.begin();
 #endif
 
+  _rescueOpen = true;
+  next_batt_chck = millis();
   ui_started_at = millis();
   last_ble_activity_ms = ui_started_at;   // start the 15 min BLE auto-sleep timer at boot, not at the first phone connection
   _alert_expiry = 0;
@@ -2676,6 +2678,8 @@ bool UITask::isButtonPressed() const {
 }
 
 void UITask::loop() {
+  // Close the boot-only rescue window permanently, even across millis() wrap.
+  if (_rescueOpen && (uint32_t)(millis() - ui_started_at) >= 8000U) _rescueOpen = false;
   char c = 0;
 #if UI_HAS_JOYSTICK
   int ev = user_btn.check();
@@ -2807,7 +2811,7 @@ void UITask::loop() {
   }
 
   // Auto-sleep BLE after 15 minutes of no phone connected on battery -> unlocks ESP32-S3 Light Sleep (~4-5 days!)
-  if (hasConnection() || board.isExternalPowered()) {
+  if (phoneLinked() || board.isExternalPowered()) {
     last_ble_activity_ms = millis();
     ble_win_open = false;
     if (ble_auto_slept) wakeBleIfAutoSlept();
@@ -2861,7 +2865,7 @@ void UITask::loop() {
     }
 #if AUTO_OFF_MILLIS > 0
     if (home && ((HomeScreen *)home)->isCoverageWalkActive()) {
-      _auto_off = millis() + 20000UL;
+      _auto_off = millis() + wolfAutoOffMs();
     }
     if ((int32_t)(millis() - _auto_off) >= 0) {
       if (home) static_cast<HomeScreen*>(home)->cancelReaction();
@@ -2889,7 +2893,7 @@ void UITask::loop() {
 
 
 #ifdef AUTO_SHUTDOWN_MILLIVOLTS
-  if (millis() > next_batt_chck) {
+  if ((int32_t)(millis() - next_batt_chck) >= 0) {
     // Decide on the resting level (median-filtered history, sampled outside LoRa TX) and require
     // 3 consecutive low checks (~24 s), so one TX voltage sag cannot power the pager off.
     static uint8_t low_batt_cnt = 0;
@@ -2977,7 +2981,7 @@ char UITask::checkDisplayOn(char c) {
 }
 
 char UITask::handleLongPress(char c) {
-  if (millis() - ui_started_at < 8000) {
+  if (_rescueOpen && (uint32_t)(millis() - ui_started_at) < 8000U) {
     the_mesh.enterCLIRescue();
     c = 0;
   } else if (_display != NULL && !_display->isOn()) {

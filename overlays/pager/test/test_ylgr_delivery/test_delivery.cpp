@@ -120,6 +120,29 @@ TEST(YlgrDelivery, StatusInEitherOrderWithPhoneAndPager) {
   }
 }
 
+TEST(YlgrDelivery, RecentRepliesStayBoundAcrossPinChanges) {
+  HubRequest screen;
+  Binding a = {{1}}, b = a, stranger = a;
+  b.id[31] = 2;
+  stranger.id[31] = 3;
+  const uint32_t t = UINT32_MAX - 100;
+  screen.start(a.id, 12, t);
+  screen.pending = false;
+  screen.start(b.id, 12, t + 200);
+  EXPECT_TRUE(screen.owns(a.id, 12, t + 201));
+  EXPECT_FALSE(screen.owns(stranger.id, 12, t + 201));
+  EXPECT_FALSE(screen.accept(a.id, 12, t + 201, 6000));
+  EXPECT_TRUE(screen.accept(b.id, 12, t + 202, 6000));
+  screen.start(a.id, 13, t + 300);
+  screen.start(b.id, 14, t + 400);
+  EXPECT_TRUE(screen.owns(a.id, 12, t + 59999));
+  EXPECT_FALSE(screen.owns(a.id, 12, t + 60000));
+  EXPECT_TRUE(screen.owns(b.id, 12, t + 60000));
+  screen.start(a.id, 15, t + 60001);
+  EXPECT_FALSE(screen.owns(a.id, 12, t + 60002));
+  EXPECT_TRUE(screen.owns(b.id, 12, t + 60002));
+}
+
 TEST(YlgrDelivery, OnlyTheCurrentCliReplyCanCompleteTheRequest) {
   HubRequest command;
   Binding peer = {{5}}, other = {{6}};

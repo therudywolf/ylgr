@@ -6,7 +6,9 @@
 
 ## Пейджер: Heltec V4.2 OLED, MeshCore v1.18.0
 
-Ylgr v9.0.2, окружение `heltec_v4_companion_radio_ble` в `variants/heltec_v4/platformio.ini`. В `examples/companion_radio/` за радио отвечает `MyMesh.cpp`, за навигацию и экраны «Затмения» - `ui-new/PagerModes.h`, `ui-new/UITask.cpp` и `ui-new/CyberUI.h`.
+Ylgr v9.0.3, окружение `heltec_v4_companion_radio_ble` в `variants/heltec_v4/platformio.ini`. В `examples/companion_radio/` за радио отвечает `MyMesh.cpp`, за навигацию и экраны «Затмения» - `ui-new/PagerModes.h`, `ui-new/UITask.cpp` и `ui-new/CyberUI.h`.
+
+В v9.0.3 после запуска строка `YLGR_READY` повторяется каждые 30 с, пока доступен USB и в буфере есть место. Для позднего чтения достаточно дождаться нового отчёта. В v9.0.2 обе попытки вывода приходятся на первую минуту. Поле `ble` показывает, включён ли Bluetooth. Соединение с телефоном подтверждает надпись «СВЯЗЬ» на экране.
 
 ### Управление и экраны
 
