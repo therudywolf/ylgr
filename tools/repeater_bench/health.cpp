@@ -26,7 +26,7 @@ struct HealthRunner : WebPanelCommandRunner {
     if (strcmp(command, "get lna.state") == 0) value = lna;
     snprintf(result, capacity, "%s", value);
   }
-  size_t render(const char* version = "Ylgr v7.3.7 by RudyWolf", size_t capacity = WebHealth::kJsonSize) {
+  size_t render(const char* version = "Ylgr v7.3.8 by RudyWolf", size_t capacity = WebHealth::kJsonSize) {
     return WebHealth::formatJson(*this, version, reply, out, capacity);
   }
 };
@@ -56,7 +56,7 @@ struct Panel {
 
 TEST(health_schema_and_queries) {
   HealthRunner runner;
-  const std::string expected = std::string(R"({"fw":"Ylgr v7.3.7 by RudyWolf","core":)") + runner.core
+  const std::string expected = std::string(R"({"fw":"Ylgr v7.3.8 by RudyWolf","core":)") + runner.core
       + R"(,"radio":)" + runner.radio + R"(,"packets":)" + runner.packets
       + R"(,"wifi":"connected","wifi_rssi":-62,"lna":"bypass"})";
   CHECK(runner.render() == expected.size());

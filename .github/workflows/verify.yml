@@ -54,6 +54,9 @@ jobs:
       - name: Pager storage recovery and interrupted writes
         run: python3 -IB tools/release_check/pager_storage.py
 
+      - name: Hub storage migration, recovery and access control
+        run: python3 -IB tools/release_check/hub_storage.py
+
       - name: First boot, persistence, error handling and an in-memory TLS connection
         run: python3 -IB tools/release_check/device_tls.py
 

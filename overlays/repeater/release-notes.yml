@@ -1,4 +1,6 @@
-# Ylgr v7.3.7 (heltec_v4_repeater_mqtt) is maintained separately from the tracks below.
+# Ylgr v7.3.8 (heltec_v4_repeater_mqtt) is maintained separately from the tracks below.
+# Mount SPIFFS without formatting. Validate and mirror committed hub records.
+# Keep an independent backup before migrating. See meshcoretel-docs/releases.md.
 # The device generates and stores its HTTPS key and certificate in NVS.
 # Set the initial admin password and verify the certificate fingerprint over USB.
 schema_version: 1

@@ -96,7 +96,9 @@ MQTTUplink::MQTTUplink(mesh::RTCClock& rtc, mesh::LocalIdentity& identity)
       _node_name(nullptr), _network(nullptr)
        {
   memset(_device_id, 0, sizeof(_device_id));
+#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
   MQTTPrefsStore::setDefaults(_prefs);
+#endif
   for (size_t i = 0; i < 3; ++i) {
     _brokers[i].spec = &kBrokerSpecs[i];
   }
@@ -107,8 +109,19 @@ const char* MQTTUplink::getClientVersion() const {
   return CLIENT_VERSION;
 }
 
-bool MQTTUplink::savePrefs() {
+template <typename Edit>
+bool MQTTUplink::editPrefs(Edit edit) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady()) return false;
+  MQTTPrefs next = _prefs;
+  edit(next);
+  if (!MQTTPrefsStore::save(_fs, next)) return false;
+  _prefs = next;
+  return true;
+#else
+  edit(_prefs);
   return MQTTPrefsStore::save(_fs, _prefs);
+#endif
 }
 
 bool MQTTUplink::hasEnabledBroker() const {
@@ -614,8 +627,20 @@ void MQTTUplink::ensureBroker(BrokerState& broker, bool allow_new_connect) {
 
 void MQTTUplink::begin(FILESYSTEM* fs) {
   _fs = fs;
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  // A failed reload leaves the last good bytes in RAM, so magic alone is
+  // insufficient to tell whether this read succeeded.
+  _retryPrefs = !MQTTPrefsStore::load(_fs, _prefs);
+  if (_retryPrefs && _running) {
+    for (BrokerState& broker : _brokers) {
+      broker.session.reset();
+      destroyBroker(broker);
+    }
+  }
+#else
   MQTTPrefsStore::load(_fs, _prefs);
   _retryPrefs = !MQTTPrefsStore::ready(_prefs);
+#endif
   if (_retryPrefs) {
     _running = false;
     _lastPrefsRead = millis();
@@ -624,7 +649,9 @@ void MQTTUplink::begin(FILESYSTEM* fs) {
   uint8_t normalized_mask = normalizeEnabledMask(_prefs.enabled_mask & 0x07);
   if (normalized_mask != _prefs.enabled_mask) {
     _prefs.enabled_mask = normalized_mask;
-    savePrefs();
+#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
+    MQTTPrefsStore::save(_fs, _prefs);
+#endif
   }
   refreshIdentityStrings();
   _running = true;
@@ -718,6 +745,12 @@ void MQTTUplink::publishPacket(const mesh::Packet& packet, bool is_tx, int rssi,
 }
 
 void MQTTUplink::formatStatusReply(char* reply, size_t reply_size) const {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady()) {
+    snprintf(reply, reply_size, "Err - MQTT settings unreadable");
+    return;
+  }
+#endif
   auto broker_state = [this](uint8_t bit) -> const char* {
     if ((_prefs.enabled_mask & bit) == 0) {
       return "off";
@@ -762,9 +795,13 @@ bool MQTTUplink::setEndpointEnabled(uint8_t bit, bool enabled) {
   } else {
     next_mask &= ~bit;
   }
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  return editPrefs([next_mask](MQTTPrefs& prefs) { prefs.enabled_mask = next_mask; });
+#else
   _prefs.enabled_mask = next_mask;
-  savePrefs();
+  MQTTPrefsStore::save(_fs, _prefs);
   return true;
+#endif
 }
 
 bool MQTTUplink::isEndpointEnabled(uint8_t bit) const {
@@ -772,21 +809,21 @@ bool MQTTUplink::isEndpointEnabled(uint8_t bit) const {
 }
 
 bool MQTTUplink::setPacketsEnabled(bool enabled) {
-  _prefs.packets_enabled = enabled ? 1 : 0;
-  return savePrefs();
+  return editPrefs([enabled](MQTTPrefs& prefs) { prefs.packets_enabled = enabled ? 1 : 0; });
 }
 
 bool MQTTUplink::setRawEnabled(bool enabled) {
-  _prefs.raw_enabled = enabled ? 1 : 0;
-  return savePrefs();
+  return editPrefs([enabled](MQTTPrefs& prefs) { prefs.raw_enabled = enabled ? 1 : 0; });
 }
 
 bool MQTTUplink::setStatusEnabled(bool enabled) {
-  _prefs.status_enabled = enabled ? 1 : 0;
-  return savePrefs();
+  return editPrefs([enabled](MQTTPrefs& prefs) { prefs.status_enabled = enabled ? 1 : 0; });
 }
 
 bool MQTTUplink::setTxEnabled(bool enabled) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady()) return false;
+#endif
   return MQTTPrefsStore::setTx(_fs, _prefs, enabled);
 }
 
@@ -801,14 +838,14 @@ bool MQTTUplink::setIata(const char* iata) {
   for (size_t i = 0; cleaned[i] != 0; ++i) {
     cleaned[i] = toupper(static_cast<unsigned char>(cleaned[i]));
   }
-  if (strcmp(cleaned, MQTT_UNSET_IATA) == 0) {
-    StrHelper::strncpy(_prefs.iata, MQTT_UNSET_IATA, sizeof(_prefs.iata));
-    refreshIdentityStrings();
-    return savePrefs();
-  }
-  StrHelper::strncpy(_prefs.iata, cleaned, sizeof(_prefs.iata));
+  const bool saved = editPrefs([&cleaned](MQTTPrefs& prefs) {
+    StrHelper::strncpy(prefs.iata, cleaned, sizeof(prefs.iata));
+  });
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!saved) return false;
+#endif
   refreshIdentityStrings();
-  return savePrefs();
+  return saved;
 }
 
 bool MQTTUplink::setOwnerPublicKey(const char* owner_public_key) {
@@ -817,8 +854,7 @@ bool MQTTUplink::setOwnerPublicKey(const char* owner_public_key) {
   }
 
   if (owner_public_key[0] == 0) {
-    _prefs.owner_public_key[0] = 0;
-    return savePrefs();
+    return editPrefs([](MQTTPrefs& prefs) { memset(prefs.owner_public_key, 0, sizeof(prefs.owner_public_key)); });
   }
 
   if (strlen(owner_public_key) != 64) {
@@ -829,18 +865,22 @@ bool MQTTUplink::setOwnerPublicKey(const char* owner_public_key) {
     if (!isxdigit(static_cast<unsigned char>(owner_public_key[i]))) {
       return false;
     }
-    _prefs.owner_public_key[i] = toupper(static_cast<unsigned char>(owner_public_key[i]));
   }
-  _prefs.owner_public_key[64] = 0;
-  return savePrefs();
+  return editPrefs([owner_public_key](MQTTPrefs& prefs) {
+    for (size_t i = 0; i < 64; ++i) {
+      prefs.owner_public_key[i] = toupper(static_cast<unsigned char>(owner_public_key[i]));
+    }
+    prefs.owner_public_key[64] = 0;
+  });
 }
 
 bool MQTTUplink::setOwnerEmail(const char* owner_email) {
   if (owner_email == nullptr) {
     return false;
   }
-  StrHelper::strncpy(_prefs.owner_email, owner_email, sizeof(_prefs.owner_email));
-  return savePrefs();
+  return editPrefs([owner_email](MQTTPrefs& prefs) {
+    StrHelper::strncpy(prefs.owner_email, owner_email, sizeof(prefs.owner_email));
+  });
 }
 
 bool MQTTUplink::isAnyBrokerConnected() const {
@@ -885,7 +925,6 @@ MQTTUplink::MQTTUplink(mesh::RTCClock&, mesh::LocalIdentity&)
   MQTTPrefsStore::setDefaults(_prefs);
 }
 
-bool MQTTUplink::savePrefs() { return false; }
 void MQTTUplink::begin(FILESYSTEM*) {}
 void MQTTUplink::end() {}
 void MQTTUplink::loop(const MQTTStatusSnapshot&) {}

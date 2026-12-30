@@ -2,13 +2,13 @@
 
 [English](README.md) · **Русский**
 
-[Пейджер v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Репитер v7.3.7 · прошивка](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.7)
+[Пейджер v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Репитер v7.3.8 · прошивка](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.8)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. На пейджере v9.0.2 с Heltec V4.2 доступны режимы ЭКО, НОРМАЛ и ТУРБО. В [выпуске v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 и новее пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. Репитер v7.3.7 создаёт собственный ключ и сертификат HTTPS на плате. Перед входом в панель пройдите [первую настройку по USB](docs/HUB-SETUP.md#первый-запуск). Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
+Прошивки [MeshCore](https://github.com/meshcore-dev/MeshCore) для двух плат Heltec V4. На пейджере v9.0.2 с Heltec V4.2 доступны режимы ЭКО, НОРМАЛ и ТУРБО. В [выпуске v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) исправлен автосон BLE. В паре с репитером v7.3.5 и новее пейджер отличает запоздалый ответ LOGIN от ответа на текущий запрос. Репитер v7.3.8 [защищает данные SPIFFS](docs/HUB-STORAGE.md#восстановление-на-heltec-v43) без автоформатирования. Каждая плата создаёт собственный ключ и сертификат HTTPS. Перед входом в панель пройдите [первую настройку по USB](docs/HUB-SETUP.md#первый-запуск). Обе роли поддерживают [профиль MOW](docs/MESHCORETEL.md), который настраивается отдельно на каждом устройстве.
 
 *Ylgr* по-древнескандинавски «волчица». Раньше проект назывался MeshWolf.
 

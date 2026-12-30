@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the local overlays or the working pager against the hub overlay."""
+"""Exercise either firmware from its local overlay or working tree."""
 import argparse
 from pathlib import Path
 import re
@@ -14,6 +14,7 @@ OVERLAYS = ROOT / "overlays"
 PAGER = OVERLAYS / "pager/examples/companion_radio"
 WORKING_PAGER = ROOT / "MeshCore/examples/companion_radio"
 HUB = OVERLAYS / "repeater/examples/simple_repeater"
+WORKING_HUB = ROOT / "MeshCoreTel-firmware/examples/simple_repeater"
 
 
 def section(path, first, after):
@@ -40,8 +41,8 @@ def definitions(path, names):
     return result
 
 
-def sources(pager_dir=PAGER):
-    hub = HUB / "MyMesh.cpp"
+def sources(pager_dir=PAGER, hub_dir=HUB):
+    hub = hub_dir / "MyMesh.cpp"
     pager = pager_dir / "MyMesh.cpp"
     header = pager_dir / "MyMesh.h"
     base = pager_dir.parents[1] / "src/helpers/BaseChatMesh.cpp"
@@ -53,7 +54,7 @@ def sources(pager_dir=PAGER):
         # The unchanged Ylgr* headers include MeshCore.h for two constants.
         "MeshCore.h": "#pragma once\n#define PUB_KEY_SIZE 32\n#define CIPHER_BLOCK_SIZE 16\n",
         "hub.inc": definitions(hub, "REQ_TYPE_GET_STATUS RESP_SERVER_LOGIN_OK FIRMWARE_VER_LEVEL")
-        + section(HUB / "MyMesh.h", "struct RepeaterStats {", "struct WebSensorSnapshot {"),
+        + section(hub_dir / "MyMesh.h", "struct RepeaterStats {", "struct WebSensorSnapshot {"),
         "status.inc": section(hub, "int MyMesh::handleRequest(",
                               "  if (payload[0] == REQ_TYPE_GET_TELEMETRY_DATA)") + "return 0;\n}\n",
         "login.inc": section(hub, "  uint32_t now = getRTCClock()->getCurrentTimeUnique();\n  memcpy(reply_data,",
@@ -91,14 +92,14 @@ def sources(pager_dir=PAGER):
     }
 
 
-def run(pager_dir=PAGER):
-    parts = sources(pager_dir)
-    print(f"Pager {pager_dir.relative_to(ROOT).as_posix()}, hub overlay", flush=True)
+def run(pager_dir=PAGER, hub_dir=HUB):
+    parts = sources(pager_dir, hub_dir)
+    print(f"Pager {pager_dir.relative_to(ROOT).as_posix()}, hub {hub_dir.relative_to(ROOT).as_posix()}", flush=True)
     with tempfile.TemporaryDirectory(prefix="ylgr-flow-") as temp:
         for name, body in parts.items():
             (Path(temp) / name).write_text(body, encoding="utf-8")
         binary = Path(temp) / "pair_flow"
-        subprocess.run(["g++", "-std=c++17", "-Wall", "-Werror", "-no-pie",
+        subprocess.run(["g++", "-std=c++17", "-Wall", "-Werror", "-no-pie", "-DYLGR_HUB_STORAGE=1",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-I", temp, "-I", pager_dir, HERE / "pair_flow.cpp", "-o", binary],
                        check=True, timeout=60)
@@ -109,8 +110,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--working-pager", action="store_true",
                         help="read the pager from MeshCore/")
+    parser.add_argument("--working-hub", action="store_true",
+                        help="read the hub from MeshCoreTel-firmware/")
     args = parser.parse_args()
-    run(WORKING_PAGER if args.working_pager else PAGER)
+    run(WORKING_PAGER if args.working_pager else PAGER, WORKING_HUB if args.working_hub else HUB)
 
 
 if __name__ == "__main__":

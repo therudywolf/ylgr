@@ -1,4 +1,9 @@
 #include "MyMesh.h"
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  #include <helpers/HubStorage.h>
+  #include <memory>
+  #include <new>
+#endif
 #include <algorithm>
 #if defined(ESP32)
   #include <esp_task_wdt.h>
@@ -452,7 +457,15 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
       return 0;
     }
 
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+    // An insertion can evict a persistent role. Do not expose a partially
+    // updated access list, even if a credential check succeeds.
+    std::unique_ptr<ClientACL> next(new (std::nothrow) ClientACL(acl));
+    if (!next) return 0;
+    client = next->putClient(sender, 0);
+#else
     client = acl.putClient(sender, 0);  // add to contacts (if not already known)
+#endif
     if (client == NULL) return 0;
     if (sender_timestamp <= client->last_timestamp) {
       MESH_DEBUG_PRINTLN("Possible login replay attack!");
@@ -466,9 +479,17 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
     client->permissions |= perms;
     memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
 
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+    const auto previous = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
+    if ((!previous || previous->permissions != client->permissions) && !next->save(_fs)) return 0;
+    acl = *next;
+    client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
+    if (!client) return 0;
+#else
     if (perms != PERM_ACL_GUEST) {   // keep number of FS writes to a minimum
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
     }
+#endif
   }
 
   if (is_flood) {
@@ -1143,6 +1164,14 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
 
       // 5-byte datagram header + 3-byte reflected CLI prefix + 160-byte reply text + NUL
       uint8_t temp[169];
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+      // setperm can compact the table. The reply must still address the sender.
+      ClientInfo origin = *client;
+      client = &origin;
+      uint8_t originSecret[PUB_KEY_SIZE];
+      memcpy(originSecret, secret, sizeof(originSecret));
+      secret = originSecret;
+#endif
       char *command = (char *)&data[5];
       char *reply = (char *)&temp[5];
       if (is_retry) {
@@ -1379,12 +1408,21 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
   _archive = archive;
   last_millis = millis();
   // load persisted prefs
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!HubStorage::fresh() && !_cli.loadPrefs(_fs)) HubStorage::hold("PREFS");
+#else
   _cli.loadPrefs(_fs);
+#endif
 #if defined(ESP32) && defined(YLGR_HUB_PROFILE) && YLGR_HUB_PROFILE
   // Ylgr one-shot tuning for a Heltec V4.3 hub (KCT8103L PA), opt-in with -D YLGR_HUB_PROFILE=1. It runs once, on the
   // first boot after flashing (marker file /wolf_rep_v4), and raises the SX1262 drive to 21 dBm: about 28 dBm at the PA
   // output, well above the upstream default. Check what your local rules allow before you enable it.
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  // A missing marker on an existing device must never reapply board tuning.
+  if (HubStorage::fresh()) {
+#else
   if (_fs != nullptr && !_fs->exists("/wolf_rep_v4")) {
+#endif
     _prefs.rx_delay_base = 0.0f;
     _prefs.tx_delay_factor = 0.5f;
     _prefs.direct_tx_delay_factor = 0.25f;
@@ -1403,17 +1441,29 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
     if (_prefs.flood_max_unscoped > 16) {
       _prefs.flood_max_unscoped = 16;
     }
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+    const uint8_t mark = '4';
+    if (!HubStorage::save(*_fs, HubStorage::Record::Profile, &mark, 1)) HubStorage::hold("PROFILE");
+#else
     _cli.savePrefs(_fs);
     File mf = _fs->open("/wolf_rep_v4", "w", true);
     if (mf) {
       mf.print("4");
       mf.close();
     }
+#endif
   }
 #endif
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (HubStorage::fresh() && !_cli.initializePrefs(_fs)) HubStorage::hold("INIT_PREFS");
+  if (!acl.load(_fs, self_id)) HubStorage::hold("ACL");
+  if (!region_map.load(_fs)) HubStorage::hold("REGIONS");
+  HubStorage::finish(*_fs);
+#else
   acl.load(_fs, self_id);
   // TODO: key_store.begin();
   region_map.load(_fs);
+#endif
 
   // establish default-scope
   {
@@ -1444,7 +1494,7 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
   uint8_t legacy_wifi_powersave = 0;
   const char* legacy_wifi_ssid = nullptr;
   const char* legacy_wifi_pwd = nullptr;
-#ifdef WITH_MQTT_UPLINK
+#if defined(WITH_MQTT_UPLINK) && (!defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE)
   MQTTPrefs legacy_mqtt_prefs{};
   MQTTPrefsStore::setDefaults(legacy_mqtt_prefs);
   MQTTPrefsStore::load(_fs, legacy_mqtt_prefs);
@@ -1453,12 +1503,18 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
   legacy_wifi_pwd = legacy_mqtt_prefs.legacy_wifi_pwd;
 #endif
   network.begin(_fs, legacy_wifi_powersave, legacy_wifi_ssid, legacy_wifi_pwd);
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!network.prefsReady()) HubStorage::hold("WIFI");
+#endif
 #endif
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
   board.setInhibitSleep(true);
   web.setCommandRunner(this);
   web.setNetworkStateProvider(&network);
   web.begin(_fs);
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!web.prefsReady()) HubStorage::hold("WEB");
+#endif
   _stats_history.begin(web.isWebStatsEnabled(), _archive);
   if (web.isWebStatsEnabled() && !_stats_history.isLiveOnly() && _archive != nullptr && _archive->isMounted()) {
     restoreArchiveNeighbours();
@@ -1480,6 +1536,9 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
   mqtt.setNetworkStateProvider(&network);
 #endif
   mqtt.begin(_fs);
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!mqtt.prefsReady()) HubStorage::hold("MQTT");
+#endif
 #endif
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
@@ -1542,7 +1601,9 @@ void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, 
 }
 
 bool MyMesh::formatFileSystem() {
-#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  return false;
+#elif defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   return InternalFS.format();
 #elif defined(RP2040_PLATFORM)
   return LittleFS.format();
@@ -2196,6 +2257,9 @@ bool MyMesh::appendJsonNeighbours(char* reply, size_t reply_size, size_t& offset
 }
 
 void MyMesh::saveIdentity(const mesh::LocalIdentity &new_id) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  (void)new_id;
+#else
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   IdentityStore store(*_fs, "");
 #elif defined(ESP32)
@@ -2206,6 +2270,7 @@ void MyMesh::saveIdentity(const mesh::LocalIdentity &new_id) {
 #error "need to define saveIdentity()"
 #endif
   store.save("_main", new_id);
+#endif
 }
 
 void MyMesh::clearStats() {
@@ -2281,11 +2346,21 @@ void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *rep
       *sp++ = 0;   // replace space with null terminator
 
       uint8_t pubkey[PUB_KEY_SIZE];
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+      int hex_len = sp - hex - 1;
+      if (hex_len > 0 && hex_len <= PUB_KEY_SIZE * 2 && !(hex_len & 1) &&
+          mesh::Utils::fromHex(pubkey, hex_len / 2, hex)) {
+        uint8_t perms;
+        if (ClientACL::parsePermissions(sp, perms) &&
+            acl.applyPermissionsAndSave(self_id, pubkey, hex_len / 2, perms)) {
+          dirty_contacts_expiry = 0;
+#else
       int hex_len = min(sp - hex, PUB_KEY_SIZE*2);
       if (mesh::Utils::fromHex(pubkey, hex_len / 2, hex)) {
         uint8_t perms = atoi(sp);
         if (acl.applyPermissions(self_id, pubkey, hex_len / 2, perms)) {
           dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);   // trigger acl.save()
+#endif
           strcpy(reply, "OK");
         } else {
           strcpy(reply, "Err - invalid params");
@@ -2432,11 +2507,9 @@ void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *rep
 #endif
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
   } else if (memcmp(command, "set web ", 8) == 0) {
-    web.setWebEnabled(memcmp(&command[8], "on", 2) == 0);
-    strcpy(reply, "OK");
+    strcpy(reply, web.setWebEnabled(memcmp(&command[8], "on", 2) == 0) ? "OK" : "Err - settings not saved");
   } else if (memcmp(command, "set.web ", 8) == 0) {
-    web.setWebEnabled(memcmp(&command[8], "on", 2) == 0);
-    strcpy(reply, "OK");
+    strcpy(reply, web.setWebEnabled(memcmp(&command[8], "on", 2) == 0) ? "OK" : "Err - settings not saved");
   } else if (memcmp(command, "set web.stats ", 14) == 0 || memcmp(command, "set.web.stats ", 15) == 0) {
     const char* value = (memcmp(command, "set web.stats ", 14) == 0) ? &command[14] : &command[15];
     const bool enabled = memcmp(value, "on", 2) == 0;
@@ -2538,14 +2611,11 @@ void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *rep
       strcpy(reply, "Err - bad mqtt.email");
     }
   } else if (memcmp(command, "set mqtt.packets ", 17) == 0) {
-    mqtt.setPacketsEnabled(memcmp(&command[17], "on", 2) == 0);
-    strcpy(reply, "OK");
+    strcpy(reply, mqtt.setPacketsEnabled(memcmp(&command[17], "on", 2) == 0) ? "OK" : "Err - settings not saved");
   } else if (memcmp(command, "set mqtt.raw ", 13) == 0) {
-    mqtt.setRawEnabled(memcmp(&command[13], "on", 2) == 0);
-    strcpy(reply, "OK");
+    strcpy(reply, mqtt.setRawEnabled(memcmp(&command[13], "on", 2) == 0) ? "OK" : "Err - settings not saved");
   } else if (memcmp(command, "set mqtt.status ", 16) == 0) {
-    mqtt.setStatusEnabled(memcmp(&command[16], "on", 2) == 0);
-    strcpy(reply, "OK");
+    strcpy(reply, mqtt.setStatusEnabled(memcmp(&command[16], "on", 2) == 0) ? "OK" : "Err - settings not saved");
   } else if (memcmp(command, "set mqtt.meshcoretel ", 21) == 0) {
     if (mqtt.setEndpointEnabled(0x01, memcmp(&command[21], "on", 2) == 0)) {
       strcpy(reply, "OK");

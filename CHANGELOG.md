@@ -4,6 +4,14 @@ All notable changes to Ylgr are documented in this file. The pager and the hub h
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Hub v7.3.8 — 2026-12-31
+
+- The Heltec V4.3 repeater mounts SPIFFS without formatting. A damaged or ambiguous installation stops with a USB diagnostic. Creating a new mesh identity on a mounted empty volume requires a button gesture.
+- Validate the node identity, common settings, Wi-Fi, MQTT, web settings, access list and regions before migration. Keep a verified second copy of each committed record. Resume interrupted saves from a verified journal and block changes to a record running from one copy.
+- Validate complete access lists and persist role changes before confirming them. Reject malformed permission values. Disable filesystem erase and raw identity import/export on this target.
+- Add host checks for migration, power loss, malformed records, permission rollback and service settings. See [storage recovery](docs/HUB-STORAGE.md) for the limits and handover procedure.
+- The neutral application contains no board-specific profile or embedded HTTPS private key. Keep a separate backup before upgrading. This release has been tested on the host only.
+
 ## Pager v9.0.4 — 2026-12-30 (unreleased)
 
 ### Changed

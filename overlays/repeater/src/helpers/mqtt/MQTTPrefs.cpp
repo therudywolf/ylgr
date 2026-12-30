@@ -6,9 +6,15 @@
 #include <helpers/TxtDataHelpers.h>
 #include <string.h>
 
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+#include <helpers/HubStorage.h>
+static_assert(sizeof(MQTTPrefs) == 288, "unexpected MQTT settings layout");
+#endif
+
 namespace {
 constexpr uint32_t kFixedStatusIntervalMs = 300000;
 constexpr uint32_t kMagic = 0x4D515454;
+#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
 constexpr const char* kFilename = "/mqtt_prefs";
 constexpr const char* kTemp = "/mqtt_prefs.tmp";
 constexpr const char* kBackup = "/mqtt_prefs.bak";
@@ -35,6 +41,7 @@ ReadResult readPrefs(FILESYSTEM* fs, const char* path, MQTTPrefs& data, bool exa
   }
   return ReadResult::Valid;
 }
+#endif
 }
 
 void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
@@ -63,6 +70,14 @@ void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
 }
 
 bool MQTTPrefsStore::load(FILESYSTEM* fs, MQTTPrefs& prefs) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  MQTTPrefs persisted{};
+  size_t size = 0;
+  if (!fs || !HubStorage::read(*fs, HubStorage::Record::Mqtt, reinterpret_cast<uint8_t*>(&persisted),
+                               sizeof(persisted), size) || size != sizeof(persisted) || persisted.magic != kMagic) {
+    return false;
+  }
+#else
   setDefaults(prefs);
   // An unreadable file is not a new installation. Mark the in-memory
   // defaults unusable until the next successful read.
@@ -88,6 +103,7 @@ bool MQTTPrefsStore::load(FILESYSTEM* fs, MQTTPrefs& prefs) {
       fs->rename(kBackup, kFilename);
     }
   }
+#endif
   prefs = persisted;
   if (prefs.legacy_wifi_powersave > 2) {
     prefs.legacy_wifi_powersave = 0;
@@ -117,6 +133,9 @@ bool MQTTPrefsStore::setTx(FILESYSTEM* fs, MQTTPrefs& prefs, bool enabled) {
 
 bool MQTTPrefsStore::save(FILESYSTEM* fs, const MQTTPrefs& prefs) {
   if (fs == nullptr || prefs.magic != kMagic) return false;
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  return HubStorage::save(*fs, HubStorage::Record::Mqtt, reinterpret_cast<const uint8_t*>(&prefs), sizeof(prefs));
+#else
   MQTTPrefs check{};
   // A previous restore or cleanup may have failed. Never discard the only good copy.
   if (fs->exists(kBackup) && fs->exists(kFilename)) {
@@ -153,6 +172,7 @@ bool MQTTPrefsStore::save(FILESYSTEM* fs, const MQTTPrefs& prefs) {
   }
   if (fs->exists(kBackup)) fs->remove(kBackup);
   return true;
+#endif
 }
 
 #endif

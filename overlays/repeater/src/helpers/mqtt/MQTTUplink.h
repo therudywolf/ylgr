@@ -52,7 +52,11 @@ public:
   bool isRawEnabled() const { return _prefs.raw_enabled != 0; }
   bool setStatusEnabled(bool enabled);
   bool isStatusEnabled() const { return _prefs.status_enabled != 0; }
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  bool prefsReady() const { return _running && MQTTPrefsStore::ready(_prefs); }
+#else
   bool prefsReady() const { return MQTTPrefsStore::ready(_prefs); }
+#endif
   bool setTxEnabled(bool enabled);
   bool isTxEnabled() const { return _prefs.tx_enabled != 0; }
   bool setIata(const char* iata);
@@ -91,14 +95,14 @@ private:
     char* token;
     char client_id[48];
     char status_topic[128];
-    char offline_payload[512];
+    char offline_payload[544];
   };
 #endif
 
   FILESYSTEM* _fs;
   mesh::RTCClock* _rtc;
   mesh::LocalIdentity* _identity;
-  MQTTPrefs _prefs;
+  MQTTPrefs _prefs{};
   bool _running;
   bool _retryPrefs = false;
   uint32_t _lastPrefsRead = 0;
@@ -140,7 +144,7 @@ private:
   static void formatIsoTimestamp(time_t ts, char* dst, size_t dst_size);
 #endif
 
-  bool savePrefs();
+  template <typename Edit> bool editPrefs(Edit edit);
 };
 
 #endif

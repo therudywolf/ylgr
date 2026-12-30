@@ -21,6 +21,9 @@ public:
              const char* legacy_wifi_pwd = nullptr);
   void end();
   void loop(bool network_required);
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  bool prefsReady() const { return _fs != nullptr; }
+#endif
 
   bool setWifiSSID(const char* ssid);
   bool setWifiPassword(const char* pwd);
@@ -44,7 +47,7 @@ private:
   void ensureWifi(bool network_required);
   void updateTimeSync();
 #endif
-  bool savePrefs();
+  bool saveWifiCredentials(const NetworkPrefs& next);
 
   FILESYSTEM* _fs;
   NetworkPrefs _prefs;

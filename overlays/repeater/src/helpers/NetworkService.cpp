@@ -161,21 +161,36 @@ const char* getWifiQualityLabel(int rssi_dbm) {
 NetworkService::NetworkService()
     : _fs(nullptr), _prefs{}, _wifi_started(false), _sntp_started(false), _have_time_sync(false),
       _events_registered(false), _manual_tx_qdBm(0), _last_time_sync(0) {
+#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
   NetworkPrefsStore::setDefaults(_prefs);
+#endif
 }
 
 void NetworkService::begin(FILESYSTEM* fs,
                            uint8_t legacy_wifi_powersave,
                            const char* legacy_wifi_ssid,
                            const char* legacy_wifi_pwd) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!NetworkPrefsStore::load(fs, _prefs, legacy_wifi_powersave, legacy_wifi_ssid, legacy_wifi_pwd)) {
+    _fs = nullptr;
+    if (_wifi_started) end();
+    return;
+  }
+  _fs = fs;
+  // Apply the mains-powered policy in RAM without a write on every boot.
+  _prefs.wifi_powersave = 0;
+#else
   _fs = fs;
   NetworkPrefsStore::load(_fs, _prefs, legacy_wifi_powersave, legacy_wifi_ssid, legacy_wifi_pwd);
 #if defined(ESP_PLATFORM)
   // Stationary repeater runs on mains power: force power-save OFF if previously set to modem-sleep (causes DTIM drops!)
   if (_prefs.wifi_powersave != 0) {
     _prefs.wifi_powersave = 0;
-    savePrefs();
+    NetworkPrefsStore::save(_fs, _prefs);
   }
+#endif
+#endif
+#if defined(ESP_PLATFORM)
   if (!_events_registered) {
     WiFi.onEvent(onWifiArduinoEvent);
     _events_registered = true;
@@ -207,6 +222,9 @@ void NetworkService::end() {
 
 void NetworkService::loop(bool network_required) {
 #if defined(ESP_PLATFORM)
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady()) return;
+#endif
   ensureWifi(network_required);
   updateTimeSync();
 #else
@@ -214,28 +232,46 @@ void NetworkService::loop(bool network_required) {
 #endif
 }
 
-bool NetworkService::savePrefs() {
-  return NetworkPrefsStore::save(_fs, _prefs);
+bool NetworkService::saveWifiCredentials(const NetworkPrefs& next) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady() || !NetworkPrefsStore::save(_fs, next)) return false;
+  _prefs = next;
+  reconnectWifi();
+  return true;
+#else
+  _prefs = next;
+  bool ok = NetworkPrefsStore::save(_fs, _prefs);
+  reconnectWifi();
+  return ok;
+#endif
 }
 
 bool NetworkService::setWifiSSID(const char* ssid) {
   if (ssid == nullptr) {
     return false;
   }
-  StrHelper::strncpy(_prefs.wifi_ssid, ssid, sizeof(_prefs.wifi_ssid));
-  bool ok = savePrefs();
-  reconnectWifi();
-  return ok;
+  NetworkPrefs next = _prefs;
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (strlen(ssid) >= sizeof(next.wifi_ssid)) return false;
+  StrHelper::strzcpy(next.wifi_ssid, ssid, sizeof(next.wifi_ssid));
+#else
+  StrHelper::strncpy(next.wifi_ssid, ssid, sizeof(next.wifi_ssid));
+#endif
+  return saveWifiCredentials(next);
 }
 
 bool NetworkService::setWifiPassword(const char* pwd) {
   if (pwd == nullptr) {
     return false;
   }
-  StrHelper::strncpy(_prefs.wifi_pwd, pwd, sizeof(_prefs.wifi_pwd));
-  bool ok = savePrefs();
-  reconnectWifi();
-  return ok;
+  NetworkPrefs next = _prefs;
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (strlen(pwd) >= sizeof(next.wifi_pwd)) return false;
+  StrHelper::strzcpy(next.wifi_pwd, pwd, sizeof(next.wifi_pwd));
+#else
+  StrHelper::strncpy(next.wifi_pwd, pwd, sizeof(next.wifi_pwd));
+#endif
+  return saveWifiCredentials(next);
 }
 
 bool NetworkService::setWifiPowerSave(const char* mode) {
@@ -248,17 +284,21 @@ bool NetworkService::setWifiPowerSave(const char* mode) {
   if (strcmp(mode, "none") != 0) {
     return false;
   }
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  return prefsReady();  // begin() already enforces this policy.
+#else
   if (_prefs.wifi_powersave == 0) {
     return true;
   }
   _prefs.wifi_powersave = 0;
-  bool ok = savePrefs();
+  bool ok = NetworkPrefsStore::save(_fs, _prefs);
 #if defined(ESP_PLATFORM)
   if (_wifi_started) {
     esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
   }
 #endif
   return ok;
+#endif
 }
 
 const char* NetworkService::getWifiPowerSave() const {

@@ -8,12 +8,19 @@
 #endif
 
 WebService::WebService() : _fs(nullptr), _prefs{}, _runner(nullptr), _network(nullptr), _suspended_for_ota(false) {
+#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
   WebPrefsStore::setDefaults(_prefs);
+#endif
 }
 
 void WebService::begin(FILESYSTEM* fs) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  _fs = WebPrefsStore::load(fs, _prefs) ? fs : nullptr;
+  if (!prefsReady()) end();
+#else
   _fs = fs;
   WebPrefsStore::load(_fs, _prefs);
+#endif
 }
 
 void WebService::end() {
@@ -39,6 +46,9 @@ void WebService::prepareForOTAStart() {
 
 void WebService::loop() {
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady()) return;
+#endif
   ensureWebServer();
   if (_panel.isRunning() && _panel.shouldAutoLock(millis())) {
     _panel.lockSession();
@@ -51,21 +61,34 @@ void WebService::setCommandRunner(WebPanelCommandRunner* runner) {
   _panel.setCommandRunner(runner);
 }
 
-bool WebService::savePrefs() {
+bool WebService::savePrefs(const WebPrefs& next) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady() || !WebPrefsStore::save(_fs, next)) return false;
+  _prefs = next;
+  return true;
+#else
+  _prefs = next;
   return WebPrefsStore::save(_fs, _prefs);
+#endif
 }
 
 bool WebService::setWebEnabled(bool enabled) {
-  _prefs.web_enabled = enabled ? 1 : 0;
+  WebPrefs next = _prefs;
+  next.web_enabled = enabled ? 1 : 0;
+  const bool ok = savePrefs(next);
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!ok) return false;
+#endif
   if (!enabled) {
     _suspended_for_ota = false;
   }
-  return savePrefs();
+  return ok;
 }
 
 bool WebService::setWebStatsEnabled(bool enabled) {
-  _prefs.web_stats_enabled = enabled ? 1 : 0;
-  return savePrefs();
+  WebPrefs next = _prefs;
+  next.web_stats_enabled = enabled ? 1 : 0;
+  return savePrefs(next);
 }
 
 #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
@@ -94,6 +117,12 @@ void WebService::formatFingerprintReply(char* reply, size_t reply_size) const {
 
 void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
 #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!prefsReady()) {
+    snprintf(reply, reply_size, "Err - web settings unreadable");
+    return;
+  }
+#endif
   if (_runner == nullptr || _prefs.web_enabled == 0) {
     snprintf(reply, reply_size, "> web:off");
     return;

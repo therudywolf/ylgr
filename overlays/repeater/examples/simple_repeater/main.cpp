@@ -8,6 +8,9 @@
 #include "MyMesh.h"
 #include <helpers/ArchiveStorage.h>
 #include <helpers/YlgrCommand.h>
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  #include <helpers/HubStorage.h>
+#endif
 #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
   #include <helpers/web/DeviceTls.h>
 #endif
@@ -78,6 +81,11 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
 
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (!HubStorage::mount(SPIFFS)) HubStorage::hold("SPIFFS");
+  FILESYSTEM* fs = &SPIFFS;
+  const bool firstSetup = HubStorage::prepare(*fs, the_mesh.self_id);
+#endif
 #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
   ylgr_tls::begin();  // sample hardware entropy before ADC or Wi-Fi initialization
 #endif
@@ -106,13 +114,23 @@ void setup() {
 
   fast_rng.begin(radio_driver.getRngSeed());
 
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  if (firstSetup) {
+    for (unsigned attempt = 0; attempt < 10; ++attempt) {
+      the_mesh.self_id = radio_new_identity();
+      if (the_mesh.self_id.pub_key[0] != 0 && the_mesh.self_id.pub_key[0] != 255) break;
+    }
+    if (the_mesh.self_id.pub_key[0] == 0 || the_mesh.self_id.pub_key[0] == 255 ||
+        !HubStorage::create(*fs, the_mesh.self_id)) HubStorage::hold("INIT");
+  }
+#else
   FILESYSTEM* fs;
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   InternalFS.begin();
   fs = &InternalFS;
   IdentityStore store(InternalFS, "");
 #elif defined(ESP32)
-  SPIFFS.begin(true);
+  if (!SPIFFS.begin(false)) halt();
   fs = &SPIFFS;
   IdentityStore store(SPIFFS, "/identity");
 #elif defined(RP2040_PLATFORM)
@@ -133,6 +151,7 @@ void setup() {
     store.save("_main", the_mesh.self_id);
   }
 
+#endif
   Serial.print("Repeater ID: ");
   mesh::Utils::printHex(Serial, the_mesh.self_id.pub_key, PUB_KEY_SIZE); Serial.println();
 #if defined(LORA_RF_KILL) && LORA_RF_KILL

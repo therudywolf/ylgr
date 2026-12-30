@@ -2,13 +2,13 @@
 
 **English** · [Русский](README.ru.md)
 
-[Pager v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Hub v7.3.7 · firmware](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.7)
+[Pager v9.0.2](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.2) · [Hub v7.3.8 · firmware](https://github.com/therudywolf/ylgr/releases/tag/hub-v7.3.8)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange)](LICENSE)
 [![verify](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml/badge.svg)](https://github.com/therudywolf/ylgr/actions/workflows/verify.yml)
 [![release](https://img.shields.io/github/v/release/therudywolf/ylgr)](https://github.com/therudywolf/ylgr/releases)
 
-[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.2 adds Eco, Normal and Turbo controls on Heltec V4.2. The previous [pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.7 creates a unique HTTPS key and certificate on the device. [Set up the hub over USB](docs/HUB-SETUP.md) before signing into the panel. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
+[MeshCore](https://github.com/meshcore-dev/MeshCore) firmware for two Heltec V4 boards. Pager v9.0.2 adds Eco, Normal and Turbo controls on Heltec V4.2. The previous [pager v9.0.1](https://github.com/therudywolf/ylgr/releases/tag/pager-v9.0.1) fixes BLE auto-sleep and pairs login replies with individual requests on hub v7.3.5 or later. Hub v7.3.8 [protects SPIFFS records](docs/HUB-STORAGE.md) without automatic formatting. Each device generates its own HTTPS key and certificate. [Set up the hub over USB](docs/HUB-SETUP.md) before signing into the panel. Configure the [MOW profile](docs/MESHCORETEL.md) separately on each node.
 
 *Ylgr* is Old Norse for "she-wolf". The project was called MeshWolf before.
 

@@ -134,9 +134,13 @@ class CommonCLI {
   char tmp[PRV_KEY_SIZE*2 + 4];
 
   mesh::RTCClock* getRTCClock() { return _rtc; }
-  void savePrefs();
+  bool savePrefs();
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  bool _prefsSaveFailed = false;
+#else
   void loadPrefsInt(FILESYSTEM* _fs, const char* filename);
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#endif
+#if (defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS) || (defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE)
   FILESYSTEM* _prefsFS = nullptr;
   bool persistDevicePrefs(NodePrefs& prefs);
   void changePassword(const char* value, bool guest, char* reply);
@@ -150,8 +154,14 @@ public:
   CommonCLI(mesh::MainBoard& board, mesh::RTCClock& rtc, SensorManager& sensors, RegionMap& region_map, ClientACL& acl, NodePrefs* prefs, CommonCLICallbacks* callbacks)
       : _board(&board), _rtc(&rtc), _sensors(&sensors), _region_map(&region_map), _acl(&acl), _prefs(prefs), _callbacks(callbacks) { }
 
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  bool initializePrefs(FILESYSTEM* fs);
+  bool loadPrefs(FILESYSTEM* fs);
+  bool savePrefs(FILESYSTEM* fs);
+#else
   void loadPrefs(FILESYSTEM* _fs);
   void savePrefs(FILESYSTEM* _fs);
+#endif
   void handleCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb = false);
   uint8_t buildAdvertData(uint8_t node_type, uint8_t* app_data);
 };

@@ -1,7 +1,11 @@
 #include <Arduino.h>
 #include "CommonCLI.h"
 #include "YlgrCommand.h"
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  #include <helpers/HubStorage.h>
+#endif
+#if (defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS) || (defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE)
+  #define YLGR_PROTECTED_PREFS
   #include "YlgrPrefs.h"
 #endif
 // heltec_v4_repeater_mqtt inherits the OLED variant even on the headless hub.
@@ -39,6 +43,33 @@ static bool isValidName(const char *n) {
   return true;
 }
 
+template <typename Source>
+static void readPrefsFields(Source& file, NodePrefs* _prefs);
+
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+bool CommonCLI::initializePrefs(FILESYSTEM* fs) {
+  // Only an explicitly verified empty volume can start with board defaults.
+  if (!fs || _prefsFS || !HubStorage::fresh()) return false;
+  _prefsFS = fs;
+  if (persistDevicePrefs(*_prefs)) return true;
+  _prefsFS = nullptr;
+  return false;
+}
+
+bool CommonCLI::loadPrefs(FILESYSTEM* fs) {
+  _prefsFS = nullptr;
+  YlgrPrefs::Image file;
+  if (!fs || !file.loadCommon([fs](uint8_t* out, size_t cap, size_t& n) {
+    return HubStorage::read(*fs, HubStorage::Record::Common, out, cap, n);
+  })) return false;
+  NodePrefs next = {};
+  readPrefsFields(file, &next);
+  if (file.available() != 0) return false;
+  *_prefs = next;
+  _prefsFS = fs;
+  return true;
+}
+#else
 void CommonCLI::loadPrefs(FILESYSTEM* fs) {
 #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
   // Defer both migration and interrupted-write cleanup to the next real save.
@@ -73,6 +104,16 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
 #endif
   if (file) {
 #endif
+    readPrefsFields(file, _prefs);
+#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
+    file.close();
+#endif
+  }
+}
+#endif
+
+template <typename Source>
+static void readPrefsFields(Source& file, NodePrefs* _prefs) {
     uint8_t pad[8];
 
     file.read((uint8_t *)&_prefs->airtime_factor, sizeof(_prefs->airtime_factor));    // 0
@@ -80,7 +121,7 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
     file.read(pad, 4);                                                                // 36
     file.read((uint8_t *)&_prefs->node_lat, sizeof(_prefs->node_lat));                // 40
     file.read((uint8_t *)&_prefs->node_lon, sizeof(_prefs->node_lon));                // 48
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#ifdef YLGR_PROTECTED_PREFS
     YlgrSetup::readField(file, _prefs->password);
 #else
     file.read((uint8_t *)&_prefs->password[0], sizeof(_prefs->password));             // 56
@@ -92,7 +133,7 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
     file.read(pad, 1);                                                                // 79 : 1 byte unused (was rx_boosted_gain in v1.14.1, moved to end for upgrade compat)
     file.read((uint8_t *)&_prefs->rx_delay_base, sizeof(_prefs->rx_delay_base));      // 80
     file.read((uint8_t *)&_prefs->tx_delay_factor, sizeof(_prefs->tx_delay_factor));  // 84
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#ifdef YLGR_PROTECTED_PREFS
     YlgrSetup::readField(file, _prefs->guest_password);
 #else
     file.read((uint8_t *)&_prefs->guest_password[0], sizeof(_prefs->guest_password)); // 88
@@ -151,7 +192,8 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
     }
     // next: 299
 
-    // sanitise bad pref values
+    // Hub records are validated in full before decoding, never clamped.
+#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
     _prefs->rx_delay_base = constrain(_prefs->rx_delay_base, 0, 20.0f);
     _prefs->tx_delay_factor = constrain(_prefs->tx_delay_factor, 0, 2.0f);
     _prefs->direct_tx_delay_factor = constrain(_prefs->direct_tx_delay_factor, 0, 2.0f);
@@ -188,11 +230,7 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
 
     _prefs->fan_mode = constrain(_prefs->fan_mode, 0, 2);
     _prefs->fan_timeout_secs = constrain(_prefs->fan_timeout_secs, 0, 600);
-
-#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
-    file.close();
 #endif
-  }
 }
 
 template <typename Sink>
@@ -256,12 +294,18 @@ static void writePrefsFields(Sink& file, NodePrefs* _prefs) {
 
 #define MIN_LOCAL_ADVERT_INTERVAL   60
 
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#ifdef YLGR_PROTECTED_PREFS
 bool CommonCLI::persistDevicePrefs(NodePrefs& prefs) {
   if (!_prefsFS) return false;
   YlgrPrefs::Image file;
   writePrefsFields(file, &prefs);
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  return file.saveCommon([this](const uint8_t* data, size_t n) {
+    return HubStorage::save(*_prefsFS, HubStorage::Record::Common, data, n);
+  });
+#else
   return file.save(*_prefsFS);
+#endif
 }
 
 void CommonCLI::changePassword(const char* value, bool guest, char* reply) {
@@ -272,6 +316,13 @@ void CommonCLI::changePassword(const char* value, bool guest, char* reply) {
 }
 #endif
 
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+bool CommonCLI::savePrefs(FILESYSTEM* fs) {
+  const bool saved = fs && fs == _prefsFS && persistDevicePrefs(*_prefs);
+  if (!saved) _prefsSaveFailed = true;
+  return saved;
+}
+#else
 void CommonCLI::savePrefs(FILESYSTEM* fs) {
 #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
   if (fs == _prefsFS) persistDevicePrefs(*_prefs);
@@ -291,11 +342,18 @@ void CommonCLI::savePrefs(FILESYSTEM* fs) {
 #endif
 }
 
-void CommonCLI::savePrefs() {
+#endif
+
+bool CommonCLI::savePrefs() {
   if (_prefs->advert_interval * 2 < MIN_LOCAL_ADVERT_INTERVAL) {
     _prefs->advert_interval = 0;  // turn it off, now that device has been manually configured
   }
   _callbacks->savePrefs();
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  return !_prefsSaveFailed;
+#else
+  return true;
+#endif
 }
 
 uint8_t CommonCLI::buildAdvertData(uint8_t node_type, uint8_t* app_data) {
@@ -312,7 +370,7 @@ uint8_t CommonCLI::buildAdvertData(uint8_t node_type, uint8_t* app_data) {
 }
 
 static bool serialCommand(uint32_t timestamp, bool usb) {
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#ifdef YLGR_PROTECTED_PREFS
   return timestamp == 0 && usb;
 #else
   (void)usb;
@@ -321,6 +379,12 @@ static bool serialCommand(uint32_t timestamp, bool usb) {
 }
 
 void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+    // The upstream callback is void. Keep a snapshot for commands that edit
+    // fields in place and only learn of a failed commit through savePrefs(fs).
+    const NodePrefs before = *_prefs;
+    _prefsSaveFailed = false;
+#endif
     if (memcmp(command, "poweroff", 8) == 0 || memcmp(command, "shutdown", 8) == 0) {
       _board->powerOff();  // doesn't return
     } else if (memcmp(command, "reboot", 6) == 0) {
@@ -400,7 +464,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       }
     } else if (memcmp(command, "password ", 9) == 0) {
       // change admin password
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#ifdef YLGR_PROTECTED_PREFS
       if (!serialCommand(sender_timestamp, usb) && !YlgrSetup::configured(_prefs->password)) {
         strcpy(reply, "Err - configure via USB first");
       } else {
@@ -420,8 +484,12 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
     } else if (memcmp(command, "set ", 4) == 0) {
       handleSetCmd(sender_timestamp, command, reply, usb);
     } else if (serialCommand(sender_timestamp, usb) && strcmp(command, "erase") == 0) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+      strcpy(reply, "Err - filesystem erase disabled");
+#else
       bool s = _callbacks->formatFileSystem();
       sprintf(reply, "File system erase: %s", s ? "OK" : "Err");
+#endif
     } else if (memcmp(command, "ver", 3) == 0) {
       sprintf(reply, "%s (Build: %s)", _callbacks->getFirmwareVer(), _callbacks->getBuildDate());
     } else if (memcmp(command, "board", 5) == 0) {
@@ -601,6 +669,26 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
     } else {
       strcpy(reply, "Unknown command");
     }
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+    if (_prefsSaveFailed) {
+      // Some hardware setters run before saving to check board support.
+      bool restored = true;
+      if (_prefs->radio_fem_rxgain != before.radio_fem_rxgain &&
+          !_board->setLoRaFemLnaEnabled(before.radio_fem_rxgain)) restored = false;
+      if (_prefs->adc_multiplier != before.adc_multiplier &&
+          !_board->setAdcMultiplier(before.adc_multiplier)) restored = false;
+#if ENV_INCLUDE_GPS == 1
+      if (_prefs->gps_enabled != before.gps_enabled &&
+          !_sensors->setSettingValue("gps", before.gps_enabled ? "1" : "0")) restored = false;
+#endif
+      const bool localTimerChanged = _prefs->advert_interval != before.advert_interval;
+      const bool floodTimerChanged = _prefs->flood_advert_interval != before.flood_advert_interval;
+      *_prefs = before;
+      if (localTimerChanged) _callbacks->updateAdvertTimer();
+      if (floodTimerChanged) _callbacks->updateFloodAdvertTimer();
+      strcpy(reply, restored ? "Err - settings not saved" : "Err - settings not saved, check live state");
+    }
+#endif
 }
 
 void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* reply, bool usb) {
@@ -611,7 +699,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
       strcpy(reply, "ERROR: dutycycle must be 1-100");
     } else {
       _prefs->airtime_factor = (100.0f / dc) - 1.0f;
-      savePrefs();
+      if (!savePrefs()) return;
       float actual = 100.0f / (_prefs->airtime_factor + 1.0f);
       int a_int = (int)actual;
       int a_frac = (int)((actual - a_int) * 10.0f + 0.5f);
@@ -662,7 +750,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
       strcpy(reply, "OK");
     }
   } else if (memcmp(config, "guest.password ", 15) == 0) {
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#ifdef YLGR_PROTECTED_PREFS
     changePassword(&config[15], true, reply);
 #else
     StrHelper::strncpy(_prefs->guest_password, &config[15], sizeof(_prefs->guest_password));
@@ -670,6 +758,9 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
     strcpy(reply, "OK");
 #endif
   } else if (memcmp(config, "prv.key ", 8) == 0) {
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+    strcpy(reply, "Err - identity import disabled");
+#else
     uint8_t prv_key[PRV_KEY_SIZE];
     bool success = mesh::Utils::fromHex(prv_key, PRV_KEY_SIZE, &config[8]);
     // only allow rekey if key is valid
@@ -682,6 +773,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
     } else {
       strcpy(reply, "Error, bad key");
     }
+#endif
   } else if (memcmp(config, "name ", 5) == 0) {
     if (isValidName(&config[5])) {
       StrHelper::strncpy(_prefs->node_name, &config[5], sizeof(_prefs->node_name));
@@ -698,8 +790,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
   } else if (memcmp(config, "radio.rxgain ", 13) == 0) {
     _prefs->rx_boosted_gain = memcmp(&config[13], "on", 2) == 0;
     strcpy(reply, "OK");
-    savePrefs();
-    _callbacks->setRxBoostedGain(_prefs->rx_boosted_gain);
+    if (savePrefs()) _callbacks->setRxBoostedGain(_prefs->rx_boosted_gain);
 #endif
   } else if (memcmp(config, "radio.fem.rxgain ", 17) == 0) {
     if (!_board->canControlLoRaFemLna()) {
@@ -852,8 +943,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
       strcpy(reply, "Error, tx must be -9..22 dBm");
     } else {
       _prefs->tx_power_dbm = tx_dbm;
-      savePrefs();
-      _callbacks->setTxPower(_prefs->tx_power_dbm);
+      if (savePrefs()) _callbacks->setTxPower(_prefs->tx_power_dbm);
       strcpy(reply, "OK");
     }
   } else if (serialCommand(sender_timestamp, usb) && memcmp(config, "freq ", 5) == 0) {
@@ -955,16 +1045,20 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* rep
   } else if (memcmp(config, "advert.interval", 15) == 0) {
     sprintf(reply, "> %d", ((uint32_t) _prefs->advert_interval) * 2);
   } else if (memcmp(config, "guest.password", 14) == 0) {
-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+#ifdef YLGR_PROTECTED_PREFS
     strcpy(reply, YlgrSetup::configured(_prefs->guest_password) ? "> on" : "> off");
 #else
     sprintf(reply, "> %s", _prefs->guest_password);
 #endif
   } else if (serialCommand(sender_timestamp, usb) && memcmp(config, "prv.key", 7) == 0) {  // from serial command line only
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+    strcpy(reply, "Err - identity export disabled");
+#else
     uint8_t prv_key[PRV_KEY_SIZE];
     int len = _callbacks->getSelfId().writeTo(prv_key, PRV_KEY_SIZE);
     mesh::Utils::toHex(tmp, prv_key, len);
     sprintf(reply, "> %s", tmp);
+#endif
   } else if (memcmp(config, "name", 4) == 0) {
     sprintf(reply, "> %s", _prefs->node_name);
   } else if (memcmp(config, "repeat", 6) == 0) {
@@ -1190,8 +1284,7 @@ void CommonCLI::handleRegionCmd(char* command, char* reply) {
     _callbacks->startRegionsLoad();
   } else if (n >= 2 && strcmp(parts[1], "save") == 0) {
     _prefs->discovery_mod_timestamp = getRTCClock()->getCurrentTime();   // this node is now 'modified' (for discovery info)
-    savePrefs();
-    bool success = _callbacks->saveRegions();
+    bool success = savePrefs() && _callbacks->saveRegions();
     strcpy(reply, success ? "OK" : "Err - save failed");
   } else if (n >= 3 && strcmp(parts[1], "allowf") == 0) {
     auto region = _region_map->findByNamePrefix(parts[2]);

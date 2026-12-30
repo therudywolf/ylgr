@@ -12,7 +12,7 @@
     "upstream": "https://github.com/VBart/MeshCoreTel-firmware.git",
     "base": "9aec4745065bab2fcdd51a90332e441dca6b8c29",
     "branch": "ylgr-repeater",
-    "commits": 6,
-    "tree": "05a1d6e61f46cde0dce0aec1ff2f62f48ae7531c"
+    "commits": 7,
+    "tree": "0af67f890969eb61a172a74d26b9919e735799a4"
   }
 }

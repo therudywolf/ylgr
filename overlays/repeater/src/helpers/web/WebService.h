@@ -22,9 +22,15 @@ public:
   void setNetworkStateProvider(NetworkStateProvider* network) { _network = network; }
 
   bool setWebEnabled(bool enabled);
-  bool isWebEnabled() const { return _prefs.web_enabled != 0 || _panel.isRunning(); }
   bool setWebStatsEnabled(bool enabled);
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  bool prefsReady() const { return _fs != nullptr; }
+  bool isWebEnabled() const { return prefsReady() && (_prefs.web_enabled != 0 || _panel.isRunning()); }
+  bool isWebStatsEnabled() const { return prefsReady() && _prefs.web_stats_enabled != 0; }
+#else
+  bool isWebEnabled() const { return _prefs.web_enabled != 0 || _panel.isRunning(); }
   bool isWebStatsEnabled() const { return _prefs.web_stats_enabled != 0; }
+#endif
 
   void formatWebStatusReply(char* reply, size_t reply_size) const;
 #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
@@ -38,7 +44,7 @@ private:
   void ensureWebServer();
   WebPanelStartup _startup;
 #endif
-  bool savePrefs();
+  bool savePrefs(const WebPrefs& next);
 
   FILESYSTEM* _fs;
   WebPrefs _prefs;

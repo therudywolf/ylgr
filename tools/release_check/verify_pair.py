@@ -63,15 +63,17 @@ def status_packet(hub_header, hub, ui):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--working-pager", action="store_true", help="use the MeshCore working tree")
+    parser.add_argument("--working-hub", action="store_true", help="use the MeshCoreTel-firmware working tree")
     args = parser.parse_args()
     companion = (ROOT / "MeshCore" if args.working_pager else PAGER) / "examples/companion_radio"
-    repeater = HUB / "examples/simple_repeater"
+    hub_dir = ROOT / "MeshCoreTel-firmware" if args.working_hub else HUB
+    repeater = hub_dir / "examples/simple_repeater"
     pager = read(companion / "MyMesh.cpp")
     hub = read(repeater / "MyMesh.cpp")
     ui = read(companion / "ui-new/UITask.cpp")
-    web = read(HUB / "src/helpers/web/WebPanelServer.cpp")
-    cli = read(HUB / "src/helpers/CommonCLI.cpp")
-    mqtt = read(HUB / "src/helpers/mqtt/MQTTUplink.cpp")
+    web = read(hub_dir / "src/helpers/web/WebPanelServer.cpp")
+    cli = read(hub_dir / "src/helpers/CommonCLI.cpp")
+    mqtt = read(hub_dir / "src/helpers/mqtt/MQTTUplink.cpp")
     status_packet(read(repeater / "MyMesh.h"), hub, ui)
 
     profile = pager.split("void MyMesh::applyMowProfile()", 1)[1].split("}", 1)[0]

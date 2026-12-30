@@ -1,0 +1,2303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rudy Wolf <64037104+therudywolf@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:56:13 +0300
+Subject: [PATCH] fix(repeater): protect SPIFFS records and recover interrupted
+ saves in v7.3.8
+
+---
+ examples/simple_repeater/MyMesh.cpp   |  94 +++++++--
+ examples/simple_repeater/main.cpp     |  21 +-
+ meshcoretel-docs/custom-cli.md        |   6 +
+ meshcoretel-docs/releases.md          |   4 +
+ meshcoretel-docs/web-panel.md         |   4 +
+ release-notes.yml                     |   4 +-
+ src/helpers/ClientACL.cpp             | 135 +++++++++++++
+ src/helpers/ClientACL.h               |  10 +-
+ src/helpers/CommonCLI.cpp             | 135 +++++++++++--
+ src/helpers/CommonCLI.h               |  14 +-
+ src/helpers/HubCopies.h               | 199 +++++++++++++++++++
+ src/helpers/HubStorage.cpp            | 263 ++++++++++++++++++++++++++
+ src/helpers/HubStorage.h              |  16 ++
+ src/helpers/NetworkPrefs.cpp          |  23 +++
+ src/helpers/NetworkService.cpp        |  64 +++++--
+ src/helpers/NetworkService.h          |   5 +-
+ src/helpers/RegionMap.cpp             |  52 +++++
+ src/helpers/YlgrPrefs.h               |  66 ++++++-
+ src/helpers/mqtt/MQTTPrefs.cpp        |  20 ++
+ src/helpers/mqtt/MQTTUplink.cpp       |  87 ++++++---
+ src/helpers/mqtt/MQTTUplink.h         |  10 +-
+ src/helpers/web/WebPrefs.cpp          |  19 ++
+ src/helpers/web/WebService.cpp        |  39 +++-
+ src/helpers/web/WebService.h          |  10 +-
+ variants/eastmesh_mqtt/platformio.ini |   5 +-
+ 25 files changed, 1217 insertions(+), 88 deletions(-)
+ create mode 100644 src/helpers/HubCopies.h
+ create mode 100644 src/helpers/HubStorage.cpp
+ create mode 100644 src/helpers/HubStorage.h
+
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index 3de6de5..7ddf323 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -1,4 +1,9 @@
+ #include "MyMesh.h"
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  #include <helpers/HubStorage.h>
++  #include <memory>
++  #include <new>
++#endif
+ #include <algorithm>
+ #if defined(ESP32)
+   #include <esp_task_wdt.h>
+@@ -452,7 +457,15 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
+       return 0;
+     }
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++    // An insertion can evict a persistent role. Do not expose a partially
++    // updated access list, even if a credential check succeeds.
++    std::unique_ptr<ClientACL> next(new (std::nothrow) ClientACL(acl));
++    if (!next) return 0;
++    client = next->putClient(sender, 0);
++#else
+     client = acl.putClient(sender, 0);  // add to contacts (if not already known)
++#endif
+     if (client == NULL) return 0;
+     if (sender_timestamp <= client->last_timestamp) {
+       MESH_DEBUG_PRINTLN("Possible login replay attack!");
+@@ -466,9 +479,17 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
+     client->permissions |= perms;
+     memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++    const auto previous = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
++    if ((!previous || previous->permissions != client->permissions) && !next->save(_fs)) return 0;
++    acl = *next;
++    client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
++    if (!client) return 0;
++#else
+     if (perms != PERM_ACL_GUEST) {   // keep number of FS writes to a minimum
+       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+     }
++#endif
+   }
+ 
+   if (is_flood) {
+@@ -1143,6 +1164,14 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx,
+ 
+       // 5-byte datagram header + 3-byte reflected CLI prefix + 160-byte reply text + NUL
+       uint8_t temp[169];
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++      // setperm can compact the table. The reply must still address the sender.
++      ClientInfo origin = *client;
++      client = &origin;
++      uint8_t originSecret[PUB_KEY_SIZE];
++      memcpy(originSecret, secret, sizeof(originSecret));
++      secret = originSecret;
++#endif
+       char *command = (char *)&data[5];
+       char *reply = (char *)&temp[5];
+       if (is_retry) {
+@@ -1379,12 +1408,21 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   _archive = archive;
+   last_millis = millis();
+   // load persisted prefs
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!HubStorage::fresh() && !_cli.loadPrefs(_fs)) HubStorage::hold("PREFS");
++#else
+   _cli.loadPrefs(_fs);
++#endif
+ #if defined(ESP32) && defined(YLGR_HUB_PROFILE) && YLGR_HUB_PROFILE
+   // Ylgr one-shot tuning for a Heltec V4.3 hub (KCT8103L PA), opt-in with -D YLGR_HUB_PROFILE=1. It runs once, on the
+   // first boot after flashing (marker file /wolf_rep_v4), and raises the SX1262 drive to 21 dBm: about 28 dBm at the PA
+   // output, well above the upstream default. Check what your local rules allow before you enable it.
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  // A missing marker on an existing device must never reapply board tuning.
++  if (HubStorage::fresh()) {
++#else
+   if (_fs != nullptr && !_fs->exists("/wolf_rep_v4")) {
++#endif
+     _prefs.rx_delay_base = 0.0f;
+     _prefs.tx_delay_factor = 0.5f;
+     _prefs.direct_tx_delay_factor = 0.25f;
+@@ -1403,17 +1441,29 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+     if (_prefs.flood_max_unscoped > 16) {
+       _prefs.flood_max_unscoped = 16;
+     }
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++    const uint8_t mark = '4';
++    if (!HubStorage::save(*_fs, HubStorage::Record::Profile, &mark, 1)) HubStorage::hold("PROFILE");
++#else
+     _cli.savePrefs(_fs);
+     File mf = _fs->open("/wolf_rep_v4", "w", true);
+     if (mf) {
+       mf.print("4");
+       mf.close();
+     }
++#endif
+   }
+ #endif
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (HubStorage::fresh() && !_cli.initializePrefs(_fs)) HubStorage::hold("INIT_PREFS");
++  if (!acl.load(_fs, self_id)) HubStorage::hold("ACL");
++  if (!region_map.load(_fs)) HubStorage::hold("REGIONS");
++  HubStorage::finish(*_fs);
++#else
+   acl.load(_fs, self_id);
+   // TODO: key_store.begin();
+   region_map.load(_fs);
++#endif
+ 
+   // establish default-scope
+   {
+@@ -1444,7 +1494,7 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   uint8_t legacy_wifi_powersave = 0;
+   const char* legacy_wifi_ssid = nullptr;
+   const char* legacy_wifi_pwd = nullptr;
+-#ifdef WITH_MQTT_UPLINK
++#if defined(WITH_MQTT_UPLINK) && (!defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE)
+   MQTTPrefs legacy_mqtt_prefs{};
+   MQTTPrefsStore::setDefaults(legacy_mqtt_prefs);
+   MQTTPrefsStore::load(_fs, legacy_mqtt_prefs);
+@@ -1453,12 +1503,18 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   legacy_wifi_pwd = legacy_mqtt_prefs.legacy_wifi_pwd;
+ #endif
+   network.begin(_fs, legacy_wifi_powersave, legacy_wifi_ssid, legacy_wifi_pwd);
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!network.prefsReady()) HubStorage::hold("WIFI");
++#endif
+ #endif
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+   board.setInhibitSleep(true);
+   web.setCommandRunner(this);
+   web.setNetworkStateProvider(&network);
+   web.begin(_fs);
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!web.prefsReady()) HubStorage::hold("WEB");
++#endif
+   _stats_history.begin(web.isWebStatsEnabled(), _archive);
+   if (web.isWebStatsEnabled() && !_stats_history.isLiveOnly() && _archive != nullptr && _archive->isMounted()) {
+     restoreArchiveNeighbours();
+@@ -1480,6 +1536,9 @@ void MyMesh::begin(FILESYSTEM *fs, ArchiveStorage* archive) {
+   mqtt.setNetworkStateProvider(&network);
+ #endif
+   mqtt.begin(_fs);
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!mqtt.prefsReady()) HubStorage::hold("MQTT");
++#endif
+ #endif
+ 
+   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+@@ -1542,7 +1601,9 @@ void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr,
+ }
+ 
+ bool MyMesh::formatFileSystem() {
+-#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return false;
++#elif defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   return InternalFS.format();
+ #elif defined(RP2040_PLATFORM)
+   return LittleFS.format();
+@@ -2196,6 +2257,9 @@ bool MyMesh::appendJsonNeighbours(char* reply, size_t reply_size, size_t& offset
+ }
+ 
+ void MyMesh::saveIdentity(const mesh::LocalIdentity &new_id) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  (void)new_id;
++#else
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   IdentityStore store(*_fs, "");
+ #elif defined(ESP32)
+@@ -2206,6 +2270,7 @@ void MyMesh::saveIdentity(const mesh::LocalIdentity &new_id) {
+ #error "need to define saveIdentity()"
+ #endif
+   store.save("_main", new_id);
++#endif
+ }
+ 
+ void MyMesh::clearStats() {
+@@ -2281,11 +2346,21 @@ void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *rep
+       *sp++ = 0;   // replace space with null terminator
+ 
+       uint8_t pubkey[PUB_KEY_SIZE];
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++      int hex_len = sp - hex - 1;
++      if (hex_len > 0 && hex_len <= PUB_KEY_SIZE * 2 && !(hex_len & 1) &&
++          mesh::Utils::fromHex(pubkey, hex_len / 2, hex)) {
++        uint8_t perms;
++        if (ClientACL::parsePermissions(sp, perms) &&
++            acl.applyPermissionsAndSave(self_id, pubkey, hex_len / 2, perms)) {
++          dirty_contacts_expiry = 0;
++#else
+       int hex_len = min(sp - hex, PUB_KEY_SIZE*2);
+       if (mesh::Utils::fromHex(pubkey, hex_len / 2, hex)) {
+         uint8_t perms = atoi(sp);
+         if (acl.applyPermissions(self_id, pubkey, hex_len / 2, perms)) {
+           dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);   // trigger acl.save()
++#endif
+           strcpy(reply, "OK");
+         } else {
+           strcpy(reply, "Err - invalid params");
+@@ -2432,11 +2507,9 @@ void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *rep
+ #endif
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
+   } else if (memcmp(command, "set web ", 8) == 0) {
+-    web.setWebEnabled(memcmp(&command[8], "on", 2) == 0);
+-    strcpy(reply, "OK");
++    strcpy(reply, web.setWebEnabled(memcmp(&command[8], "on", 2) == 0) ? "OK" : "Err - settings not saved");
+   } else if (memcmp(command, "set.web ", 8) == 0) {
+-    web.setWebEnabled(memcmp(&command[8], "on", 2) == 0);
+-    strcpy(reply, "OK");
++    strcpy(reply, web.setWebEnabled(memcmp(&command[8], "on", 2) == 0) ? "OK" : "Err - settings not saved");
+   } else if (memcmp(command, "set web.stats ", 14) == 0 || memcmp(command, "set.web.stats ", 15) == 0) {
+     const char* value = (memcmp(command, "set web.stats ", 14) == 0) ? &command[14] : &command[15];
+     const bool enabled = memcmp(value, "on", 2) == 0;
+@@ -2538,14 +2611,11 @@ void MyMesh::dispatchCommand(uint32_t sender_timestamp, char *command, char *rep
+       strcpy(reply, "Err - bad mqtt.email");
+     }
+   } else if (memcmp(command, "set mqtt.packets ", 17) == 0) {
+-    mqtt.setPacketsEnabled(memcmp(&command[17], "on", 2) == 0);
+-    strcpy(reply, "OK");
++    strcpy(reply, mqtt.setPacketsEnabled(memcmp(&command[17], "on", 2) == 0) ? "OK" : "Err - settings not saved");
+   } else if (memcmp(command, "set mqtt.raw ", 13) == 0) {
+-    mqtt.setRawEnabled(memcmp(&command[13], "on", 2) == 0);
+-    strcpy(reply, "OK");
++    strcpy(reply, mqtt.setRawEnabled(memcmp(&command[13], "on", 2) == 0) ? "OK" : "Err - settings not saved");
+   } else if (memcmp(command, "set mqtt.status ", 16) == 0) {
+-    mqtt.setStatusEnabled(memcmp(&command[16], "on", 2) == 0);
+-    strcpy(reply, "OK");
++    strcpy(reply, mqtt.setStatusEnabled(memcmp(&command[16], "on", 2) == 0) ? "OK" : "Err - settings not saved");
+   } else if (memcmp(command, "set mqtt.meshcoretel ", 21) == 0) {
+     if (mqtt.setEndpointEnabled(0x01, memcmp(&command[21], "on", 2) == 0)) {
+       strcpy(reply, "OK");
+diff --git a/examples/simple_repeater/main.cpp b/examples/simple_repeater/main.cpp
+index f10311b..3495137 100644
+--- a/examples/simple_repeater/main.cpp
++++ b/examples/simple_repeater/main.cpp
+@@ -8,6 +8,9 @@
+ #include "MyMesh.h"
+ #include <helpers/ArchiveStorage.h>
+ #include <helpers/YlgrCommand.h>
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  #include <helpers/HubStorage.h>
++#endif
+ #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+   #include <helpers/web/DeviceTls.h>
+ #endif
+@@ -78,6 +81,11 @@ void setup() {
+   Serial.begin(115200);
+   delay(1000);
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!HubStorage::mount(SPIFFS)) HubStorage::hold("SPIFFS");
++  FILESYSTEM* fs = &SPIFFS;
++  const bool firstSetup = HubStorage::prepare(*fs, the_mesh.self_id);
++#endif
+ #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+   ylgr_tls::begin();  // sample hardware entropy before ADC or Wi-Fi initialization
+ #endif
+@@ -106,13 +114,23 @@ void setup() {
+ 
+   fast_rng.begin(radio_driver.getRngSeed());
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (firstSetup) {
++    for (unsigned attempt = 0; attempt < 10; ++attempt) {
++      the_mesh.self_id = radio_new_identity();
++      if (the_mesh.self_id.pub_key[0] != 0 && the_mesh.self_id.pub_key[0] != 255) break;
++    }
++    if (the_mesh.self_id.pub_key[0] == 0 || the_mesh.self_id.pub_key[0] == 255 ||
++        !HubStorage::create(*fs, the_mesh.self_id)) HubStorage::hold("INIT");
++  }
++#else
+   FILESYSTEM* fs;
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   InternalFS.begin();
+   fs = &InternalFS;
+   IdentityStore store(InternalFS, "");
+ #elif defined(ESP32)
+-  SPIFFS.begin(true);
++  if (!SPIFFS.begin(false)) halt();
+   fs = &SPIFFS;
+   IdentityStore store(SPIFFS, "/identity");
+ #elif defined(RP2040_PLATFORM)
+@@ -133,6 +151,7 @@ void setup() {
+     store.save("_main", the_mesh.self_id);
+   }
+ 
++#endif
+   Serial.print("Repeater ID: ");
+   mesh::Utils::printHex(Serial, the_mesh.self_id.pub_key, PUB_KEY_SIZE); Serial.println();
+ #if defined(LORA_RF_KILL) && LORA_RF_KILL
+diff --git a/meshcoretel-docs/custom-cli.md b/meshcoretel-docs/custom-cli.md
+index 022b78a..4d890f4 100644
+--- a/meshcoretel-docs/custom-cli.md
++++ b/meshcoretel-docs/custom-cli.md
+@@ -1,5 +1,11 @@
+ # Пользовательские команды CLI
+ 
++## Ylgr v7.3.8 · Сохранение на Heltec V4.3
++
++- При старте смотрите сообщение `YLGR_STORAGE` по USB на скорости 115200. `READY` означает штатный запуск. При `RECOVERY` запись в затронутую группу данных заблокирована. При `HOLD` сохраните диагностику и проверьте копию раздела вне платы.
++- Команда `setperm` принимает десятичное значение от 0 до 255. Для выдачи прав нужен полный ключ. Для отзыва допустим однозначный префикс из целых байтов. Изменение вступает в силу после подтверждения записи.
++- Стирание файловой системы, импорт и вывод закрытого ключа через CLI на этой сборке отключены.
++
+ ## Ylgr v7.3.7 · Первая настройка Heltec V4.3
+ 
+ - Если пароль администратора отсутствует или остался заводским, задайте его по USB командой `password <новый_пароль>`. До этого панель и удалённые команды недоступны. Новые пароли должны различаться и содержать 8–15 печатных символов ASCII без пробелов. При успехе команда возвращает `OK` без пароля.
+diff --git a/meshcoretel-docs/releases.md b/meshcoretel-docs/releases.md
+index 3471b89..e8e5f24 100644
+--- a/meshcoretel-docs/releases.md
++++ b/meshcoretel-docs/releases.md
+@@ -1,5 +1,9 @@
+ # Загрузка и прошивка релизов
+ 
++## Ylgr v7.3.8 · Подготовка Heltec V4.3
++
++До обновления нужна отдельная проверенная копия приложения, загрузочных данных, NVS и SPIFFS с этой платы. При сбое монтирования загрузка останавливается без форматирования. На уже смонтированном пустом разделе только для нового устройства дождитесь сообщения `YLGR_STORAGE EMPTY`, отпустите PRG, удерживайте не менее пяти секунд и отпустите. Для существующего узла при таком сообщении остановитесь и проверьте копию. Старая прошивка при ошибке монтирования способна отформатировать раздел. Не запускайте её для диагностики повреждения.
++
+ ## Ylgr v7.3.7 · Heltec V4.3
+ 
+ Для `heltec_v4_repeater_mqtt` с прежней разметкой сохраните резервную копию NVS и SPIFFS и обновляйте только приложение по адресу `0x10000`. Не стирайте флеш и не используйте объединённый образ. Храните копию в закрытом месте - после [первого запуска](web-panel.md) NVS содержит закрытый ключ TLS. Перед запуском подключите антенну 868 МГц.
+diff --git a/meshcoretel-docs/web-panel.md b/meshcoretel-docs/web-panel.md
+index 018ff50..d043d19 100644
+--- a/meshcoretel-docs/web-panel.md
++++ b/meshcoretel-docs/web-panel.md
+@@ -1,5 +1,9 @@
+ # Веб-панель ретранслятора
+ 
++## Ylgr v7.3.8 · Состояние хранилища
++
++При `YLGR_STORAGE HOLD` на старте панель может быть недоступна. Проверяйте причину по USB. В режиме `RECOVERY` прошивка загружает проверенную копию и блокирует сохранение затронутой записи. Настройки панели, Wi-Fi и MQTT хранятся отдельно. Ключ HTTPS остаётся в NVS. После перехода с версии со встроенным сертификатом сверьте новый отпечаток через USB до ввода пароля.
++
+ ## Ylgr v7.3.7 · HTTPS на Heltec V4.3
+ 
+ При первом запуске без сохранённого сертификата плата создаёт ключ и самоподписанный сертификат TLS. При следующих запусках она читает их из NVS. Ключ MeshCore от этого не меняется.
+diff --git a/release-notes.yml b/release-notes.yml
+index 87a6d55..a49e171 100644
+--- a/release-notes.yml
++++ b/release-notes.yml
+@@ -1,4 +1,6 @@
+-# Ylgr v7.3.7 (heltec_v4_repeater_mqtt) is maintained separately from the tracks below.
++# Ylgr v7.3.8 (heltec_v4_repeater_mqtt) is maintained separately from the tracks below.
++# Mount SPIFFS without formatting. Validate and mirror committed hub records.
++# Keep an independent backup before migrating. See meshcoretel-docs/releases.md.
+ # The device generates and stores its HTTPS key and certificate in NVS.
+ # Set the initial admin password and verify the certificate fingerprint over USB.
+ schema_version: 1
+diff --git a/src/helpers/ClientACL.cpp b/src/helpers/ClientACL.cpp
+index 9e92552..d0f560d 100644
+--- a/src/helpers/ClientACL.cpp
++++ b/src/helpers/ClientACL.cpp
+@@ -1,5 +1,139 @@
+ #include "ClientACL.h"
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++#include <helpers/HubStorage.h>
++#include <memory>
++#include <new>
++
++namespace {
++// Legacy /s_contacts layout. Keep the unaligned timestamp byte-compatible.
++constexpr size_t RecordBytes = 136;
++constexpr size_t Permissions = 32, SyncSince = 33, Reserved = 37;
++constexpr size_t PathLen = 39, Path = 40, Secret = 104;
++static_assert(PUB_KEY_SIZE == 32 && MAX_PATH_SIZE == 64, "Unexpected ACL layout");
++
++void wipe(void* data, size_t n) {
++  volatile uint8_t* p = static_cast<volatile uint8_t*>(data);
++  while (n--) *p++ = 0;
++}
++
++// Keep the full table off the task stack, including during remote commands.
++struct AclBuffer {
++  uint8_t data[MAX_CLIENTS * RecordBytes];
++  ~AclBuffer() { wipe(data, sizeof(data)); }
++};
++}
++
++bool ClientACL::validRecords(const uint8_t* data, size_t n) {
++  if ((!data && n) || n > MAX_CLIENTS * RecordBytes || n % RecordBytes) return false;
++  const uint8_t empty[PUB_KEY_SIZE] = {};
++  for (size_t i = 0; i < n; i += RecordBytes) {
++    const uint8_t* row = data + i;
++    if (!memcmp(row, empty, PUB_KEY_SIZE) ||
++        (row[Permissions] & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST ||
++        row[Reserved] || row[Reserved + 1] ||
++        (row[PathLen] != OUT_PATH_UNKNOWN && !mesh::Packet::isValidPathLen(row[PathLen]))) {
++      return false;
++    }
++    for (size_t j = 0; j < i; j += RecordBytes) {
++      if (!memcmp(data + j, row, PUB_KEY_SIZE)) return false;
++    }
++  }
++  return true;
++}
++
++bool ClientACL::load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id) {
++  // A failed read must neither grant a prefix of the list nor authorize a
++  // later save of the resulting empty table over damaged storage.
++  _fs = nullptr;
++  num_clients = 0;
++  wipe(clients, sizeof(clients));
++  if (!fs) return false;
++  std::unique_ptr<AclBuffer> buf(new (std::nothrow) AclBuffer);
++  size_t n = 0;
++  if (!buf || !HubStorage::read(*fs, HubStorage::Record::Acl, buf->data, sizeof(buf->data), n) ||
++      !validRecords(buf->data, n)) return false;
++
++  for (size_t i = 0; i < n; i += RecordBytes) {
++    const uint8_t* row = buf->data + i;
++    ClientInfo& c = clients[i / RecordBytes];
++    c.id = mesh::Identity(row);
++    c.permissions = row[Permissions];
++    memcpy(&c.extra.room.sync_since, row + SyncSince, 4);
++    c.out_path_len = row[PathLen];
++    memcpy(c.out_path, row + Path, sizeof(c.out_path));
++    self_id.calcSharedSecret(c.shared_secret, c.id.pub_key);
++  }
++  _fs = fs;
++  num_clients = n / RecordBytes;
++  return true;
++}
++
++bool ClientACL::save(FILESYSTEM* fs, bool (*filter)(ClientInfo*)) {
++  if (!fs || fs != _fs) return false;
++  std::unique_ptr<AclBuffer> buf(new (std::nothrow) AclBuffer);
++  if (!buf) return false;
++  size_t n = 0;
++  for (int i = 0; i < num_clients; ++i) {
++    ClientInfo& c = clients[i];
++    if ((c.permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST || (filter && !filter(&c))) continue;
++    uint8_t* row = buf->data + n;
++    memcpy(row, c.id.pub_key, PUB_KEY_SIZE);
++    row[Permissions] = c.permissions;
++    memcpy(row + SyncSince, &c.extra.room.sync_since, 4);
++    row[Reserved] = row[Reserved + 1] = 0;
++    row[PathLen] = c.out_path_len;
++    memcpy(row + Path, c.out_path, sizeof(c.out_path));
++    memcpy(row + Secret, c.shared_secret, PUB_KEY_SIZE);
++    n += RecordBytes;
++  }
++  return validRecords(buf->data, n) && HubStorage::save(*fs, HubStorage::Record::Acl, buf->data, n);
++}
++
++bool ClientACL::clear() {
++  const uint8_t empty = 0;
++  if (!_fs || !HubStorage::save(*_fs, HubStorage::Record::Acl, &empty, 0)) return false;
++  num_clients = 0;
++  wipe(clients, sizeof(clients));
++  return true;
++}
++
++bool ClientACL::parsePermissions(const char* text, uint8_t& perms) {
++  // Invalid text must not turn into a revocation or wrap to another role.
++  if (!text || !*text) return false;
++  unsigned value = 0;
++  for (; *text; ++text) {
++    if (*text < '0' || *text > '9') return false;
++    value = value * 10 + (*text - '0');
++    if (value > 255) return false;
++  }
++  perms = static_cast<uint8_t>(value);
++  return true;
++}
++
++bool ClientACL::applyPermissionsAndSave(const mesh::LocalIdentity& self_id, const uint8_t* pubkey,
++                                        int key_len, uint8_t perms) {
++  if (!_fs || !pubkey || key_len <= 0 || key_len > PUB_KEY_SIZE) return false;
++  if (key_len < PUB_KEY_SIZE) {
++    // A shortened key can identify a single revocation target only.
++    if ((perms & PERM_ACL_ROLE_MASK) != PERM_ACL_GUEST) return false;
++    int matches = 0;
++    for (int i = 0; i < num_clients; ++i) {
++      if (!memcmp(pubkey, clients[i].id.pub_key, key_len)) ++matches;
++    }
++    if (matches != 1) return false;
++  }
++  // Deletion compacts the table and insertion can evict a client. Stage
++  // both changes until the entire replacement has been confirmed.
++  std::unique_ptr<ClientACL> next(new (std::nothrow) ClientACL(*this));
++  if (!next) return false;
++  const bool ok = next->applyPermissions(self_id, pubkey, key_len, perms) && next->save(_fs);
++  if (ok) *this = *next;
++  wipe(next->clients, sizeof(next->clients));
++  return ok;
++}
++
++#else
+ static File openWrite(FILESYSTEM* _fs, const char* filename) {
+   #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+     _fs->remove(filename);
+@@ -86,6 +220,7 @@ bool ClientACL::clear() {
+   num_clients = 0;
+   return true;
+ }
++#endif
+ 
+ ClientInfo* ClientACL::getClient(const uint8_t* pubkey, int key_len) {
+   for (int i = 0; i < num_clients; i++) {
+diff --git a/src/helpers/ClientACL.h b/src/helpers/ClientACL.h
+index f95cd2b..97b8627 100644
+--- a/src/helpers/ClientACL.h
++++ b/src/helpers/ClientACL.h
+@@ -38,7 +38,7 @@ struct ClientInfo {
+ #endif
+ 
+ class ClientACL {
+-  FILESYSTEM* _fs;
++  FILESYSTEM* _fs = nullptr;
+   ClientInfo clients[MAX_CLIENTS];
+   int num_clients;
+ 
+@@ -47,8 +47,16 @@ public:
+     memset(clients, 0, sizeof(clients));
+     num_clients = 0;
+   }
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  static bool validRecords(const uint8_t* data, size_t n);
++  static bool parsePermissions(const char* text, uint8_t& perms);
++  bool load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id);
++  bool save(FILESYSTEM* fs, bool (*filter)(ClientInfo*)=NULL);
++  bool applyPermissionsAndSave(const mesh::LocalIdentity& self_id, const uint8_t* pubkey, int key_len, uint8_t perms);
++#else
+   void load(FILESYSTEM* _fs, const mesh::LocalIdentity& self_id);
+   void save(FILESYSTEM* _fs, bool (*filter)(ClientInfo*)=NULL);
++#endif
+   bool clear();
+ 
+   ClientInfo* getClient(const uint8_t* pubkey, int key_len);
+diff --git a/src/helpers/CommonCLI.cpp b/src/helpers/CommonCLI.cpp
+index 973dd71..cba3b35 100644
+--- a/src/helpers/CommonCLI.cpp
++++ b/src/helpers/CommonCLI.cpp
+@@ -1,7 +1,11 @@
+ #include <Arduino.h>
+ #include "CommonCLI.h"
+ #include "YlgrCommand.h"
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  #include <helpers/HubStorage.h>
++#endif
++#if (defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS) || (defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE)
++  #define YLGR_PROTECTED_PREFS
+   #include "YlgrPrefs.h"
+ #endif
+ // heltec_v4_repeater_mqtt inherits the OLED variant even on the headless hub.
+@@ -39,6 +43,33 @@ static bool isValidName(const char *n) {
+   return true;
+ }
+ 
++template <typename Source>
++static void readPrefsFields(Source& file, NodePrefs* _prefs);
++
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++bool CommonCLI::initializePrefs(FILESYSTEM* fs) {
++  // Only an explicitly verified empty volume can start with board defaults.
++  if (!fs || _prefsFS || !HubStorage::fresh()) return false;
++  _prefsFS = fs;
++  if (persistDevicePrefs(*_prefs)) return true;
++  _prefsFS = nullptr;
++  return false;
++}
++
++bool CommonCLI::loadPrefs(FILESYSTEM* fs) {
++  _prefsFS = nullptr;
++  YlgrPrefs::Image file;
++  if (!fs || !file.loadCommon([fs](uint8_t* out, size_t cap, size_t& n) {
++    return HubStorage::read(*fs, HubStorage::Record::Common, out, cap, n);
++  })) return false;
++  NodePrefs next = {};
++  readPrefsFields(file, &next);
++  if (file.available() != 0) return false;
++  *_prefs = next;
++  _prefsFS = fs;
++  return true;
++}
++#else
+ void CommonCLI::loadPrefs(FILESYSTEM* fs) {
+ #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+   // Defer both migration and interrupted-write cleanup to the next real save.
+@@ -73,6 +104,16 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+ #endif
+   if (file) {
+ #endif
++    readPrefsFields(file, _prefs);
++#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
++    file.close();
++#endif
++  }
++}
++#endif
++
++template <typename Source>
++static void readPrefsFields(Source& file, NodePrefs* _prefs) {
+     uint8_t pad[8];
+ 
+     file.read((uint8_t *)&_prefs->airtime_factor, sizeof(_prefs->airtime_factor));    // 0
+@@ -80,7 +121,7 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+     file.read(pad, 4);                                                                // 36
+     file.read((uint8_t *)&_prefs->node_lat, sizeof(_prefs->node_lat));                // 40
+     file.read((uint8_t *)&_prefs->node_lon, sizeof(_prefs->node_lon));                // 48
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#ifdef YLGR_PROTECTED_PREFS
+     YlgrSetup::readField(file, _prefs->password);
+ #else
+     file.read((uint8_t *)&_prefs->password[0], sizeof(_prefs->password));             // 56
+@@ -92,7 +133,7 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+     file.read(pad, 1);                                                                // 79 : 1 byte unused (was rx_boosted_gain in v1.14.1, moved to end for upgrade compat)
+     file.read((uint8_t *)&_prefs->rx_delay_base, sizeof(_prefs->rx_delay_base));      // 80
+     file.read((uint8_t *)&_prefs->tx_delay_factor, sizeof(_prefs->tx_delay_factor));  // 84
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#ifdef YLGR_PROTECTED_PREFS
+     YlgrSetup::readField(file, _prefs->guest_password);
+ #else
+     file.read((uint8_t *)&_prefs->guest_password[0], sizeof(_prefs->guest_password)); // 88
+@@ -151,7 +192,8 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+     }
+     // next: 299
+ 
+-    // sanitise bad pref values
++    // Hub records are validated in full before decoding, never clamped.
++#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
+     _prefs->rx_delay_base = constrain(_prefs->rx_delay_base, 0, 20.0f);
+     _prefs->tx_delay_factor = constrain(_prefs->tx_delay_factor, 0, 2.0f);
+     _prefs->direct_tx_delay_factor = constrain(_prefs->direct_tx_delay_factor, 0, 2.0f);
+@@ -188,11 +230,7 @@ void CommonCLI::loadPrefsInt(FILESYSTEM* fs, const char* filename) {
+ 
+     _prefs->fan_mode = constrain(_prefs->fan_mode, 0, 2);
+     _prefs->fan_timeout_secs = constrain(_prefs->fan_timeout_secs, 0, 600);
+-
+-#if !defined(YLGR_DEVICE_TLS) || !YLGR_DEVICE_TLS
+-    file.close();
+ #endif
+-  }
+ }
+ 
+ template <typename Sink>
+@@ -256,12 +294,18 @@ static void writePrefsFields(Sink& file, NodePrefs* _prefs) {
+ 
+ #define MIN_LOCAL_ADVERT_INTERVAL   60
+ 
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#ifdef YLGR_PROTECTED_PREFS
+ bool CommonCLI::persistDevicePrefs(NodePrefs& prefs) {
+   if (!_prefsFS) return false;
+   YlgrPrefs::Image file;
+   writePrefsFields(file, &prefs);
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return file.saveCommon([this](const uint8_t* data, size_t n) {
++    return HubStorage::save(*_prefsFS, HubStorage::Record::Common, data, n);
++  });
++#else
+   return file.save(*_prefsFS);
++#endif
+ }
+ 
+ void CommonCLI::changePassword(const char* value, bool guest, char* reply) {
+@@ -272,6 +316,13 @@ void CommonCLI::changePassword(const char* value, bool guest, char* reply) {
+ }
+ #endif
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++bool CommonCLI::savePrefs(FILESYSTEM* fs) {
++  const bool saved = fs && fs == _prefsFS && persistDevicePrefs(*_prefs);
++  if (!saved) _prefsSaveFailed = true;
++  return saved;
++}
++#else
+ void CommonCLI::savePrefs(FILESYSTEM* fs) {
+ #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+   if (fs == _prefsFS) persistDevicePrefs(*_prefs);
+@@ -291,11 +342,18 @@ void CommonCLI::savePrefs(FILESYSTEM* fs) {
+ #endif
+ }
+ 
+-void CommonCLI::savePrefs() {
++#endif
++
++bool CommonCLI::savePrefs() {
+   if (_prefs->advert_interval * 2 < MIN_LOCAL_ADVERT_INTERVAL) {
+     _prefs->advert_interval = 0;  // turn it off, now that device has been manually configured
+   }
+   _callbacks->savePrefs();
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return !_prefsSaveFailed;
++#else
++  return true;
++#endif
+ }
+ 
+ uint8_t CommonCLI::buildAdvertData(uint8_t node_type, uint8_t* app_data) {
+@@ -312,7 +370,7 @@ uint8_t CommonCLI::buildAdvertData(uint8_t node_type, uint8_t* app_data) {
+ }
+ 
+ static bool serialCommand(uint32_t timestamp, bool usb) {
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#ifdef YLGR_PROTECTED_PREFS
+   return timestamp == 0 && usb;
+ #else
+   (void)usb;
+@@ -321,6 +379,12 @@ static bool serialCommand(uint32_t timestamp, bool usb) {
+ }
+ 
+ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++    // The upstream callback is void. Keep a snapshot for commands that edit
++    // fields in place and only learn of a failed commit through savePrefs(fs).
++    const NodePrefs before = *_prefs;
++    _prefsSaveFailed = false;
++#endif
+     if (memcmp(command, "poweroff", 8) == 0 || memcmp(command, "shutdown", 8) == 0) {
+       _board->powerOff();  // doesn't return
+     } else if (memcmp(command, "reboot", 6) == 0) {
+@@ -400,7 +464,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+       }
+     } else if (memcmp(command, "password ", 9) == 0) {
+       // change admin password
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#ifdef YLGR_PROTECTED_PREFS
+       if (!serialCommand(sender_timestamp, usb) && !YlgrSetup::configured(_prefs->password)) {
+         strcpy(reply, "Err - configure via USB first");
+       } else {
+@@ -420,8 +484,12 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+     } else if (memcmp(command, "set ", 4) == 0) {
+       handleSetCmd(sender_timestamp, command, reply, usb);
+     } else if (serialCommand(sender_timestamp, usb) && strcmp(command, "erase") == 0) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++      strcpy(reply, "Err - filesystem erase disabled");
++#else
+       bool s = _callbacks->formatFileSystem();
+       sprintf(reply, "File system erase: %s", s ? "OK" : "Err");
++#endif
+     } else if (memcmp(command, "ver", 3) == 0) {
+       sprintf(reply, "%s (Build: %s)", _callbacks->getFirmwareVer(), _callbacks->getBuildDate());
+     } else if (memcmp(command, "board", 5) == 0) {
+@@ -601,6 +669,26 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
+     } else {
+       strcpy(reply, "Unknown command");
+     }
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++    if (_prefsSaveFailed) {
++      // Some hardware setters run before saving to check board support.
++      bool restored = true;
++      if (_prefs->radio_fem_rxgain != before.radio_fem_rxgain &&
++          !_board->setLoRaFemLnaEnabled(before.radio_fem_rxgain)) restored = false;
++      if (_prefs->adc_multiplier != before.adc_multiplier &&
++          !_board->setAdcMultiplier(before.adc_multiplier)) restored = false;
++#if ENV_INCLUDE_GPS == 1
++      if (_prefs->gps_enabled != before.gps_enabled &&
++          !_sensors->setSettingValue("gps", before.gps_enabled ? "1" : "0")) restored = false;
++#endif
++      const bool localTimerChanged = _prefs->advert_interval != before.advert_interval;
++      const bool floodTimerChanged = _prefs->flood_advert_interval != before.flood_advert_interval;
++      *_prefs = before;
++      if (localTimerChanged) _callbacks->updateAdvertTimer();
++      if (floodTimerChanged) _callbacks->updateFloodAdvertTimer();
++      strcpy(reply, restored ? "Err - settings not saved" : "Err - settings not saved, check live state");
++    }
++#endif
+ }
+ 
+ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* reply, bool usb) {
+@@ -611,7 +699,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "ERROR: dutycycle must be 1-100");
+     } else {
+       _prefs->airtime_factor = (100.0f / dc) - 1.0f;
+-      savePrefs();
++      if (!savePrefs()) return;
+       float actual = 100.0f / (_prefs->airtime_factor + 1.0f);
+       int a_int = (int)actual;
+       int a_frac = (int)((actual - a_int) * 10.0f + 0.5f);
+@@ -662,7 +750,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "OK");
+     }
+   } else if (memcmp(config, "guest.password ", 15) == 0) {
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#ifdef YLGR_PROTECTED_PREFS
+     changePassword(&config[15], true, reply);
+ #else
+     StrHelper::strncpy(_prefs->guest_password, &config[15], sizeof(_prefs->guest_password));
+@@ -670,6 +758,9 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+     strcpy(reply, "OK");
+ #endif
+   } else if (memcmp(config, "prv.key ", 8) == 0) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++    strcpy(reply, "Err - identity import disabled");
++#else
+     uint8_t prv_key[PRV_KEY_SIZE];
+     bool success = mesh::Utils::fromHex(prv_key, PRV_KEY_SIZE, &config[8]);
+     // only allow rekey if key is valid
+@@ -682,6 +773,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+     } else {
+       strcpy(reply, "Error, bad key");
+     }
++#endif
+   } else if (memcmp(config, "name ", 5) == 0) {
+     if (isValidName(&config[5])) {
+       StrHelper::strncpy(_prefs->node_name, &config[5], sizeof(_prefs->node_name));
+@@ -698,8 +790,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+   } else if (memcmp(config, "radio.rxgain ", 13) == 0) {
+     _prefs->rx_boosted_gain = memcmp(&config[13], "on", 2) == 0;
+     strcpy(reply, "OK");
+-    savePrefs();
+-    _callbacks->setRxBoostedGain(_prefs->rx_boosted_gain);
++    if (savePrefs()) _callbacks->setRxBoostedGain(_prefs->rx_boosted_gain);
+ #endif
+   } else if (memcmp(config, "radio.fem.rxgain ", 17) == 0) {
+     if (!_board->canControlLoRaFemLna()) {
+@@ -852,8 +943,7 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
+       strcpy(reply, "Error, tx must be -9..22 dBm");
+     } else {
+       _prefs->tx_power_dbm = tx_dbm;
+-      savePrefs();
+-      _callbacks->setTxPower(_prefs->tx_power_dbm);
++      if (savePrefs()) _callbacks->setTxPower(_prefs->tx_power_dbm);
+       strcpy(reply, "OK");
+     }
+   } else if (serialCommand(sender_timestamp, usb) && memcmp(config, "freq ", 5) == 0) {
+@@ -955,16 +1045,20 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* rep
+   } else if (memcmp(config, "advert.interval", 15) == 0) {
+     sprintf(reply, "> %d", ((uint32_t) _prefs->advert_interval) * 2);
+   } else if (memcmp(config, "guest.password", 14) == 0) {
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#ifdef YLGR_PROTECTED_PREFS
+     strcpy(reply, YlgrSetup::configured(_prefs->guest_password) ? "> on" : "> off");
+ #else
+     sprintf(reply, "> %s", _prefs->guest_password);
+ #endif
+   } else if (serialCommand(sender_timestamp, usb) && memcmp(config, "prv.key", 7) == 0) {  // from serial command line only
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++    strcpy(reply, "Err - identity export disabled");
++#else
+     uint8_t prv_key[PRV_KEY_SIZE];
+     int len = _callbacks->getSelfId().writeTo(prv_key, PRV_KEY_SIZE);
+     mesh::Utils::toHex(tmp, prv_key, len);
+     sprintf(reply, "> %s", tmp);
++#endif
+   } else if (memcmp(config, "name", 4) == 0) {
+     sprintf(reply, "> %s", _prefs->node_name);
+   } else if (memcmp(config, "repeat", 6) == 0) {
+@@ -1190,8 +1284,7 @@ void CommonCLI::handleRegionCmd(char* command, char* reply) {
+     _callbacks->startRegionsLoad();
+   } else if (n >= 2 && strcmp(parts[1], "save") == 0) {
+     _prefs->discovery_mod_timestamp = getRTCClock()->getCurrentTime();   // this node is now 'modified' (for discovery info)
+-    savePrefs();
+-    bool success = _callbacks->saveRegions();
++    bool success = savePrefs() && _callbacks->saveRegions();
+     strcpy(reply, success ? "OK" : "Err - save failed");
+   } else if (n >= 3 && strcmp(parts[1], "allowf") == 0) {
+     auto region = _region_map->findByNamePrefix(parts[2]);
+diff --git a/src/helpers/CommonCLI.h b/src/helpers/CommonCLI.h
+index ada7e75..b50ef19 100644
+--- a/src/helpers/CommonCLI.h
++++ b/src/helpers/CommonCLI.h
+@@ -134,9 +134,13 @@ class CommonCLI {
+   char tmp[PRV_KEY_SIZE*2 + 4];
+ 
+   mesh::RTCClock* getRTCClock() { return _rtc; }
+-  void savePrefs();
++  bool savePrefs();
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  bool _prefsSaveFailed = false;
++#else
+   void loadPrefsInt(FILESYSTEM* _fs, const char* filename);
+-#if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
++#endif
++#if (defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS) || (defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE)
+   FILESYSTEM* _prefsFS = nullptr;
+   bool persistDevicePrefs(NodePrefs& prefs);
+   void changePassword(const char* value, bool guest, char* reply);
+@@ -150,8 +154,14 @@ public:
+   CommonCLI(mesh::MainBoard& board, mesh::RTCClock& rtc, SensorManager& sensors, RegionMap& region_map, ClientACL& acl, NodePrefs* prefs, CommonCLICallbacks* callbacks)
+       : _board(&board), _rtc(&rtc), _sensors(&sensors), _region_map(&region_map), _acl(&acl), _prefs(prefs), _callbacks(callbacks) { }
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  bool initializePrefs(FILESYSTEM* fs);
++  bool loadPrefs(FILESYSTEM* fs);
++  bool savePrefs(FILESYSTEM* fs);
++#else
+   void loadPrefs(FILESYSTEM* _fs);
+   void savePrefs(FILESYSTEM* _fs);
++#endif
+   void handleCommand(uint32_t sender_timestamp, char* command, char* reply, bool usb = false);
+   uint8_t buildAdvertData(uint8_t node_type, uint8_t* app_data);
+ };
+diff --git a/src/helpers/HubCopies.h b/src/helpers/HubCopies.h
+new file mode 100644
+index 0000000..c1968b3
+--- /dev/null
++++ b/src/helpers/HubCopies.h
+@@ -0,0 +1,199 @@
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++namespace HubStorage {
++enum class Record : uint8_t { Identity, Common, Network, Mqtt, Web, Acl, Regions, Profile };
++enum class State { Ok, Missing, Error, Bad };
++enum class Source { Both, Mirror, Single, Journal, Legacy, Invalid };
++
++struct Names {
++  const char* live;
++  const char* copy;
++  const char* seal;
++  const char* journal;
++  const char* stage;
++  const char* legacy;
++};
++
++inline const Names& names(Record id) {
++  // SPIFFS object names, including the leading slash, must fit in 31 bytes.
++  static const Names table[] = {
++    {"/identity/_main.id", "/yh0.b", "/yh0.c", "/yh0.j", "/yh0.t", nullptr},
++    {"/com_prefs", "/yh1.b", "/yh1.c", "/yh1.j", "/yh1.t", "/com_prefs.bak"},
++    {"/network_prefs", "/yh2.b", "/yh2.c", "/yh2.j", "/yh2.t", nullptr},
++    {"/mqtt_prefs", "/yh3.b", "/yh3.c", "/yh3.j", "/yh3.t", "/mqtt_prefs.bak"},
++    {"/web_prefs", "/yh4.b", "/yh4.c", "/yh4.j", "/yh4.t", nullptr},
++    {"/s_contacts", "/yh5.b", "/yh5.c", "/yh5.j", "/yh5.t", nullptr},
++    {"/regions2", "/yh6.b", "/yh6.c", "/yh6.j", "/yh6.t", nullptr},
++#if defined(YLGR_HUB_PROFILE) && YLGR_HUB_PROFILE
++    {"/wolf_rep_v4", "/yh7.b", "/yh7.c", "/yh7.j", "/yh7.t", nullptr},
++#endif
++  };
++  return table[static_cast<unsigned>(id)];
++}
++
++inline uint32_t checksum(const uint8_t* bytes, size_t count) {
++  uint32_t crc = 0xffffffffU;
++  for (size_t i = 0; i < count; ++i) {
++    crc ^= bytes[i];
++    for (unsigned bit = 0; bit < 8; ++bit)
++      crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
++  }
++  return ~crc;
++}
++
++// A checksum detects accidental damage. This is neither encryption nor a MAC.
++// Bind every record to this node so that unrelated backups cannot be combined.
++struct Seal {
++  uint32_t kind, length, crc;
++  uint8_t owner[32];
++  uint32_t check;
++  void set(Record id, const uint8_t* pub, const uint8_t* data, size_t n) {
++    kind = 0x59480100U + static_cast<unsigned>(id);
++    length = n;
++    crc = checksum(data,n);
++    memcpy(owner, pub, sizeof(owner));
++    check = checksum(reinterpret_cast<const uint8_t*>(this), offsetof(Seal,check));
++  }
++  bool valid(Record id, const uint8_t* pub, size_t cap) const {
++    return kind == 0x59480100U + static_cast<unsigned>(id) && length <= cap &&
++           (!pub || !memcmp(owner,pub,sizeof(owner))) &&
++           check == checksum(reinterpret_cast<const uint8_t*>(this), offsetof(Seal,check));
++  }
++  bool matches(Record id, const uint8_t* data, size_t n) const {
++    return n == length && checksum(data,n) == crc &&
++           (id != Record::Identity || (n == 96 && !memcmp(data, owner, 32)));
++  }
++};
++static_assert(sizeof(Seal)==48, "Stable little endian ESP32 record");
++
++template<class FS>
++State fetch(FS& fs, const char* path, uint8_t* out, size_t cap, size_t& n, Seal* header=nullptr) {
++  n=0;
++  State present=fs.probe(path);
++  if (present != State::Ok) return present;
++  auto f=fs.open(path,"r",false);
++  if (!f) return State::Error;
++  size_t len=f.size();
++  const size_t h=header ? sizeof(Seal) : 0;
++  if (len<h || len-h>cap) { f.close(); return State::Bad; }
++  bool ok=!h || f.read(reinterpret_cast<uint8_t*>(header),h)==h;
++  if (ok && len>h) ok=f.read(out,len-h)==len-h;
++  f.close();
++  if (!ok) return State::Error;
++  n=len-h;
++  return State::Ok;
++}
++
++template<class FS>
++bool exact(FS& fs, const char* path, const uint8_t* data, size_t n, const Seal* header=nullptr) {
++  auto f=fs.open(path,"r",false);
++  if (!f) return false;
++  uint8_t buf[64];
++  bool ok=f.size()==n+(header ? sizeof(Seal):0);
++  if (ok && header)
++    ok=f.read(buf,sizeof(Seal))==sizeof(Seal) && !memcmp(buf,header,sizeof(Seal));
++  for (size_t pos=0;ok && pos<n;) {
++    size_t count=n-pos < sizeof(buf) ? n-pos : sizeof(buf);
++    ok=f.read(buf,count)==count && !memcmp(buf,data+pos,count);
++    pos+=count;
++  }
++  f.close();
++  return ok;
++}
++
++template<class FS>
++bool checkedWrite(FS& fs, const char* path, const uint8_t* data, size_t n, const Seal* header=nullptr) {
++  auto f=fs.open(path,"w",true);
++  if (!f) return false;
++  bool ok=!header || f.write(reinterpret_cast<const uint8_t*>(header),sizeof(Seal))==sizeof(Seal);
++  if (ok && n) ok=f.write(data,n)==n;
++  f.close();
++  return ok && exact(fs,path,data,n,header);
++}
++
++// The journal rename commits the complete new record. It takes precedence
++// until both copies and their seal are durable. Never replay a staging file,
++// or grant access from an old record if a committed journal cannot be read.
++template<class FS>
++Source select(FS& fs, Record id, const uint8_t* pub, bool guarded,
++              uint8_t* out, size_t cap, size_t& n) {
++  const Names& p=names(id);
++  Seal h{};
++  State j=fetch(fs,p.journal,out,cap,n,&h);
++  if (j!=State::Missing)
++    return j==State::Ok && h.valid(id,pub,cap) && h.matches(id,out,n)
++      ? Source::Journal : Source::Invalid;
++
++  size_t count=0;
++  State s=fetch(fs,p.seal,reinterpret_cast<uint8_t*>(&h),sizeof(h),count);
++  if (s==State::Missing && !guarded && fs.probe(p.copy)==State::Missing) {
++    State a=fetch(fs,p.live,out,cap,n);
++    if (a==State::Missing && p.legacy) a=fetch(fs,p.legacy,out,cap,n);
++    if (a==State::Missing && id==Record::Common) a=fetch(fs,"/node_prefs",out,cap,n);
++    if (a==State::Missing && id==Record::Common) a=fetch(fs,"/node_prefs",out,cap,n);
++    if (a==State::Missing && (id==Record::Regions || id==Record::Acl))
++      return Source::Legacy; // a previously unused list starts empty, with no grants
++    return a==State::Ok ? Source::Legacy : Source::Invalid;
++  }
++  if (s!=State::Ok || count!=sizeof(h) || !h.valid(id,pub,cap)) {
++    // The reserve has its own seal. Never combine a mismatched seal with
++    // an unrelated payload, or accept a foreign node's reserve.
++    if (fetch(fs,p.copy,out,cap,n,&h)!=State::Ok ||
++        !h.valid(id,pub,cap) || !h.matches(id,out,n)) return Source::Invalid;
++    if (id==Record::Identity && !exact(fs,p.live,out,n)) return Source::Invalid;
++    return Source::Mirror;
++  }
++  const State a=fetch(fs,p.live,out,cap,n);
++  if (a==State::Ok && h.matches(id,out,n))
++    return exact(fs,p.copy,out,n,&h) ? Source::Both : Source::Single;
++  if (id==Record::Identity && a==State::Ok && n==96 && fs.identityValid(out))
++    return Source::Invalid; // never choose between two plausible node identities
++  Seal alt{};
++  if (fetch(fs,p.copy,out,cap,n,&alt)==State::Ok && !memcmp(&alt,&h,sizeof(h)) &&
++      h.matches(id,out,n)) return Source::Mirror;
++  return Source::Invalid;
++}
++
++template<class FS>
++bool finishWrite(FS& fs, Record id, const uint8_t* pub, const uint8_t* data, size_t n) {
++  const Names& p=names(id);
++  Seal h{};
++  h.set(id,pub,data,n);
++  if (!exact(fs,p.journal,data,n,&h)) return false;
++  if (!exact(fs,p.live,data,n) && !checkedWrite(fs,p.live,data,n)) return false;
++  if (!exact(fs,p.copy,data,n,&h) && !checkedWrite(fs,p.copy,data,n,&h)) return false;
++  if (!checkedWrite(fs,p.seal,reinterpret_cast<const uint8_t*>(&h),sizeof(h))) return false;
++  return fs.remove(p.journal);
++}
++
++enum class Commit { Failed, Pending, Complete };
++template<class FS>
++Commit commit(FS& fs, Record id, const uint8_t* pub, const uint8_t* data, size_t n) {
++  const Names& p=names(id);
++  Seal h{};
++  h.set(id,pub,data,n);
++  if (fs.probe(p.journal)!=State::Missing ||
++      !checkedWrite(fs,p.stage,data,n,&h) || !fs.rename(p.stage,p.journal))
++    return Commit::Failed;
++  return finishWrite(fs,id,pub,data,n) ? Commit::Complete : Commit::Pending;
++}
++
++struct Consent {
++  bool armed=false, down=false;
++  uint32_t start=0;
++  bool update(bool pressed, uint32_t now) {
++    if (!pressed) {
++      bool confirmed=down && now-start>=5000U;
++      down=false;
++      armed=true;
++      return confirmed;
++    }
++    if (armed && !down) {start=now; down=true;}
++    return false;
++  }
++};
++template<class FS> bool mount(FS& fs) {return fs.begin(false) || fs.begin(false);}
++}  // namespace HubStorage
+diff --git a/src/helpers/HubStorage.cpp b/src/helpers/HubStorage.cpp
+new file mode 100644
+index 0000000..65f2265
+--- /dev/null
++++ b/src/helpers/HubStorage.cpp
+@@ -0,0 +1,263 @@
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++#include "HubStorage.h"
++#include "YlgrPrefs.h"
++#include "ClientACL.h"
++#include "NetworkPrefs.h"
++#include "mqtt/MQTTPrefs.h"
++#include "web/WebPrefs.h"
++#include "RegionMap.h"
++#include <Arduino.h>
++#include <esp_spiffs.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/semphr.h>
++#include <sys/stat.h>
++#include <errno.h>
++#include <new>
++#include <memory>
++
++namespace HubStorage {
++namespace {
++constexpr char readyPath[] = "/yh.ready";
++constexpr char readyTemp[] = "/yh.setup";
++constexpr size_t regionSize = 10 + 164 * MAX_REGION_ENTRIES;
++constexpr size_t capacities[] = {96,299,108,288,8,136*MAX_CLIENTS,regionSize
++#if defined(YLGR_HUB_PROFILE) && YLGR_HUB_PROFILE
++  ,1
++#endif
++};
++constexpr unsigned total = sizeof(capacities)/sizeof(capacities[0]);
++static_assert(sizeof(NetworkPrefs)==108 && sizeof(WebPrefs)==8 && sizeof(MQTTPrefs)==288,
++              "Review migration before changing the hub record layout");
++constexpr const char* labels[] = {"KEY","PREFS","WIFI","MQTT","WEB","ACL","REGIONS","PROFILE"};
++uint8_t owner[32];
++bool initializing = false, guarded = false;
++uint32_t locked = 0;
++SemaphoreHandle_t mutexHandle = nullptr;
++struct Lock {
++  bool ok;
++  Lock() : ok(mutexHandle && xSemaphoreTake(mutexHandle,pdMS_TO_TICKS(2500))==pdTRUE) {}
++  ~Lock() { if (ok) xSemaphoreGive(mutexHandle); }
++};
++
++struct Buffer {
++  const size_t size;
++  std::unique_ptr<uint8_t[]> bytes;
++  explicit Buffer(size_t cap) : size(cap), bytes(new(std::nothrow) uint8_t[cap]) {}
++  ~Buffer() {
++    volatile uint8_t* p=bytes.get();
++    if (p) for (size_t i=0;i<size;++i) p[i]=0;
++  }
++};
++
++bool decode(const uint8_t* b, mesh::LocalIdentity& identity) {
++  if (!mesh::LocalIdentity::validatePrivateKey(b+32)) return false;
++  identity.readFrom(b+32,64);
++  return memcmp(identity.pub_key,b,32)==0;
++}
++
++struct Disk {
++  FILESYSTEM& fs;
++  State probe(const char* path) {
++    // FS::exists() reports false even on an I/O failure.
++    char full[48];
++    struct stat status;
++    const int n=snprintf(full,sizeof(full),"/spiffs%s",path);
++    if (n<=0 || size_t(n)>=sizeof(full)) return State::Error;
++    if (::stat(full,&status)==0) return State::Ok;
++    return errno==ENOENT ? State::Missing : State::Error;
++  }
++  File open(const char* path, const char* mode, bool create) { return fs.open(path,mode,create); }
++  bool remove(const char* path) { return fs.remove(path); }
++  bool rename(const char* src,const char* dest) { return fs.rename(src,dest); }
++  bool identityValid(const uint8_t* b) {
++    mesh::LocalIdentity id;
++    return decode(b,id);
++  }
++};
++
++unsigned indexOf(Record id) { return static_cast<unsigned>(id); }
++void warn(Record id, const char* code) {
++  const uint32_t mask=1U<<indexOf(id);
++  if (!(locked & mask)) Serial.printf("YLGR_STORAGE %s %s\n",code,labels[indexOf(id)]);
++  locked |= mask;
++}
++
++uint32_t word(const uint8_t* d) { uint32_t v; memcpy(&v,d,4); return v; }
++bool terminated(const uint8_t* d,size_t off,size_t count) {return memchr(d+off,0,count)!=nullptr;}
++bool valid(Record id,const uint8_t* d,size_t n) {
++  if (indexOf(id)>=total || n>capacities[indexOf(id)] || (!d && n)) return false;
++  switch (id) {
++    case Record::Identity: {
++      mesh::LocalIdentity check;
++      return n==96 && decode(d,check);
++    }
++    case Record::Common: return YlgrPrefs::validCommon(d,n);
++    case Record::Network:
++      return n==108 && word(d)==0x4e455450 && d[4]<=2 &&
++             terminated(d,8,33) && terminated(d,41,65);
++    case Record::Web:
++      return n==8 && word(d)==0x57454250 && d[4]<=1 && d[5]<=1;
++    case Record::Mqtt:
++      return n==288 && word(d)==0x4d515454 && d[4]<=7 && d[5]<=1 && d[6]<=1 &&
++             d[7]<=1 && d[8]<=1 && d[9]<=1 && d[10]<=2 && d[283]<=1 &&
++             terminated(d,16,8) && terminated(d,24,33) && terminated(d,57,65) &&
++             terminated(d,122,65) && terminated(d,187,96);
++    case Record::Acl: return ClientACL::validRecords(d,n);
++    case Record::Regions:
++      if (!n) return true;
++      if (n<10 || (n-10)%164) return false;
++      for (size_t i=10;i<n;i+=164)
++        if (!terminated(d,i+4,31)) return false;
++      return true;
++    case Record::Profile: return n==1 && *d=='4';
++  }
++  return false;
++}
++
++// A committed journal is replayed only after every record was checked.
++// Merely reading an older installation never mutates its original files.
++Source inspect(Disk& disk,Record id,uint8_t* data,size_t cap,size_t& n) {
++  Source src=select(disk,id,id==Record::Identity ? nullptr : owner,guarded,data,cap,n);
++  if (src==Source::Invalid || !valid(id,data,n)) return Source::Invalid;
++  return src;
++}
++
++void markReady(Disk& disk) {
++  Seal marker{};
++  marker.set(Record::Identity,owner,owner,sizeof(owner));
++  if (!checkedWrite(disk,readyTemp,reinterpret_cast<uint8_t*>(&marker),sizeof(marker)) ||
++      !disk.rename(readyTemp,readyPath)) hold("MARKER");
++  guarded=true;
++}
++
++bool unusedVolume() {
++  size_t available=0,used=0;
++  if (esp_spiffs_info(nullptr,&available,&used)!=ESP_OK || !available || used>available) hold("SPIFFS");
++  return used==0;
++}
++}  // namespace
++
++[[noreturn]] void hold(const char* reason) {
++  for (;;) {
++    Serial.printf("YLGR_STORAGE HOLD %s\n",reason);
++    delay(5000);
++  }
++}
++
++bool fresh() { return initializing; }
++bool degraded() { return locked!=0; }
++
++bool prepare(FILESYSTEM& fs, mesh::LocalIdentity& identity) {
++  Disk disk{fs};
++  mutexHandle=xSemaphoreCreateMutex();
++  if (!mutexHandle) hold("RAM");
++  if (unusedVolume()) {
++    // A held or stuck boot button cannot grant consent.
++    pinMode(PIN_USER_BTN,INPUT_PULLUP);
++    Consent button;
++    Serial.println("YLGR_STORAGE EMPTY: release PRG, hold 5s, release");
++    while (!button.update(digitalRead(PIN_USER_BTN)==LOW,millis())) delay(25);
++    if (!unusedVolume()) hold("CHANGED");
++    initializing=true;
++    return true;
++  }
++  Seal marker{};
++  size_t length=0;
++  State state=fetch(disk,readyPath,reinterpret_cast<uint8_t*>(&marker),sizeof(marker),length);
++  guarded=state!=State::Missing;
++  if (guarded && (state!=State::Ok || length!=sizeof(marker) ||
++      !marker.valid(Record::Identity,nullptr,sizeof(owner)) ||
++      marker.length!=sizeof(owner) || marker.crc!=checksum(marker.owner,sizeof(owner)))) hold("MARKER");
++
++  // Phase 1 never writes. Phase 2 seeds only missing protection for validated
++  // legacy files, or completes a previously committed transaction.
++  for (int pass=0;pass<2;++pass) {
++    for (unsigned i=0;i<total;++i) {
++      const Record id=static_cast<Record>(i);
++      Buffer buf(capacities[i]);
++      uint8_t* d=buf.bytes.get();
++      if (!d) hold("RAM");
++      size_t n=0;
++      Source src=inspect(disk,id,d,buf.size,n);
++      if (src==Source::Invalid) hold(labels[i]);
++      if (id==Record::Identity) {
++        if ((guarded && memcmp(marker.owner,d,32)) || (pass && memcmp(owner,d,32))) hold("OWNER");
++        if (!pass) {
++          memcpy(owner,d,32);
++          if (!decode(d,identity)) hold("KEY");
++        }
++      }
++      if (!pass) continue;
++      if (src==Source::Legacy) {
++        if (commit(disk,id,owner,d,n)!=Commit::Complete) hold("RESERVE");
++      } else if (src==Source::Journal) {
++        if (!finishWrite(disk,id,owner,d,n)) warn(id,"PENDING");
++      } else if (src!=Source::Both) {
++        warn(id,src==Source::Mirror ? "BACKUP" : "NO_MIRROR");
++      }
++    }
++  }
++  if (!guarded) markReady(disk);
++  return false;
++}
++
++bool create(FILESYSTEM& fs, mesh::LocalIdentity& identity) {
++  if (!initializing || !unusedVolume()) return false;
++  Buffer data(96);
++  if (!data.bytes) return false;
++  memcpy(owner,identity.pub_key,sizeof(owner));
++  memcpy(data.bytes.get(),owner,32);
++  if (identity.writeTo(data.bytes.get()+32,64)!=64 || !valid(Record::Identity,data.bytes.get(),96))
++    return false;
++  Disk disk{fs};
++  if (commit(disk,Record::Identity,owner,data.bytes.get(),96)!=Commit::Complete) return false;
++  NetworkPrefs net{};
++  WebPrefs web{};
++  MQTTPrefs mqtt{};
++  NetworkPrefsStore::setDefaults(net);
++  WebPrefsStore::setDefaults(web);
++  MQTTPrefsStore::setDefaults(mqtt);
++  return NetworkPrefsStore::save(&fs,net) && WebPrefsStore::save(&fs,web) &&
++         MQTTPrefsStore::save(&fs,mqtt) && save(fs,Record::Acl,nullptr,0) &&
++         save(fs,Record::Regions,nullptr,0);
++}
++
++void finish(FILESYSTEM& fs) {
++  if (initializing) {
++    Disk disk{fs};
++    markReady(disk);
++    initializing=false;
++  }
++  Serial.printf("YLGR_STORAGE %s\n",degraded() ? "RECOVERY" : "READY");
++}
++
++bool read(FILESYSTEM& fs, Record id, uint8_t* out, size_t cap, size_t& n) {
++  n=0;
++  Lock lock;
++  if (!lock.ok || !out || indexOf(id)>=total) return false;
++  Disk disk{fs};
++  const Source src=inspect(disk,id,out,cap,n);
++  if (src==Source::Invalid || src==Source::Legacy) {n=0; return false;}
++  if (src!=Source::Both) warn(id,src==Source::Mirror ? "BACKUP" : "NO_MIRROR");
++  return true;
++}
++
++bool save(FILESYSTEM& fs, Record id, const uint8_t* data, size_t n) {
++  Lock lock;
++  if (!lock.ok || id==Record::Identity || !valid(id,data,n) || (locked & (1U<<indexOf(id)))) return false;
++  Disk disk{fs};
++  if (!initializing) {
++    Buffer buf(capacities[indexOf(id)]);
++    size_t old=0;
++    if (!buf.bytes || inspect(disk,id,buf.bytes.get(),buf.size,old)!=Source::Both) {
++      warn(id,"WRITE_BLOCKED");
++      return false;
++    }
++    if (old==n && (!n || !memcmp(buf.bytes.get(),data,n))) return true;
++  }
++  const Commit status=commit(disk,id,owner,data,n);
++  if (status==Commit::Pending) warn(id,"PENDING");
++  return status==Commit::Complete || (status==Commit::Pending && !initializing);
++}
++}
++#endif
+diff --git a/src/helpers/HubStorage.h b/src/helpers/HubStorage.h
+new file mode 100644
+index 0000000..ff6b021
+--- /dev/null
++++ b/src/helpers/HubStorage.h
+@@ -0,0 +1,16 @@
++#pragma once
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++#include "IdentityStore.h"
++#include "HubCopies.h"
++
++namespace HubStorage {
++bool read(FILESYSTEM& fs, Record id, uint8_t* out, size_t cap, size_t& n);
++bool save(FILESYSTEM& fs, Record id, const uint8_t* data, size_t n);
++bool prepare(FILESYSTEM& fs, mesh::LocalIdentity& identity);
++bool create(FILESYSTEM& fs, mesh::LocalIdentity& identity);
++void finish(FILESYSTEM& fs);
++bool fresh();
++bool degraded();
++[[noreturn]] void hold(const char* reason);
++}
++#endif
+diff --git a/src/helpers/NetworkPrefs.cpp b/src/helpers/NetworkPrefs.cpp
+index 9e4f0b3..2c7a45d 100644
+--- a/src/helpers/NetworkPrefs.cpp
++++ b/src/helpers/NetworkPrefs.cpp
+@@ -3,6 +3,10 @@
+ #include <helpers/TxtDataHelpers.h>
+ #include <string.h>
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++#include <helpers/HubStorage.h>
++static_assert(sizeof(NetworkPrefs) == 108, "unexpected Wi-Fi settings layout");
++#else
+ namespace {
+ 
+ struct LegacyWebPrefsV1 {
+@@ -48,6 +52,7 @@ bool loadLegacyWebWifiPrefs(FILESYSTEM* fs, NetworkPrefs& prefs) {
+ }
+ 
+ }  // namespace
++#endif
+ 
+ void NetworkPrefsStore::setDefaults(NetworkPrefs& prefs) {
+   memset(&prefs, 0, sizeof(prefs));
+@@ -59,6 +64,18 @@ bool NetworkPrefsStore::load(FILESYSTEM* fs, NetworkPrefs& prefs,
+                              uint8_t legacy_wifi_powersave,
+                              const char* legacy_wifi_ssid,
+                              const char* legacy_wifi_pwd) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  // Only the explicit first-start path may install a new Wi-Fi profile.
++  (void)legacy_wifi_powersave;
++  (void)legacy_wifi_ssid;
++  (void)legacy_wifi_pwd;
++  NetworkPrefs next{};
++  size_t size = 0;
++  if (!fs || !HubStorage::read(*fs, HubStorage::Record::Network, reinterpret_cast<uint8_t*>(&next),
++                               sizeof(next), size) || size != sizeof(next) || next.magic != kMagic) return false;
++  prefs = next;
++  return true;
++#else
+   setDefaults(prefs);
+   if (fs == nullptr) {
+     return false;
+@@ -103,9 +120,14 @@ bool NetworkPrefsStore::load(FILESYSTEM* fs, NetworkPrefs& prefs,
+     prefs.wifi_powersave = 0;
+   }
+   return true;
++#endif
+ }
+ 
+ bool NetworkPrefsStore::save(FILESYSTEM* fs, const NetworkPrefs& prefs) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return fs && prefs.magic == kMagic &&
++         HubStorage::save(*fs, HubStorage::Record::Network, reinterpret_cast<const uint8_t*>(&prefs), sizeof(prefs));
++#else
+   if (fs == nullptr) {
+     return false;
+   }
+@@ -123,4 +145,5 @@ bool NetworkPrefsStore::save(FILESYSTEM* fs, const NetworkPrefs& prefs) {
+   bool ok = file.write(reinterpret_cast<const uint8_t*>(&prefs), sizeof(prefs)) == sizeof(prefs);
+   file.close();
+   return ok;
++#endif
+ }
+diff --git a/src/helpers/NetworkService.cpp b/src/helpers/NetworkService.cpp
+index a00c17e..2a38aa0 100644
+--- a/src/helpers/NetworkService.cpp
++++ b/src/helpers/NetworkService.cpp
+@@ -161,21 +161,36 @@ const char* getWifiQualityLabel(int rssi_dbm) {
+ NetworkService::NetworkService()
+     : _fs(nullptr), _prefs{}, _wifi_started(false), _sntp_started(false), _have_time_sync(false),
+       _events_registered(false), _manual_tx_qdBm(0), _last_time_sync(0) {
++#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
+   NetworkPrefsStore::setDefaults(_prefs);
++#endif
+ }
+ 
+ void NetworkService::begin(FILESYSTEM* fs,
+                            uint8_t legacy_wifi_powersave,
+                            const char* legacy_wifi_ssid,
+                            const char* legacy_wifi_pwd) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!NetworkPrefsStore::load(fs, _prefs, legacy_wifi_powersave, legacy_wifi_ssid, legacy_wifi_pwd)) {
++    _fs = nullptr;
++    if (_wifi_started) end();
++    return;
++  }
++  _fs = fs;
++  // Apply the mains-powered policy in RAM without a write on every boot.
++  _prefs.wifi_powersave = 0;
++#else
+   _fs = fs;
+   NetworkPrefsStore::load(_fs, _prefs, legacy_wifi_powersave, legacy_wifi_ssid, legacy_wifi_pwd);
+ #if defined(ESP_PLATFORM)
+   // Stationary repeater runs on mains power: force power-save OFF if previously set to modem-sleep (causes DTIM drops!)
+   if (_prefs.wifi_powersave != 0) {
+     _prefs.wifi_powersave = 0;
+-    savePrefs();
++    NetworkPrefsStore::save(_fs, _prefs);
+   }
++#endif
++#endif
++#if defined(ESP_PLATFORM)
+   if (!_events_registered) {
+     WiFi.onEvent(onWifiArduinoEvent);
+     _events_registered = true;
+@@ -207,6 +222,9 @@ void NetworkService::end() {
+ 
+ void NetworkService::loop(bool network_required) {
+ #if defined(ESP_PLATFORM)
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady()) return;
++#endif
+   ensureWifi(network_required);
+   updateTimeSync();
+ #else
+@@ -214,28 +232,46 @@ void NetworkService::loop(bool network_required) {
+ #endif
+ }
+ 
+-bool NetworkService::savePrefs() {
+-  return NetworkPrefsStore::save(_fs, _prefs);
++bool NetworkService::saveWifiCredentials(const NetworkPrefs& next) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady() || !NetworkPrefsStore::save(_fs, next)) return false;
++  _prefs = next;
++  reconnectWifi();
++  return true;
++#else
++  _prefs = next;
++  bool ok = NetworkPrefsStore::save(_fs, _prefs);
++  reconnectWifi();
++  return ok;
++#endif
+ }
+ 
+ bool NetworkService::setWifiSSID(const char* ssid) {
+   if (ssid == nullptr) {
+     return false;
+   }
+-  StrHelper::strncpy(_prefs.wifi_ssid, ssid, sizeof(_prefs.wifi_ssid));
+-  bool ok = savePrefs();
+-  reconnectWifi();
+-  return ok;
++  NetworkPrefs next = _prefs;
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (strlen(ssid) >= sizeof(next.wifi_ssid)) return false;
++  StrHelper::strzcpy(next.wifi_ssid, ssid, sizeof(next.wifi_ssid));
++#else
++  StrHelper::strncpy(next.wifi_ssid, ssid, sizeof(next.wifi_ssid));
++#endif
++  return saveWifiCredentials(next);
+ }
+ 
+ bool NetworkService::setWifiPassword(const char* pwd) {
+   if (pwd == nullptr) {
+     return false;
+   }
+-  StrHelper::strncpy(_prefs.wifi_pwd, pwd, sizeof(_prefs.wifi_pwd));
+-  bool ok = savePrefs();
+-  reconnectWifi();
+-  return ok;
++  NetworkPrefs next = _prefs;
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (strlen(pwd) >= sizeof(next.wifi_pwd)) return false;
++  StrHelper::strzcpy(next.wifi_pwd, pwd, sizeof(next.wifi_pwd));
++#else
++  StrHelper::strncpy(next.wifi_pwd, pwd, sizeof(next.wifi_pwd));
++#endif
++  return saveWifiCredentials(next);
+ }
+ 
+ bool NetworkService::setWifiPowerSave(const char* mode) {
+@@ -248,17 +284,21 @@ bool NetworkService::setWifiPowerSave(const char* mode) {
+   if (strcmp(mode, "none") != 0) {
+     return false;
+   }
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return prefsReady();  // begin() already enforces this policy.
++#else
+   if (_prefs.wifi_powersave == 0) {
+     return true;
+   }
+   _prefs.wifi_powersave = 0;
+-  bool ok = savePrefs();
++  bool ok = NetworkPrefsStore::save(_fs, _prefs);
+ #if defined(ESP_PLATFORM)
+   if (_wifi_started) {
+     esp_wifi_set_ps(toEspPowerSave(_prefs.wifi_powersave));
+   }
+ #endif
+   return ok;
++#endif
+ }
+ 
+ const char* NetworkService::getWifiPowerSave() const {
+diff --git a/src/helpers/NetworkService.h b/src/helpers/NetworkService.h
+index 6920877..0fda349 100644
+--- a/src/helpers/NetworkService.h
++++ b/src/helpers/NetworkService.h
+@@ -21,6 +21,9 @@ public:
+              const char* legacy_wifi_pwd = nullptr);
+   void end();
+   void loop(bool network_required);
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  bool prefsReady() const { return _fs != nullptr; }
++#endif
+ 
+   bool setWifiSSID(const char* ssid);
+   bool setWifiPassword(const char* pwd);
+@@ -44,7 +47,7 @@ private:
+   void ensureWifi(bool network_required);
+   void updateTimeSync();
+ #endif
+-  bool savePrefs();
++  bool saveWifiCredentials(const NetworkPrefs& next);
+ 
+   FILESYSTEM* _fs;
+   NetworkPrefs _prefs;
+diff --git a/src/helpers/RegionMap.cpp b/src/helpers/RegionMap.cpp
+index 7b8399e..ae6cb5e 100644
+--- a/src/helpers/RegionMap.cpp
++++ b/src/helpers/RegionMap.cpp
+@@ -1,4 +1,9 @@
+ #include "RegionMap.h"
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  #include <helpers/HubStorage.h>
++  #include <memory>
++  #include <new>
++#endif
+ #include <helpers/TxtDataHelpers.h>
+ #include <SHA256.h>
+ 
+@@ -70,6 +75,32 @@ static File openWrite(FILESYSTEM* _fs, const char* filename) {
+ }
+ 
+ bool RegionMap::load(FILESYSTEM* _fs, const char* path) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!path) {
++    constexpr size_t capacity = 10 + 164 * MAX_REGION_ENTRIES;
++    std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[capacity]);
++    size_t n = 0;
++    if (!bytes || !_fs || !HubStorage::read(*_fs, HubStorage::Record::Regions, bytes.get(), capacity, n)) return false;
++    num_regions = default_id = home_id = wildcard.flags = 0;
++    next_id = 1;
++    if (!n) return true;
++    if (n < 10 || (n - 10) % 164 || n > capacity) return false;
++    memcpy(&default_id, bytes.get()+3, 2);
++    memcpy(&home_id, bytes.get()+5, 2);
++    wildcard.flags = bytes[7];
++    memcpy(&next_id, bytes.get()+8, 2);
++    for (size_t pos = 10; pos < n; pos += 164) {
++      auto& r = regions[num_regions++];
++      const uint8_t* row = bytes.get()+pos;
++      memcpy(&r.id, row, 2);
++      memcpy(&r.parent, row+2, 2);
++      memcpy(r.name, row+4, 31);
++      r.flags = row[35];
++      if (r.id >= next_id) next_id = r.id + 1;
++    }
++    return true;
++  }
++#endif
+   if (_fs->exists(path ? path : "/regions2")) {
+   #if defined(RP2040_PLATFORM)
+     File file = _fs->open(path ? path : "/regions2", "r");
+@@ -115,6 +146,27 @@ bool RegionMap::load(FILESYSTEM* _fs, const char* path) {
+ }
+ 
+ bool RegionMap::save(FILESYSTEM* _fs, const char* path) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!path) {
++    if (!_fs || num_regions > MAX_REGION_ENTRIES) return false;
++    const size_t n = 10 + 164 * num_regions;
++    std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[n]());
++    if (!bytes) return false;
++    memcpy(bytes.get()+3, &default_id, 2);
++    memcpy(bytes.get()+5, &home_id, 2);
++    bytes[7] = wildcard.flags;
++    memcpy(bytes.get()+8, &next_id, 2);
++    for (unsigned i = 0; i < num_regions; ++i) {
++      const auto& r = regions[i];
++      uint8_t* row = bytes.get()+10+164*i;
++      memcpy(row, &r.id, 2);
++      memcpy(row+2, &r.parent, 2);
++      memcpy(row+4, r.name, 31);
++      row[35] = r.flags;
++    }
++    return HubStorage::save(*_fs, HubStorage::Record::Regions, bytes.get(), n);
++  }
++#endif
+   File file = openWrite(_fs, path ? path : "/regions2");
+   if (file) {
+     uint8_t pad[128];
+diff --git a/src/helpers/YlgrPrefs.h b/src/helpers/YlgrPrefs.h
+index 3b61c39..f63bb3f 100644
+--- a/src/helpers/YlgrPrefs.h
++++ b/src/helpers/YlgrPrefs.h
+@@ -2,9 +2,57 @@
+ 
+ #include "YlgrSetup.h"
+ #include <stdint.h>
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  #include "YlgrCommand.h"
++  #include "YlgrPower.h"
++#endif
+ 
+ namespace YlgrPrefs {
+ 
++constexpr size_t commonSize = 299;
++
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++// The ESP32 record is little-endian and several fields are unaligned.
++// Validate the original bytes before selecting a copy or changing live prefs.
++template <typename T>
++inline T commonValue(const uint8_t* src) {
++  T value;
++  memcpy(&value, src, sizeof(value));
++  return value;
++}
++
++inline bool validCommon(const uint8_t* data, size_t size) {
++  static_assert(sizeof(float) == 4 && sizeof(double) == 8, "Unexpected ESP32 field sizes");
++  if (!data || size != commonSize) return false;
++  // Name, admin, guest, bridge and owner. An empty field is valid on first boot.
++  if (!memchr(data + 4, 0, 32) || !memchr(data + 56, 0, 16) ||
++      !memchr(data + 88, 0, 16) || !memchr(data + 136, 0, 16) ||
++      !memchr(data + 170, 0, 120)) return false;
++  const auto inRange = [](double x, double low, double high) {
++    return x >= low && x <= high;
++  };
++  // The CLI accepts duty cycles down to 1% (airtime factor 99).
++  return inRange(commonValue<float>(data), 0, 99) &&
++         inRange(commonValue<double>(data + 40), -90, 90) &&
++         inRange(commonValue<double>(data + 48), -180, 180) &&
++         inRange(commonValue<float>(data + 72), 150, 960) &&
++         inRange(commonValue<int8_t>(data + 76), YlgrPower::kMin, YlgrPower::kMax) &&
++         data[77] <= 1 && data[78] <= 120 &&
++         inRange(commonValue<float>(data + 80), 0, 20) &&
++         inRange(commonValue<float>(data + 84), 0, 2) &&
++         inRange(commonValue<float>(data + 104), 0, 2) &&
++         inRange(data[112], 5, 12) && inRange(data[113], 5, 8) &&
++         data[114] <= 1 && data[115] <= 1 &&
++         YlgrCommand::sx1262Bandwidth(commonValue<float>(data + 116)) &&
++         data[121] <= 2 && data[122] <= 3 && data[124] <= 64 && data[125] <= 168 &&
++         data[127] <= 1 && commonValue<uint16_t>(data + 128) <= 10000 &&
++         data[130] <= 1 && data[135] <= 14 && data[152] <= 1 &&
++         data[156] <= 1 && data[161] <= 2 && inRange(commonValue<float>(data + 166), 0, 10) &&
++         data[291] <= 1 && data[292] <= 2 && commonValue<uint16_t>(data + 293) <= 600 &&
++         data[295] <= 64 && data[296] <= 64 && data[297] <= 1 && data[298] <= 1;
++}
++#endif
++
+ constexpr const char* primary = "/com_prefs";
+ constexpr const char* backup = "/com_prefs.bak";
+ constexpr const char* temp = "/com_prefs.tmp";
+@@ -22,7 +70,7 @@ const char* committed(FS& fs) {
+ // Use the original field-by-field serializer, not the padded NodePrefs struct.
+ // The existing reader accepts shorter legacy records with optional tail fields.
+ class Image {
+-  uint8_t bytes[299];
++  uint8_t bytes[commonSize];
+   size_t used = 0;
+   size_t cursor = 0;
+   bool valid = true;
+@@ -42,6 +90,22 @@ class Image {
+   }
+ 
+ public:
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  template <typename Reader>
++  bool loadCommon(Reader reader) {
++    size_t n = 0;
++    cursor = used = 0;
++    valid = reader(bytes, sizeof(bytes), n) && validCommon(bytes, n);
++    if (valid) used = n;
++    return valid;
++  }
++
++  template <typename Writer>
++  bool saveCommon(Writer writer) const {
++    return valid && validCommon(bytes, used) && writer(bytes, used);
++  }
++#endif
++
+   void write(const uint8_t* src, size_t count) {
+     if (count > sizeof(bytes) - used) {
+       valid = false;
+diff --git a/src/helpers/mqtt/MQTTPrefs.cpp b/src/helpers/mqtt/MQTTPrefs.cpp
+index c8366f8..6061bff 100644
+--- a/src/helpers/mqtt/MQTTPrefs.cpp
++++ b/src/helpers/mqtt/MQTTPrefs.cpp
+@@ -6,9 +6,15 @@
+ #include <helpers/TxtDataHelpers.h>
+ #include <string.h>
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++#include <helpers/HubStorage.h>
++static_assert(sizeof(MQTTPrefs) == 288, "unexpected MQTT settings layout");
++#endif
++
+ namespace {
+ constexpr uint32_t kFixedStatusIntervalMs = 300000;
+ constexpr uint32_t kMagic = 0x4D515454;
++#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
+ constexpr const char* kFilename = "/mqtt_prefs";
+ constexpr const char* kTemp = "/mqtt_prefs.tmp";
+ constexpr const char* kBackup = "/mqtt_prefs.bak";
+@@ -35,6 +41,7 @@ ReadResult readPrefs(FILESYSTEM* fs, const char* path, MQTTPrefs& data, bool exa
+   }
+   return ReadResult::Valid;
+ }
++#endif
+ }
+ 
+ void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
+@@ -63,6 +70,14 @@ void MQTTPrefsStore::setDefaults(MQTTPrefs& prefs) {
+ }
+ 
+ bool MQTTPrefsStore::load(FILESYSTEM* fs, MQTTPrefs& prefs) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  MQTTPrefs persisted{};
++  size_t size = 0;
++  if (!fs || !HubStorage::read(*fs, HubStorage::Record::Mqtt, reinterpret_cast<uint8_t*>(&persisted),
++                               sizeof(persisted), size) || size != sizeof(persisted) || persisted.magic != kMagic) {
++    return false;
++  }
++#else
+   setDefaults(prefs);
+   // An unreadable file is not a new installation. Mark the in-memory
+   // defaults unusable until the next successful read.
+@@ -88,6 +103,7 @@ bool MQTTPrefsStore::load(FILESYSTEM* fs, MQTTPrefs& prefs) {
+       fs->rename(kBackup, kFilename);
+     }
+   }
++#endif
+   prefs = persisted;
+   if (prefs.legacy_wifi_powersave > 2) {
+     prefs.legacy_wifi_powersave = 0;
+@@ -117,6 +133,9 @@ bool MQTTPrefsStore::setTx(FILESYSTEM* fs, MQTTPrefs& prefs, bool enabled) {
+ 
+ bool MQTTPrefsStore::save(FILESYSTEM* fs, const MQTTPrefs& prefs) {
+   if (fs == nullptr || prefs.magic != kMagic) return false;
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return HubStorage::save(*fs, HubStorage::Record::Mqtt, reinterpret_cast<const uint8_t*>(&prefs), sizeof(prefs));
++#else
+   MQTTPrefs check{};
+   // A previous restore or cleanup may have failed. Never discard the only good copy.
+   if (fs->exists(kBackup) && fs->exists(kFilename)) {
+@@ -153,6 +172,7 @@ bool MQTTPrefsStore::save(FILESYSTEM* fs, const MQTTPrefs& prefs) {
+   }
+   if (fs->exists(kBackup)) fs->remove(kBackup);
+   return true;
++#endif
+ }
+ 
+ #endif
+diff --git a/src/helpers/mqtt/MQTTUplink.cpp b/src/helpers/mqtt/MQTTUplink.cpp
+index 43de1e1..8db0f4a 100644
+--- a/src/helpers/mqtt/MQTTUplink.cpp
++++ b/src/helpers/mqtt/MQTTUplink.cpp
+@@ -96,7 +96,9 @@ MQTTUplink::MQTTUplink(mesh::RTCClock& rtc, mesh::LocalIdentity& identity)
+       _node_name(nullptr), _network(nullptr)
+        {
+   memset(_device_id, 0, sizeof(_device_id));
++#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
+   MQTTPrefsStore::setDefaults(_prefs);
++#endif
+   for (size_t i = 0; i < 3; ++i) {
+     _brokers[i].spec = &kBrokerSpecs[i];
+   }
+@@ -107,8 +109,19 @@ const char* MQTTUplink::getClientVersion() const {
+   return CLIENT_VERSION;
+ }
+ 
+-bool MQTTUplink::savePrefs() {
++template <typename Edit>
++bool MQTTUplink::editPrefs(Edit edit) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady()) return false;
++  MQTTPrefs next = _prefs;
++  edit(next);
++  if (!MQTTPrefsStore::save(_fs, next)) return false;
++  _prefs = next;
++  return true;
++#else
++  edit(_prefs);
+   return MQTTPrefsStore::save(_fs, _prefs);
++#endif
+ }
+ 
+ bool MQTTUplink::hasEnabledBroker() const {
+@@ -614,8 +627,20 @@ void MQTTUplink::ensureBroker(BrokerState& broker, bool allow_new_connect) {
+ 
+ void MQTTUplink::begin(FILESYSTEM* fs) {
+   _fs = fs;
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  // A failed reload leaves the last good bytes in RAM, so magic alone is
++  // insufficient to tell whether this read succeeded.
++  _retryPrefs = !MQTTPrefsStore::load(_fs, _prefs);
++  if (_retryPrefs && _running) {
++    for (BrokerState& broker : _brokers) {
++      broker.session.reset();
++      destroyBroker(broker);
++    }
++  }
++#else
+   MQTTPrefsStore::load(_fs, _prefs);
+   _retryPrefs = !MQTTPrefsStore::ready(_prefs);
++#endif
+   if (_retryPrefs) {
+     _running = false;
+     _lastPrefsRead = millis();
+@@ -624,7 +649,9 @@ void MQTTUplink::begin(FILESYSTEM* fs) {
+   uint8_t normalized_mask = normalizeEnabledMask(_prefs.enabled_mask & 0x07);
+   if (normalized_mask != _prefs.enabled_mask) {
+     _prefs.enabled_mask = normalized_mask;
+-    savePrefs();
++#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
++    MQTTPrefsStore::save(_fs, _prefs);
++#endif
+   }
+   refreshIdentityStrings();
+   _running = true;
+@@ -718,6 +745,12 @@ void MQTTUplink::publishPacket(const mesh::Packet& packet, bool is_tx, int rssi,
+ }
+ 
+ void MQTTUplink::formatStatusReply(char* reply, size_t reply_size) const {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady()) {
++    snprintf(reply, reply_size, "Err - MQTT settings unreadable");
++    return;
++  }
++#endif
+   auto broker_state = [this](uint8_t bit) -> const char* {
+     if ((_prefs.enabled_mask & bit) == 0) {
+       return "off";
+@@ -762,9 +795,13 @@ bool MQTTUplink::setEndpointEnabled(uint8_t bit, bool enabled) {
+   } else {
+     next_mask &= ~bit;
+   }
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return editPrefs([next_mask](MQTTPrefs& prefs) { prefs.enabled_mask = next_mask; });
++#else
+   _prefs.enabled_mask = next_mask;
+-  savePrefs();
++  MQTTPrefsStore::save(_fs, _prefs);
+   return true;
++#endif
+ }
+ 
+ bool MQTTUplink::isEndpointEnabled(uint8_t bit) const {
+@@ -772,21 +809,21 @@ bool MQTTUplink::isEndpointEnabled(uint8_t bit) const {
+ }
+ 
+ bool MQTTUplink::setPacketsEnabled(bool enabled) {
+-  _prefs.packets_enabled = enabled ? 1 : 0;
+-  return savePrefs();
++  return editPrefs([enabled](MQTTPrefs& prefs) { prefs.packets_enabled = enabled ? 1 : 0; });
+ }
+ 
+ bool MQTTUplink::setRawEnabled(bool enabled) {
+-  _prefs.raw_enabled = enabled ? 1 : 0;
+-  return savePrefs();
++  return editPrefs([enabled](MQTTPrefs& prefs) { prefs.raw_enabled = enabled ? 1 : 0; });
+ }
+ 
+ bool MQTTUplink::setStatusEnabled(bool enabled) {
+-  _prefs.status_enabled = enabled ? 1 : 0;
+-  return savePrefs();
++  return editPrefs([enabled](MQTTPrefs& prefs) { prefs.status_enabled = enabled ? 1 : 0; });
+ }
+ 
+ bool MQTTUplink::setTxEnabled(bool enabled) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady()) return false;
++#endif
+   return MQTTPrefsStore::setTx(_fs, _prefs, enabled);
+ }
+ 
+@@ -801,14 +838,14 @@ bool MQTTUplink::setIata(const char* iata) {
+   for (size_t i = 0; cleaned[i] != 0; ++i) {
+     cleaned[i] = toupper(static_cast<unsigned char>(cleaned[i]));
+   }
+-  if (strcmp(cleaned, MQTT_UNSET_IATA) == 0) {
+-    StrHelper::strncpy(_prefs.iata, MQTT_UNSET_IATA, sizeof(_prefs.iata));
+-    refreshIdentityStrings();
+-    return savePrefs();
+-  }
+-  StrHelper::strncpy(_prefs.iata, cleaned, sizeof(_prefs.iata));
++  const bool saved = editPrefs([&cleaned](MQTTPrefs& prefs) {
++    StrHelper::strncpy(prefs.iata, cleaned, sizeof(prefs.iata));
++  });
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!saved) return false;
++#endif
+   refreshIdentityStrings();
+-  return savePrefs();
++  return saved;
+ }
+ 
+ bool MQTTUplink::setOwnerPublicKey(const char* owner_public_key) {
+@@ -817,8 +854,7 @@ bool MQTTUplink::setOwnerPublicKey(const char* owner_public_key) {
+   }
+ 
+   if (owner_public_key[0] == 0) {
+-    _prefs.owner_public_key[0] = 0;
+-    return savePrefs();
++    return editPrefs([](MQTTPrefs& prefs) { memset(prefs.owner_public_key, 0, sizeof(prefs.owner_public_key)); });
+   }
+ 
+   if (strlen(owner_public_key) != 64) {
+@@ -829,18 +865,22 @@ bool MQTTUplink::setOwnerPublicKey(const char* owner_public_key) {
+     if (!isxdigit(static_cast<unsigned char>(owner_public_key[i]))) {
+       return false;
+     }
+-    _prefs.owner_public_key[i] = toupper(static_cast<unsigned char>(owner_public_key[i]));
+   }
+-  _prefs.owner_public_key[64] = 0;
+-  return savePrefs();
++  return editPrefs([owner_public_key](MQTTPrefs& prefs) {
++    for (size_t i = 0; i < 64; ++i) {
++      prefs.owner_public_key[i] = toupper(static_cast<unsigned char>(owner_public_key[i]));
++    }
++    prefs.owner_public_key[64] = 0;
++  });
+ }
+ 
+ bool MQTTUplink::setOwnerEmail(const char* owner_email) {
+   if (owner_email == nullptr) {
+     return false;
+   }
+-  StrHelper::strncpy(_prefs.owner_email, owner_email, sizeof(_prefs.owner_email));
+-  return savePrefs();
++  return editPrefs([owner_email](MQTTPrefs& prefs) {
++    StrHelper::strncpy(prefs.owner_email, owner_email, sizeof(prefs.owner_email));
++  });
+ }
+ 
+ bool MQTTUplink::isAnyBrokerConnected() const {
+@@ -885,7 +925,6 @@ MQTTUplink::MQTTUplink(mesh::RTCClock&, mesh::LocalIdentity&)
+   MQTTPrefsStore::setDefaults(_prefs);
+ }
+ 
+-bool MQTTUplink::savePrefs() { return false; }
+ void MQTTUplink::begin(FILESYSTEM*) {}
+ void MQTTUplink::end() {}
+ void MQTTUplink::loop(const MQTTStatusSnapshot&) {}
+diff --git a/src/helpers/mqtt/MQTTUplink.h b/src/helpers/mqtt/MQTTUplink.h
+index ada3439..526a8ef 100644
+--- a/src/helpers/mqtt/MQTTUplink.h
++++ b/src/helpers/mqtt/MQTTUplink.h
+@@ -52,7 +52,11 @@ public:
+   bool isRawEnabled() const { return _prefs.raw_enabled != 0; }
+   bool setStatusEnabled(bool enabled);
+   bool isStatusEnabled() const { return _prefs.status_enabled != 0; }
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  bool prefsReady() const { return _running && MQTTPrefsStore::ready(_prefs); }
++#else
+   bool prefsReady() const { return MQTTPrefsStore::ready(_prefs); }
++#endif
+   bool setTxEnabled(bool enabled);
+   bool isTxEnabled() const { return _prefs.tx_enabled != 0; }
+   bool setIata(const char* iata);
+@@ -91,14 +95,14 @@ private:
+     char* token;
+     char client_id[48];
+     char status_topic[128];
+-    char offline_payload[512];
++    char offline_payload[544];
+   };
+ #endif
+ 
+   FILESYSTEM* _fs;
+   mesh::RTCClock* _rtc;
+   mesh::LocalIdentity* _identity;
+-  MQTTPrefs _prefs;
++  MQTTPrefs _prefs{};
+   bool _running;
+   bool _retryPrefs = false;
+   uint32_t _lastPrefsRead = 0;
+@@ -140,7 +144,7 @@ private:
+   static void formatIsoTimestamp(time_t ts, char* dst, size_t dst_size);
+ #endif
+ 
+-  bool savePrefs();
++  template <typename Edit> bool editPrefs(Edit edit);
+ };
+ 
+ #endif
+diff --git a/src/helpers/web/WebPrefs.cpp b/src/helpers/web/WebPrefs.cpp
+index 9380af2..c1ecabf 100644
+--- a/src/helpers/web/WebPrefs.cpp
++++ b/src/helpers/web/WebPrefs.cpp
+@@ -2,6 +2,11 @@
+ 
+ #include <string.h>
+ 
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++#include <helpers/HubStorage.h>
++static_assert(sizeof(WebPrefs) == 8, "unexpected web settings layout");
++#endif
++
+ namespace {
+ 
+ bool defaultWebEnabled() {
+@@ -26,6 +31,14 @@ void WebPrefsStore::setDefaults(WebPrefs& prefs) {
+ }
+ 
+ bool WebPrefsStore::load(FILESYSTEM* fs, WebPrefs& prefs) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  WebPrefs next{};
++  size_t size = 0;
++  if (!fs || !HubStorage::read(*fs, HubStorage::Record::Web, reinterpret_cast<uint8_t*>(&next),
++                               sizeof(next), size) || size != sizeof(next) || next.magic != kMagic) return false;
++  prefs = next;
++  return true;
++#else
+   setDefaults(prefs);
+   if (fs == nullptr) {
+     return false;
+@@ -61,9 +74,14 @@ bool WebPrefsStore::load(FILESYSTEM* fs, WebPrefs& prefs) {
+   prefs.web_enabled = prefs.web_enabled ? 1 : 0;
+   prefs.web_stats_enabled = prefs.web_stats_enabled ? 1 : 0;
+   return true;
++#endif
+ }
+ 
+ bool WebPrefsStore::save(FILESYSTEM* fs, const WebPrefs& prefs) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  return fs && prefs.magic == kMagic &&
++         HubStorage::save(*fs, HubStorage::Record::Web, reinterpret_cast<const uint8_t*>(&prefs), sizeof(prefs));
++#else
+   if (fs == nullptr) {
+     return false;
+   }
+@@ -81,4 +99,5 @@ bool WebPrefsStore::save(FILESYSTEM* fs, const WebPrefs& prefs) {
+   bool ok = file.write(reinterpret_cast<const uint8_t*>(&prefs), sizeof(prefs)) == sizeof(prefs);
+   file.close();
+   return ok;
++#endif
+ }
+diff --git a/src/helpers/web/WebService.cpp b/src/helpers/web/WebService.cpp
+index d8dc72b..faea3e6 100644
+--- a/src/helpers/web/WebService.cpp
++++ b/src/helpers/web/WebService.cpp
+@@ -8,12 +8,19 @@
+ #endif
+ 
+ WebService::WebService() : _fs(nullptr), _prefs{}, _runner(nullptr), _network(nullptr), _suspended_for_ota(false) {
++#if !defined(YLGR_HUB_STORAGE) || !YLGR_HUB_STORAGE
+   WebPrefsStore::setDefaults(_prefs);
++#endif
+ }
+ 
+ void WebService::begin(FILESYSTEM* fs) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  _fs = WebPrefsStore::load(fs, _prefs) ? fs : nullptr;
++  if (!prefsReady()) end();
++#else
+   _fs = fs;
+   WebPrefsStore::load(_fs, _prefs);
++#endif
+ }
+ 
+ void WebService::end() {
+@@ -39,6 +46,9 @@ void WebService::prepareForOTAStart() {
+ 
+ void WebService::loop() {
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady()) return;
++#endif
+   ensureWebServer();
+   if (_panel.isRunning() && _panel.shouldAutoLock(millis())) {
+     _panel.lockSession();
+@@ -51,21 +61,34 @@ void WebService::setCommandRunner(WebPanelCommandRunner* runner) {
+   _panel.setCommandRunner(runner);
+ }
+ 
+-bool WebService::savePrefs() {
++bool WebService::savePrefs(const WebPrefs& next) {
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady() || !WebPrefsStore::save(_fs, next)) return false;
++  _prefs = next;
++  return true;
++#else
++  _prefs = next;
+   return WebPrefsStore::save(_fs, _prefs);
++#endif
+ }
+ 
+ bool WebService::setWebEnabled(bool enabled) {
+-  _prefs.web_enabled = enabled ? 1 : 0;
++  WebPrefs next = _prefs;
++  next.web_enabled = enabled ? 1 : 0;
++  const bool ok = savePrefs(next);
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!ok) return false;
++#endif
+   if (!enabled) {
+     _suspended_for_ota = false;
+   }
+-  return savePrefs();
++  return ok;
+ }
+ 
+ bool WebService::setWebStatsEnabled(bool enabled) {
+-  _prefs.web_stats_enabled = enabled ? 1 : 0;
+-  return savePrefs();
++  WebPrefs next = _prefs;
++  next.web_stats_enabled = enabled ? 1 : 0;
++  return savePrefs(next);
+ }
+ 
+ #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+@@ -94,6 +117,12 @@ void WebService::formatFingerprintReply(char* reply, size_t reply_size) const {
+ 
+ void WebService::formatWebStatusReply(char* reply, size_t reply_size) const {
+ #if defined(ESP_PLATFORM) && WITH_WEB_PANEL
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  if (!prefsReady()) {
++    snprintf(reply, reply_size, "Err - web settings unreadable");
++    return;
++  }
++#endif
+   if (_runner == nullptr || _prefs.web_enabled == 0) {
+     snprintf(reply, reply_size, "> web:off");
+     return;
+diff --git a/src/helpers/web/WebService.h b/src/helpers/web/WebService.h
+index e43609c..6281775 100644
+--- a/src/helpers/web/WebService.h
++++ b/src/helpers/web/WebService.h
+@@ -22,9 +22,15 @@ public:
+   void setNetworkStateProvider(NetworkStateProvider* network) { _network = network; }
+ 
+   bool setWebEnabled(bool enabled);
+-  bool isWebEnabled() const { return _prefs.web_enabled != 0 || _panel.isRunning(); }
+   bool setWebStatsEnabled(bool enabled);
++#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
++  bool prefsReady() const { return _fs != nullptr; }
++  bool isWebEnabled() const { return prefsReady() && (_prefs.web_enabled != 0 || _panel.isRunning()); }
++  bool isWebStatsEnabled() const { return prefsReady() && _prefs.web_stats_enabled != 0; }
++#else
++  bool isWebEnabled() const { return _prefs.web_enabled != 0 || _panel.isRunning(); }
+   bool isWebStatsEnabled() const { return _prefs.web_stats_enabled != 0; }
++#endif
+ 
+   void formatWebStatusReply(char* reply, size_t reply_size) const;
+ #if defined(YLGR_DEVICE_TLS) && YLGR_DEVICE_TLS
+@@ -38,7 +44,7 @@ private:
+   void ensureWebServer();
+   WebPanelStartup _startup;
+ #endif
+-  bool savePrefs();
++  bool savePrefs(const WebPrefs& next);
+ 
+   FILESYSTEM* _fs;
+   WebPrefs _prefs;
+diff --git a/variants/eastmesh_mqtt/platformio.ini b/variants/eastmesh_mqtt/platformio.ini
+index dc16ec3..57211d7 100644
+--- a/variants/eastmesh_mqtt/platformio.ini
++++ b/variants/eastmesh_mqtt/platformio.ini
+@@ -241,6 +241,7 @@ build_flags =
+   ${heltec_v4_oled.build_flags}
+   -D ESP32_CPU_FREQ=160
+   -D YLGR_DEVICE_TLS=1
++  -D YLGR_HUB_STORAGE=1
+   -D ADVERT_NAME='"Ylgr Repeater"'
+   -D MQTT_DEBUG=0
+   -D ADVERT_LAT=0.0
+@@ -250,8 +251,8 @@ build_flags =
+   -D MQTT_DEFAULT_IATA='"UNSET"'
+   -D CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=1
+   -D ARDUINO_USB_CDC_ON_BOOT=1
+-  -D FIRMWARE_VERSION='"Ylgr v7.3.7 by RudyWolf"'
+-  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.7"'
++  -D FIRMWARE_VERSION='"Ylgr v7.3.8 by RudyWolf"'
++  -D CLIENT_VERSION='"Ylgr-RudyWolf/7.3.8"'
+ build_src_filter = ${heltec_v4_oled.build_src_filter}
+   +<helpers/mqtt/*.cpp>
+   +<helpers/web/*.cpp>

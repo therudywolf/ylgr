@@ -38,7 +38,7 @@ struct ClientInfo {
 #endif
 
 class ClientACL {
-  FILESYSTEM* _fs;
+  FILESYSTEM* _fs = nullptr;
   ClientInfo clients[MAX_CLIENTS];
   int num_clients;
 
@@ -47,8 +47,16 @@ public:
     memset(clients, 0, sizeof(clients));
     num_clients = 0;
   }
+#if defined(YLGR_HUB_STORAGE) && YLGR_HUB_STORAGE
+  static bool validRecords(const uint8_t* data, size_t n);
+  static bool parsePermissions(const char* text, uint8_t& perms);
+  bool load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id);
+  bool save(FILESYSTEM* fs, bool (*filter)(ClientInfo*)=NULL);
+  bool applyPermissionsAndSave(const mesh::LocalIdentity& self_id, const uint8_t* pubkey, int key_len, uint8_t perms);
+#else
   void load(FILESYSTEM* _fs, const mesh::LocalIdentity& self_id);
   void save(FILESYSTEM* _fs, bool (*filter)(ClientInfo*)=NULL);
+#endif
   bool clear();
 
   ClientInfo* getClient(const uint8_t* pubkey, int key_len);

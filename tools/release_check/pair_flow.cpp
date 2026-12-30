@@ -92,6 +92,8 @@ struct MyMesh : Clock {
   }
   Frame receiveCli(Frame request) {
     auto* client = &user;
+    uint8_t sampleSecret[32]{};
+    [[maybe_unused]] const uint8_t* secret = sampleSecret;
     const int type = PAYLOAD_TYPE_TXT_MSG;
     const size_t len = request.size();
     request.push_back(0);  // spare byte for the receiver's terminator
